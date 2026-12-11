@@ -1,44 +1,47 @@
 cmake_minimum_required(VERSION 3.21)
-project(crew LANGUAGES CXX)
+project(crew LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
 # A server that only runs agents for windows elsewhere needs just crewd:
-# `cmake -DCREW_DAEMON_ONLY=ON` builds it with Qt's core and network modules
-# and libvterm, and nothing graphical.
+# `cmake -DCREW_DAEMON_ONLY=ON` builds it alone. It needs nothing but a C++
+# compiler; a window can also install it there by itself (see bin/build-crewd).
 option(CREW_DAEMON_ONLY "Build only crewd, for a computer that runs agents for Crew windows elsewhere" OFF)
 
-if(CREW_DAEMON_ONLY)
-  find_package(Qt6 REQUIRED COMPONENTS Core Network)
-else()
-  find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
-endif()
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm)
+# libvterm, as released (3rdparty/libvterm), so crewd and the window agree on
+# its cells and neither needs it installed.
+file(GLOB vterm_sources CONFIGURE_DEPENDS 3rdparty/libvterm/src/*.c)
+add_library(vterm STATIC ${vterm_sources})
+set_target_properties(vterm PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_include_directories(vterm PUBLIC 3rdparty/libvterm/include)
+target_compile_options(vterm PRIVATE -w)
 
-# crewd's part: the terminals, and what it says to windows. The window
-# shares the wire format.
+# crewd: the agents' terminals, in plain C++. The window shares only its
+# protocol.h, and links the rest for look mode and the tests.
 set(crewd_sources
-  src/daemon.cpp src/daemon.h
-  src/terminal.cpp src/terminal.h
-  src/wire.cpp src/wire.h)
+  crewd/daemon.cpp crewd/daemon.h
+  crewd/loop.cpp crewd/loop.h
+  crewd/protocol.h
+  crewd/rows.cpp crewd/rows.h
+  crewd/system.cpp crewd/system.h
+  crewd/terminal.cpp crewd/terminal.h
+  crewd/value.cpp crewd/value.h)
 add_library(crewd_core STATIC ${crewd_sources})
-target_include_directories(crewd_core PUBLIC src)
-target_link_libraries(crewd_core PUBLIC Qt6::Core Qt6::Network PkgConfig::VTERM)
+target_include_directories(crewd_core PUBLIC crewd)
+target_link_libraries(crewd_core PUBLIC vterm)
 # forkpty is in libutil on Linux, and in the C library on macOS.
 if(NOT APPLE)
   target_link_libraries(crewd_core PUBLIC util)
 endif()
-target_compile_options(crewd_core PUBLIC -Wall -Wextra)
+target_compile_options(crewd_core PRIVATE -Wall -Wextra)
 
-add_executable(crewd src/crewd.cpp)
+add_executable(crewd crewd/main.cpp)
 target_link_libraries(crewd PRIVATE crewd_core)
+target_compile_options(crewd PRIVATE -Wall -Wextra)
 
 include(GNUInstallDirs)
 install(TARGETS crewd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -47,26 +50,62 @@ if(CREW_DAEMON_ONLY)
   return()
 endif()
 
-# Everything else but the two mains is the window's, shared by the app and
-# the tests, so each source compiles once and a new file in src/ needs no
-# line here.
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
+
+# Everything else but main.cpp is the window's, shared by the app and the
+# tests, so each source compiles once and a new file in src/ needs no line
+# here.
 file(GLOB crew_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
-foreach(source ${crewd_sources} src/main.cpp src/crewd.cpp)
-  list(REMOVE_ITEM crew_sources ${CMAKE_SOURCE_DIR}/${source})
-endforeach()
+list(REMOVE_ITEM crew_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(crew_core STATIC ${crew_sources})
+target_include_directories(crew_core PUBLIC src)
 target_link_libraries(crew_core PUBLIC
-  crewd_core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus)
+  crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus)
+target_compile_options(crew_core PRIVATE -Wall -Wextra)
+
+# What the window installs crewd from on a computer it reaches over ssh:
+# ready-built crewd binaries, when bin/build-crewd has made them in dist/,
+# and crewd's source, to build it there when none of them runs there. The
+# window unpacks it there and runs crewd/install.sh from it.
+file(GLOB crewd_binaries CONFIGURE_DEPENDS RELATIVE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/dist/crewd-*-*)
+file(GLOB crewd_bundled_source RELATIVE ${CMAKE_SOURCE_DIR} CONFIGURE_DEPENDS
+  ${CMAKE_SOURCE_DIR}/crewd/*.cpp ${CMAKE_SOURCE_DIR}/crewd/*.h
+  ${CMAKE_SOURCE_DIR}/3rdparty/libvterm/include/*.h
+  ${CMAKE_SOURCE_DIR}/3rdparty/libvterm/src/*.c ${CMAKE_SOURCE_DIR}/3rdparty/libvterm/src/*.h
+  ${CMAKE_SOURCE_DIR}/3rdparty/libvterm/src/*.inc ${CMAKE_SOURCE_DIR}/3rdparty/libvterm/src/encoding/*.inc)
+set(crewd_bundle_files LICENSE 3rdparty/libvterm/LICENSE crewd/install.sh ${crewd_bundled_source} ${crewd_binaries})
+set(crewd_bundle_depends)
+foreach(file ${crewd_bundle_files})
+  list(APPEND crewd_bundle_depends ${CMAKE_SOURCE_DIR}/${file})
+endforeach()
+add_custom_command(
+  OUTPUT ${CMAKE_BINARY_DIR}/crewd-bundle.tar.gz
+  COMMAND ${CMAKE_COMMAND} -E tar czf ${CMAKE_BINARY_DIR}/crewd-bundle.tar.gz ${crewd_bundle_files}
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS ${crewd_bundle_depends}
+  COMMENT "Packing crewd for other computers")
+set_source_files_properties(${CMAKE_BINARY_DIR}/crewd-bundle.tar.gz PROPERTIES QT_RESOURCE_ALIAS crewd-bundle.tar.gz)
+# One target makes it, so the app and the tests don't both pack it at once.
+add_custom_target(crewd_bundle DEPENDS ${CMAKE_BINARY_DIR}/crewd-bundle.tar.gz)
+function(add_crewd_bundle target)
+  add_dependencies(${target} crewd_bundle)
+  qt_add_resources(${target} crewd_bundle PREFIX "/" FILES ${CMAKE_BINARY_DIR}/crewd-bundle.tar.gz)
+endfunction()
 
 add_executable(crew src/main.cpp src/resources.qrc)
 target_link_libraries(crew PRIVATE crew_core)
+add_crewd_bundle(crew)
 
 # The tests load the real Main.qml, so they carry the resources too, and run
 # the real crewd for what goes through --stdio.
 enable_testing()
 add_executable(crew_tests tests/crew_tests.cpp src/resources.qrc)
 target_link_libraries(crew_tests PRIVATE crew_core Qt6::Test)
-target_compile_definitions(crew_tests PRIVATE CREWD_PROGRAM="$<TARGET_FILE:crewd>")
+add_crewd_bundle(crew_tests)
+target_compile_definitions(crew_tests PRIVATE CREWD_PROGRAM="$<TARGET_FILE:crewd>"
+  CREW_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_dependencies(crew_tests crewd)
 add_test(NAME crew_tests COMMAND crew_tests)
 set_tests_properties(crew_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)

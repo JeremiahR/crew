@@ -39,7 +39,7 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     m_saveLater.setInterval(200);
     connect(&m_saveLater, &QTimer::timeout, this, &Backend::save);
 
-    addHostObject(localSocket.isEmpty() ? new Host("local", {crewdProgram(), "--stdio"}, this)
+    addHostObject(localSocket.isEmpty() ? new Host("local", {crewdProgram(), "--stdio"}, {}, this)
                                         : Host::overSocket("local", localSocket, this));
     const QStringList remotes = [&] {
         QFile file(m_stateFile);
@@ -51,7 +51,7 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     }();
     for (const QString &key : remotes)
         if (!key.isEmpty() && !hostByKey(key))
-            addHostObject(new Host(key, sshCommand(key), this));
+            addHostObject(new Host(key, sshCommand(key), ssh(key), this));
     load();
     for (Host *host : std::as_const(m_hosts))
         host->start();
@@ -62,19 +62,21 @@ Backend::~Backend() {
         save();
 }
 
-QStringList Backend::sshCommand(const QString &destination) {
+QStringList Backend::ssh(const QString &destination) {
     // Tests stand in for ssh.
-    const QString ssh = qEnvironmentVariable("CREW_SSH", "ssh");
-    // A login shell, so crewd is found where the user's profile puts it,
-    // with ~/.local/bin for a crewd installed there.
-    return {ssh,
+    return {qEnvironmentVariable("CREW_SSH", "ssh"),
             "-T",
             "-o", "BatchMode=yes",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3",
             "--",
-            destination,
-            "sh -lc 'PATH=\"$HOME/.local/bin:$PATH\" exec crewd --stdio'"};
+            destination};
+}
+
+QStringList Backend::sshCommand(const QString &destination) {
+    // A login shell, so crewd is found where the user's profile puts it,
+    // with ~/.local/bin for a crewd installed there.
+    return ssh(destination) << QStringLiteral("sh -lc 'PATH=\"$HOME/.local/bin:$PATH\" exec crewd --stdio'");
 }
 
 Host *Backend::addHostObject(Host *host) {
@@ -280,7 +282,10 @@ QString Backend::addHost(const QString &destination) {
         return tr("That isn't something ssh can reach.");
     if (hostByKey(key))
         return tr("%1 is already on the list.").arg(key);
-    addHostObject(new Host(key, sshCommand(key), this))->start();
+    // Just added, so crewd goes in there by itself if it isn't there yet.
+    Host *host = addHostObject(new Host(key, sshCommand(key), ssh(key), this));
+    host->setInstallWhenMissing(true);
+    host->start();
     emit hostsChanged();
     m_saveLater.start();
     return {};

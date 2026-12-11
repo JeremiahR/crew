@@ -1,0 +1,152 @@
+#pragma once
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "loop.h"
+#include "terminal.h"
+#include "value.h"
+
+namespace crewd {
+
+using Strings = std::vector<std::string>;
+
+// crewd: the agents' terminals, kept running whether or not a window is open,
+// and the list of them it remembers between runs. Windows connect to it, on
+// this computer or over ssh, see the agents, and watch the ones they show.
+class Daemon {
+public:
+    // Tests give a temp state folder and socket, and a fake program in place
+    // of each agent; normally each agent runs in the user's login shell, so
+    // it finds the same PATH a terminal would.
+    Daemon(const std::string &stateDirectory, const std::string &socketPath,
+           std::map<std::string, Strings> programs = {});
+    ~Daemon();
+    Daemon(const Daemon &) = delete;
+    Daemon &operator=(const Daemon &) = delete;
+
+    // Listens on the socket. False, with what's wrong, when it can't, or when
+    // another crewd already does.
+    bool listen(std::string *error = nullptr);
+    const std::string &socketPath() const { return m_socketPath; }
+
+    // Quit by itself once nothing is running and no window has been
+    // connected for this long; 0, the default, never does.
+    void setIdleExit(int ms);
+    // Nothing is running and no window is connected: time to go.
+    std::function<void()> onIdle;
+    // A window asked crewd to stop its agents and quit.
+    std::function<void()> onShutdown;
+
+    const std::vector<Terminal *> &terminals() const { return m_terminals; }
+    Terminal *terminal(int index) const;
+    const Strings &recentDirectories() const { return m_recent; }
+
+    // Starts an agent in a folder. Returns the new agent, or null with what's
+    // wrong in `problem` ({code, arg}).
+    Terminal *create(const std::string &agent, const std::string &directory, const std::string &name,
+                     bool skipPermissions, Value *problem = nullptr);
+    void close(Terminal *terminal);
+    void restart(Terminal *terminal);
+    void move(Terminal *terminal, int to);
+    void stopAll();
+    bool anyRunning() const;
+
+    Strings commandFor(const Terminal *terminal) const;
+    static bool knownAgent(const std::string &agent);
+    // Codex picks its own conversation id once something has been said.
+    // crewd finds it in Codex's session files: the first one that starts in
+    // the agent's folder after the agent did, and that no other agent has.
+    // It runs every couple of seconds while a Codex agent has none yet.
+    void findCodexConversations();
+
+    // Paths as the user writes them: ~ for home, this computer's home.
+    std::string displayPath(const std::string &path) const;
+    std::string expandPath(const std::string &path) const;
+    // The folders a partly typed path could go on to, for Tab in the dialog.
+    Strings completions(const std::string &partial) const;
+
+private:
+    // What one window hasn't yet seen of one terminal it watches.
+    struct Watch {
+        std::set<int> rows;
+        Value::List lines;
+        // Too much scrollback went by to send it a line at a time.
+        bool resync = false;
+        bool cursor = false;
+        bool size = false;
+        bool empty() const { return rows.empty() && lines.empty() && !resync && !cursor && !size; }
+    };
+    struct Client {
+        int fd = -1;
+        Loop::Id watch = 0;
+        std::string in, out;
+        bool greeted = false;
+        bool gone = false;
+        std::map<Terminal *, Watch> watching;
+        Terminal *viewing = nullptr;
+    };
+
+    void accept();
+    void serve(int fd);
+    void readFrom(Client *client);
+    void writeTo(Client *client);
+    void send(Client *client, const Value &message);
+    // Drops the client once the current callback is done with it.
+    void drop(Client *client);
+
+    Terminal *add(const std::string &id, const std::string &agent, const std::string &directory,
+                  const std::string &name, bool skipPermissions);
+    Terminal *byId(const std::string &id) const;
+    void handle(Client *client, const Value &message);
+    void input(Terminal *terminal, const Value &message);
+    void stateChanged(Terminal *terminal);
+
+    Value meta(const Terminal *terminal) const;
+    Value list() const;
+    void broadcast(const Value &message);
+    void broadcastList();
+    void broadcastMeta(const Terminal *terminal);
+    Value snapshot(const Terminal *terminal) const;
+    // Marks what changed for every window watching the terminal, and sends
+    // it at the next frame.
+    void touch(Terminal *terminal, const std::function<void(Watch &)> &change);
+    void line(Terminal *terminal, const Value &what);
+    void flush();
+    void checkIdle();
+
+    void load();
+    void save();
+    void saveLater();
+    void remember(const std::string &directory);
+    Strings codexSessionFolders() const;
+    bool codexConversationExists(const std::string &id) const;
+
+    std::string m_stateFile;
+    std::string m_socketPath;
+    std::map<std::string, Strings> m_programs;
+    int m_listenFd = -1;
+    Loop::Id m_listenWatch = 0;
+    int m_lockFd = -1;
+    std::vector<std::unique_ptr<Client>> m_clients;
+    std::vector<Terminal *> m_terminals;
+    // Closed, and gone once their processes have had a moment to hear it.
+    std::vector<std::unique_ptr<Terminal>> m_closing;
+    std::set<Terminal *> m_restartPending;
+    Strings m_recent;
+    Timer m_saveLater;
+    Timer m_frame;
+    Timer m_idle;
+    int m_idleMs = 0;
+    std::map<Terminal *, int64_t> m_codexStarted;
+    Timer m_codexWatch;
+    mutable Strings m_codexFolders;
+    // For what the loop calls later, to tell whether crewd is still here.
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+};
+
+} // namespace crewd

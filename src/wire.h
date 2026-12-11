@@ -9,33 +9,22 @@
 #include <QVector>
 
 
+#include "protocol.h"
+
 extern "C" {
 #include <vterm.h>
 }
 
-// What crewd and a Crew window say to each other: CBOR maps, each sent as a
-// frame with its length in front, over any byte stream. Locally that's a
-// `crewd --stdio` on this computer; remotely it's the same command run by ssh.
+// The window's side of what it and crewd say to each other (crewd/protocol.h):
+// reading crewd's rows back into cells, and frames over a QIODevice.
 namespace wire {
 
-// Bumped whenever a message changes shape. A window and a crewd that differ
-// say so instead of misreading each other.
-constexpr int protocolVersion = 1;
-
-// Where crewd listens: $CREW_SOCKET, else $XDG_RUNTIME_DIR/crew/crewd.sock,
-// else a folder of the user's own under /tmp.
-QString defaultSocketPath();
-// Where crewd keeps its agents between runs: $CREW_STATE, else ~/.config/crew.
-QString defaultStateDirectory();
+constexpr int protocolVersion = crewd::protocolVersion;
 
 VTermScreenCell blankCell();
 
-// A row of cells as runs that share attributes and colors: [attrs, fg, bg,
-// width, text], with a sixth element, true, for a single cell that holds
-// several codepoints (a character and its combining marks). The right halves
-// of wide characters and the blanks at the end of the row aren't sent.
-QCborArray encodeRow(const VTermScreenCell *cells, int count);
-// Back to cells, padded with blanks to `cols` when that's longer.
+// A row as crewd::encodeRow sends it, back to cells, padded with blanks to
+// `cols` when that's longer.
 QVector<VTermScreenCell> decodeRow(const QCborArray &runs, int cols = 0);
 
 } // namespace wire

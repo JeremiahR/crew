@@ -19,7 +19,8 @@ listed down the left of one window. It looks like Daybook and follows the Omarch
   window finds each one as it was, screen and scrollback included.
 - **Agents on other computers.** Add a computer in the New agent dialog
   (an alias from `~/.ssh/config`, or `user@host`) and start agents there.
-  The window reaches that computer's `crewd` over ssh and lists its agents
+  When `crewd` isn't there yet, the window installs it there by itself, in
+  `~/.local/bin`, without root. It reaches that computer's `crewd` over ssh and lists its agents
   under its name. When the connection drops, the agents carry on, and the
   window reconnects by itself and catches up.
 - **Picks up where it left off.** When `crewd` itself stops (a reboot,
@@ -46,24 +47,35 @@ cmake --install build --prefix ~/.local
 ```
 
 Crew is then in the app launcher, with `crewd` beside it in
-`~/.local/bin`. It needs `libvterm`.
+`~/.local/bin`. It needs Qt 6; libvterm comes with it (`3rdparty/libvterm`).
+
+`bin/build` also runs `bin/build-crewd`, which cross-compiles `crewd` for
+other computers into `dist/`: static Linux binaries for x86_64 and aarch64,
+and macOS ones for both, with zig in a podman container. The window carries
+them. Without podman it carries only `crewd`'s source.
 
 ### On another computer
 
-A computer that runs agents for windows elsewhere only needs `crewd`, which
-needs Qt's core and network modules and `libvterm`, nothing graphical:
+A computer that runs agents for windows elsewhere only needs `crewd`. It's
+plain C++ with libvterm and nothing else: no Qt, no packages.
 
-```sh
-cmake -S . -B build -DCREW_DAEMON_ONLY=ON
-cmake --build build
-cmake --install build --prefix ~/.local
-```
+The window installs it there by itself when you add the computer and it
+isn't there yet, and offers to (Install crewd) when it goes missing later.
+Over ssh, it copies the `crewd` built for that system to `~/.local/bin`, or
+builds it there from source when it carries none for that system, which
+takes only a C and C++ compiler. When a computer runs another version of
+`crewd`, the window offers to update it (Update crewd), which stops the
+agents running there.
 
 The window runs `ssh <computer> crewd --stdio` in a login shell, with
 `~/.local/bin` on the `PATH`, so ssh has to log in without asking for a
 password (a key, or the ssh agent). Install the agents there too, signed in.
 The window and `crewd` check they speak the same version of their protocol,
 and the window says so when they don't.
+
+To install it by hand instead, `cmake -S . -B build -DCREW_DAEMON_ONLY=ON`
+builds `crewd` alone, with nothing but a compiler and CMake, and
+`cmake --install build --prefix ~/.local` puts it in place.
 
 ### crewd
 

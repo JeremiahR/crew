@@ -270,18 +270,28 @@ ApplicationWindow {
                             anchors.rightMargin: 12
                             spacing: 8
                             Text {
+                                id: reachNote
                                 Layout.fillWidth: true
                                 readonly property var host: win.session ? win.session.host : null
+                                readonly property bool waiting: !!host && (host.status === "installing"
+                                    || (host.status === "connecting" && !host.error.length))
                                 text: !host ? ""
+                                    : host.status === "installing" ? host.progress
                                     : host.status === "connecting" && !host.error.length ? qsTr("Connecting to %1…").arg(host.name)
                                     : qsTr("Can't reach %1. %2").arg(host.name).arg(host.error)
-                                color: host && host.status === "connecting" && !host.error.length ? win.dim : theme.colors.red
+                                color: waiting ? win.dim : theme.colors.red
                                 font.pixelSize: 13
                                 elide: Text.ElideRight
                             }
+                            // crewd isn't there, or is another version: the
+                            // window puts its own there. Otherwise, try again.
                             FlatButton {
-                                label: qsTr("Try again")
-                                onClicked: win.session.host.retry()
+                                objectName: "reachAction"
+                                visible: !!reachNote.host && reachNote.host.status !== "installing"
+                                label: !reachNote.host ? ""
+                                    : !reachNote.host.installable ? qsTr("Try again")
+                                    : reachNote.host.incompatible ? qsTr("Update crewd") : qsTr("Install crewd")
+                                onClicked: reachNote.host.installable ? reachNote.host.install() : reachNote.host.retry()
                             }
                         }
                     }

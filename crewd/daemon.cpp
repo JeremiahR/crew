@@ -1,0 +1,939 @@
+#include "daemon.h"
+
+#include "protocol.h"
+#include "system.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <pwd.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace crewd {
+
+namespace {
+
+constexpr size_t recentLimit = 8;
+
+// A window that has this much still to read gets nothing more until it has
+// caught up; what changes meanwhile is sent as it stands then. On a slow link
+// that skips the frames in between instead of queuing every one.
+constexpr size_t backlogLimit = 1024 * 1024;
+
+// Lines of scrollback a window that has fallen behind may still be sent one
+// by one; past this it gets the whole screen again instead.
+constexpr size_t linesLimit = 1000;
+
+#ifdef MSG_NOSIGNAL
+constexpr int sendFlags = MSG_NOSIGNAL;
+#else
+constexpr int sendFlags = 0;
+#endif
+
+void nonblocking(int fd) {
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    // macOS has no MSG_NOSIGNAL; a window that goes mid-write mustn't take
+    // crewd with it.
+    const int on = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+}
+
+Value cursorOf(const Terminal *terminal) {
+    return Value::array({terminal->cursor().row, terminal->cursor().col, terminal->cursorVisible()});
+}
+
+Value encodedRow(const Cells &cells) { return encodeRow(cells.data(), int(cells.size())); }
+
+// Whether `name` starts with `prefix`, ignoring case.
+bool startsWithFolded(const std::string &name, const std::string &prefix) {
+    return startsWith(lowercase(name), lowercase(prefix));
+}
+
+// Codex's session files for a conversation, anywhere under the folder.
+bool hasRollout(const std::string &folder, const std::string &suffix, int depth) {
+    if (depth > 6)
+        return false;
+    for (const std::string &name : listDirectory(folder)) {
+        const std::string path = folder + "/" + name;
+        if (startsWith(name, "rollout-") && endsWith(name, suffix))
+            return true;
+        if (isDirectory(path) && hasRollout(path, suffix, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
+               std::map<std::string, Strings> programs)
+    : m_stateFile(stateDirectory + "/sessions.json"), m_socketPath(socketPath), m_programs(std::move(programs)) {
+    // Saving waits for a quiet moment, so dragging through a rename or a
+    // reorder writes the file once.
+    m_saveLater.setSingleShot(true);
+    m_saveLater.setInterval(200);
+    m_saveLater.setCallback([this] { save(); });
+
+    // What changed is sent at most once a frame.
+    m_frame.setSingleShot(true);
+    m_frame.setInterval(16);
+    m_frame.setCallback([this] { flush(); });
+
+    m_idle.setSingleShot(true);
+    m_idle.setCallback([this] {
+        bool connected = false;
+        for (const auto &client : m_clients)
+            connected = connected || !client->gone;
+        if (!connected && !anyRunning() && onIdle)
+            onIdle();
+    });
+
+    m_codexWatch.setInterval(2000);
+    m_codexWatch.setCallback([this] { findCodexConversations(); });
+    load();
+}
+
+Daemon::~Daemon() {
+    if (m_saveLater.active())
+        save();
+    for (const auto &client : m_clients) {
+        if (!client->gone) {
+            Loop::instance().unwatch(client->watch);
+            ::close(client->fd);
+        }
+    }
+    m_clients.clear();
+    for (Terminal *terminal : m_terminals)
+        delete terminal;
+    m_terminals.clear();
+    m_closing.clear();
+    if (m_listenFd >= 0) {
+        Loop::instance().unwatch(m_listenWatch);
+        ::close(m_listenFd);
+        ::unlink(m_socketPath.c_str());
+    }
+    if (m_lockFd >= 0)
+        ::close(m_lockFd);
+}
+
+bool Daemon::listen(std::string *error) {
+    const auto fail = [&](const std::string &what) {
+        if (error)
+            *error = what;
+        return false;
+    };
+    const std::string folder = parentPath(m_socketPath);
+    makePath(folder);
+    ::chmod(folder.c_str(), 0700);
+
+    // One crewd to a socket. The lock goes with the process, so a crewd that
+    // crashed doesn't keep the next one out.
+    m_lockFd = ::open((m_socketPath + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (m_lockFd < 0 || ::flock(m_lockFd, LOCK_EX | LOCK_NB) != 0)
+        return fail("another crewd is already running on " + m_socketPath);
+
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (m_socketPath.size() >= sizeof address.sun_path)
+        return fail("the socket's path is too long: " + m_socketPath);
+    std::memcpy(address.sun_path, m_socketPath.c_str(), m_socketPath.size() + 1);
+
+    ::unlink(m_socketPath.c_str());
+    m_listenFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (m_listenFd < 0)
+        return fail(std::strerror(errno));
+    nonblocking(m_listenFd);
+    if (::bind(m_listenFd, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0
+        || ::listen(m_listenFd, 64) != 0) {
+        const std::string what = std::strerror(errno);
+        ::close(m_listenFd);
+        m_listenFd = -1;
+        return fail(what + ": " + m_socketPath);
+    }
+    // Only this user's windows.
+    ::chmod(m_socketPath.c_str(), 0600);
+    m_listenWatch = Loop::instance().watch(m_listenFd, [this] { accept(); });
+    return true;
+}
+
+void Daemon::accept() {
+    for (;;) {
+        const int fd = ::accept(m_listenFd, nullptr, nullptr);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+        nonblocking(fd);
+        serve(fd);
+    }
+}
+
+void Daemon::setIdleExit(int ms) {
+    m_idleMs = ms;
+    m_idle.setInterval(ms);
+    checkIdle();
+}
+
+void Daemon::serve(int fd) {
+    auto client = std::make_unique<Client>();
+    Client *c = client.get();
+    c->fd = fd;
+    c->watch = Loop::instance().watch(fd, [this, c] { readFrom(c); }, [this, c] { writeTo(c); });
+    Loop::instance().setWritable(c->watch, false);
+    m_clients.push_back(std::move(client));
+    checkIdle();
+}
+
+void Daemon::readFrom(Client *client) {
+    char buffer[65536];
+    for (;;) {
+        const ssize_t n = ::read(client->fd, buffer, sizeof buffer);
+        if (n > 0) {
+            client->in.append(buffer, size_t(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        // The window has gone. What it sent first still counts.
+        drop(client);
+        break;
+    }
+    size_t pos = 0;
+    while (client->in.size() - pos >= 4) {
+        const auto *p = reinterpret_cast<const unsigned char *>(client->in.data() + pos);
+        const uint32_t length = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+        if (length > frameLimit) {
+            drop(client);
+            return;
+        }
+        if (client->in.size() - pos - 4 < length)
+            break;
+        bool ok = false;
+        const Value message = Value::fromCbor(client->in.substr(pos + 4, length), &ok);
+        pos += 4 + length;
+        if (!ok || !message.isMap()) {
+            // Not crewd's language: the other end isn't a window.
+            drop(client);
+            return;
+        }
+        handle(client, message);
+    }
+    client->in.erase(0, pos);
+}
+
+void Daemon::writeTo(Client *client) {
+    while (!client->gone && !client->out.empty()) {
+        const ssize_t n = ::send(client->fd, client->out.data(), client->out.size(), sendFlags);
+        if (n > 0) {
+            client->out.erase(0, size_t(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        drop(client);
+        return;
+    }
+    if (!client->gone)
+        Loop::instance().setWritable(client->watch, !client->out.empty());
+}
+
+void Daemon::send(Client *client, const Value &message) {
+    if (client->gone)
+        return;
+    const std::string body = message.toCbor();
+    const uint32_t length = uint32_t(body.size());
+    const char head[4] = {char(length >> 24), char(length >> 16), char(length >> 8), char(length)};
+    const bool waiting = !client->out.empty();
+    client->out.append(head, 4);
+    client->out += body;
+    if (!waiting)
+        writeTo(client);
+}
+
+void Daemon::drop(Client *client) {
+    if (client->gone)
+        return;
+    client->gone = true;
+    Loop::instance().unwatch(client->watch);
+    ::close(client->fd);
+    client->fd = -1;
+    if (client->viewing)
+        client->viewing->removeViewer();
+    client->viewing = nullptr;
+    // Whoever is looping over the clients may still hold it; it goes later.
+    Loop::instance().post([this, alive = std::weak_ptr<bool>(m_alive), client] {
+        if (alive.expired())
+            return;
+        m_clients.erase(std::remove_if(m_clients.begin(), m_clients.end(),
+                                       [client](const auto &c) { return c.get() == client; }),
+                        m_clients.end());
+        checkIdle();
+    });
+}
+
+void Daemon::checkIdle() {
+    if (m_idleMs <= 0)
+        return;
+    bool connected = false;
+    for (const auto &client : m_clients)
+        connected = connected || !client->gone;
+    if (!connected && !anyRunning()) {
+        if (!m_idle.active())
+            m_idle.start();
+    } else {
+        m_idle.stop();
+    }
+}
+
+bool Daemon::anyRunning() const {
+    for (const Terminal *terminal : m_terminals)
+        if (terminal->running())
+            return true;
+    return false;
+}
+
+Terminal *Daemon::terminal(int index) const {
+    return index >= 0 && index < int(m_terminals.size()) ? m_terminals[size_t(index)] : nullptr;
+}
+
+Terminal *Daemon::byId(const std::string &id) const {
+    for (Terminal *terminal : m_terminals)
+        if (terminal->id() == id)
+            return terminal;
+    return nullptr;
+}
+
+void Daemon::handle(Client *client, const Value &message) {
+    if (client->gone)
+        return;
+    const std::string &type = message["t"].toString();
+    if (type == "hello") {
+        if (message["v"].toInt() != protocolVersion) {
+            send(client, Value::map({{"t", "incompatible"}, {"v", protocolVersion}}));
+            return;
+        }
+        client->greeted = true;
+        send(client, Value::map({{"t", "welcome"},
+                                 {"v", protocolVersion},
+                                 {"version", version},
+                                 {"host", hostName()},
+                                 {"home", homePath()},
+                                 {"pid", int64_t(::getpid())}}));
+        send(client, list());
+        return;
+    }
+    // Any crewd stops for `crewd --stop`, whatever version that is: the
+    // installer replaces one with another that way.
+    if (type == "shutdown") {
+        stopAll();
+        if (onShutdown)
+            onShutdown();
+        return;
+    }
+    if (!client->greeted)
+        return;
+
+    const Value &request = message["r"];
+    Terminal *terminal = byId(message["id"].toString());
+    const auto number = [&](const char *key) { return int(message[key].toInt()); };
+
+    if (type == "create") {
+        Value problem;
+        Terminal *made = create(message["agent"].toString(), message["dir"].toString(), message["name"].toString(),
+                                message["skip"].toBool(), &problem);
+        if (made)
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"id", made->id()}}));
+        else
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"problem", problem}}));
+    } else if (type == "complete") {
+        send(client, Value::map({{"t", "reply"},
+                                 {"r", request},
+                                 {"list", Value::strings(completions(message["partial"].toString()))}}));
+    } else if (!terminal) {
+        return;
+    } else if (type == "close") {
+        close(terminal);
+    } else if (type == "restart") {
+        restart(terminal);
+    } else if (type == "rename") {
+        terminal->setName(message["name"].toString());
+    } else if (type == "move") {
+        move(terminal, number("to"));
+    } else if (type == "attach") {
+        // Started the first time a window shows it, at that window's size.
+        terminal->attach(number("rows"), number("cols"));
+        client->watching[terminal] = Watch();
+        send(client, snapshot(terminal));
+    } else if (type == "detach") {
+        client->watching.erase(terminal);
+    } else if (type == "resize") {
+        terminal->resize(number("rows"), number("cols"));
+    } else if (type == "view") {
+        if (client->viewing != terminal) {
+            if (client->viewing)
+                client->viewing->removeViewer();
+            client->viewing = terminal;
+            terminal->addViewer();
+        }
+    } else if (type == "unview") {
+        if (client->viewing == terminal) {
+            terminal->removeViewer();
+            client->viewing = nullptr;
+        }
+    } else if (type == "input") {
+        input(terminal, message);
+    }
+}
+
+void Daemon::input(Terminal *terminal, const Value &message) {
+    if (!terminal->running())
+        return;
+    const auto mod = [](const Value &value) { return VTermModifier(value.toInt()); };
+    if (message.contains("k")) {
+        const Value &k = message["k"];
+        terminal->key(VTermKey(k.at(0).toInt()), mod(k.at(1)));
+    } else if (message.contains("c")) {
+        const Value &c = message["c"];
+        terminal->character(uint32_t(c.at(0).toInt()), mod(c.at(1)));
+    } else if (message.contains("raw")) {
+        terminal->writeRaw(message["raw"].toString());
+    } else if (message.contains("paste")) {
+        terminal->paste(message["paste"].toString());
+    } else if (message.contains("mm")) {
+        const Value &m = message["mm"];
+        terminal->mouseMove(int(m.at(0).toInt()), int(m.at(1).toInt()), mod(m.at(2)));
+    } else if (message.contains("mb")) {
+        const Value &m = message["mb"];
+        terminal->mouseButton(int(m.at(0).toInt()), m.at(1).toBool(), mod(m.at(2)));
+    }
+}
+
+Value Daemon::meta(const Terminal *terminal) const {
+    return Value::map({{"id", terminal->id()},
+                       {"agent", terminal->agent()},
+                       {"dir", terminal->directory()},
+                       {"name", terminal->name()},
+                       {"title", terminal->title()},
+                       {"skip", terminal->skipPermissions()},
+                       {"started", terminal->started()},
+                       {"running", terminal->running()},
+                       {"exit", terminal->exitCode()},
+                       {"problem", int(terminal->problem())},
+                       {"detail", terminal->problemDetail()},
+                       {"busy", terminal->busy()},
+                       {"attention", terminal->attention()}});
+}
+
+Value Daemon::list() const {
+    Value::List sessions;
+    for (const Terminal *terminal : m_terminals)
+        sessions.push_back(meta(terminal));
+    return Value::map({{"t", "sessions"}, {"list", Value(std::move(sessions))}, {"recent", Value::strings(m_recent)}});
+}
+
+void Daemon::broadcast(const Value &message) {
+    for (const auto &client : m_clients)
+        if (client->greeted)
+            send(client.get(), message);
+}
+
+void Daemon::broadcastList() { broadcast(list()); }
+
+void Daemon::broadcastMeta(const Terminal *terminal) {
+    Value message = meta(terminal);
+    message.insert("t", "meta");
+    broadcast(message);
+}
+
+Value Daemon::snapshot(const Terminal *terminal) const {
+    Value::List scrollback, rows;
+    scrollback.reserve(size_t(terminal->scrollbackLines()));
+    for (int line = 0; line < terminal->scrollbackLines(); ++line)
+        scrollback.push_back(encodedRow(terminal->scrollbackLine(line)));
+    for (int row = 0; row < terminal->rows(); ++row)
+        rows.push_back(encodedRow(terminal->screenRow(row)));
+    return Value::map({{"t", "snapshot"},
+                       {"id", terminal->id()},
+                       {"size", Value::array({terminal->rows(), terminal->cols()})},
+                       {"sb", Value(std::move(scrollback))},
+                       {"rows", Value(std::move(rows))},
+                       {"cur", cursorOf(terminal)},
+                       {"alt", terminal->altScreen()},
+                       {"mouse", terminal->mouseMode()}});
+}
+
+void Daemon::touch(Terminal *terminal, const std::function<void(Watch &)> &change) {
+    bool any = false;
+    for (const auto &client : m_clients) {
+        auto it = client->watching.find(terminal);
+        if (it == client->watching.end())
+            continue;
+        change(it->second);
+        any = true;
+    }
+    if (any && !m_frame.active())
+        m_frame.start();
+}
+
+// Scrollback goes as a list of what happened to it, in order: a line pushed,
+// -1 for the newest taken back, 0 for all of it cleared.
+void Daemon::line(Terminal *terminal, const Value &what) {
+    touch(terminal, [&](Watch &watch) {
+        if (watch.resync)
+            return;
+        if (watch.lines.size() >= linesLimit) {
+            watch.lines.clear();
+            watch.resync = true;
+            return;
+        }
+        watch.lines.push_back(what);
+    });
+}
+
+void Daemon::flush() {
+    bool behind = false;
+    for (const auto &c : m_clients) {
+        Client *client = c.get();
+        for (auto &[terminal, watch] : client->watching) {
+            if (client->gone)
+                break;
+            if (watch.empty())
+                continue;
+            if (client->out.size() > backlogLimit) {
+                behind = true;
+                break;
+            }
+            // Too much scrollback went by while the window was behind: it
+            // gets the whole screen again instead.
+            if (watch.resync) {
+                send(client, snapshot(terminal));
+                watch = Watch();
+                continue;
+            }
+            Value update = Value::map({{"t", "update"},
+                                       {"id", terminal->id()},
+                                       {"cur", cursorOf(terminal)},
+                                       {"alt", terminal->altScreen()},
+                                       {"mouse", terminal->mouseMode()},
+                                       {"sb", terminal->scrollbackLines()}});
+            if (watch.size) {
+                update.insert("size", Value::array({terminal->rows(), terminal->cols()}));
+                for (int row = 0; row < terminal->rows(); ++row)
+                    watch.rows.insert(row);
+            }
+            if (!watch.lines.empty())
+                update.insert("lines", Value(std::move(watch.lines)));
+            if (!watch.rows.empty()) {
+                Value::List rows;
+                for (const int row : watch.rows) {
+                    if (row < 0 || row >= terminal->rows())
+                        continue;
+                    rows.push_back(Value::array({row, encodedRow(terminal->screenRow(row))}));
+                }
+                update.insert("rows", Value(std::move(rows)));
+            }
+            send(client, update);
+            watch = Watch();
+        }
+    }
+    if (behind)
+        m_frame.start(50);
+    else
+        m_frame.setInterval(16);
+}
+
+Terminal *Daemon::create(const std::string &agent, const std::string &directory, const std::string &name,
+                         bool skipPermissions, Value *problem) {
+    const auto fail = [problem](const std::string &code, const std::string &arg = {}) -> Terminal * {
+        if (problem)
+            *problem = Value::map({{"code", code}, {"arg", arg}});
+        return nullptr;
+    };
+    if (!knownAgent(agent))
+        return fail("agent");
+    const std::string path = expandPath(trimmed(directory).empty() ? "~" : directory);
+    if (!exists(path))
+        return fail("missing", displayPath(path));
+    if (!isDirectory(path))
+        return fail("file", displayPath(path));
+
+    Terminal *terminal = add(newUuid(), agent, cleanPath(path), name, skipPermissions);
+    remember(terminal->directory());
+    broadcastList();
+    saveLater();
+    return terminal;
+}
+
+Terminal *Daemon::add(const std::string &id, const std::string &agent, const std::string &directory,
+                      const std::string &name, bool skipPermissions) {
+    auto *terminal = new Terminal(id, agent, directory);
+    terminal->setSkipPermissions(skipPermissions);
+    if (!trimmed(name).empty())
+        terminal->setName(name);
+    terminal->setCommand(commandFor(terminal));
+
+    Terminal::Events &on = terminal->on;
+    on.state = [this, terminal] { stateChanged(terminal); };
+    on.name = [this, terminal] {
+        broadcastMeta(terminal);
+        saveLater();
+    };
+    on.title = on.busy = on.attention = [this, terminal] { broadcastMeta(terminal); };
+    on.rows = [this, terminal](int from, int to) {
+        touch(terminal, [from, to](Watch &watch) {
+            for (int row = from; row < to; ++row)
+                watch.rows.insert(row);
+        });
+    };
+    on.cursor = [this, terminal] { touch(terminal, [](Watch &watch) { watch.cursor = true; }); };
+    on.resized = [this, terminal] { touch(terminal, [](Watch &watch) { watch.size = true; }); };
+    on.pushed = [this, terminal](const Cells &cells) { line(terminal, encodedRow(cells)); };
+    on.popped = [this, terminal] { line(terminal, -1); };
+    on.cleared = [this, terminal] { line(terminal, 0); };
+    on.bell = [this, terminal] { broadcast(Value::map({{"t", "bell"}, {"id", terminal->id()}})); };
+
+    m_terminals.push_back(terminal);
+    return terminal;
+}
+
+void Daemon::stateChanged(Terminal *terminal) {
+    if (terminal->agent() == "codex" && terminal->conversation().empty()) {
+        if (terminal->running()) {
+            m_codexStarted[terminal] = nowMs();
+            if (!m_codexWatch.active())
+                m_codexWatch.start();
+        } else if (m_codexStarted.count(terminal)) {
+            // Its last words may have been the first that were saved.
+            findCodexConversations();
+            m_codexStarted.erase(terminal);
+        }
+    }
+    if (!terminal->running() && m_restartPending.erase(terminal)) {
+        terminal->setCommand(commandFor(terminal));
+        terminal->start();
+    }
+    broadcastMeta(terminal);
+    checkIdle();
+}
+
+Strings Daemon::commandFor(const Terminal *terminal) const {
+    if (auto it = m_programs.find(terminal->agent()); it != m_programs.end())
+        return it->second;
+
+    // Claude Code and Antigravity spell it the same way; Codex its own way.
+    const std::string flags = !terminal->skipPermissions() ? ""
+        : terminal->agent() == "codex"                     ? " --dangerously-bypass-approvals-and-sandbox"
+                                                           : " --dangerously-skip-permissions";
+    std::string script;
+    if (terminal->agent() == "claude") {
+        // Every Claude Code agent has its own conversation id, so each one
+        // picks up its own conversation when crewd starts it again, even when
+        // several share a folder. The conversation only exists once something
+        // has been said; until then the id starts a new one.
+        script = "id=" + shellQuote(terminal->id()) + "\n"
+               + "home=${CLAUDE_CONFIG_DIR:-}\n"
+                 "if [ -z \"$home\" ] && command -v omarchy-agent-account-home >/dev/null 2>&1; then\n"
+                 "  home=$(omarchy-agent-account-home claude 2>/dev/null)\n"
+                 "fi\n"
+                 "home=${home:-$HOME/.claude}\n"
+                 "if ls \"$home\"/projects/*/\"$id\".jsonl >/dev/null 2>&1; then\n"
+                 "  exec claude --resume \"$id\""
+               + flags + "\nfi\nexec claude --session-id \"$id\"" + flags + "\n";
+    } else if (terminal->agent() == "codex" && !terminal->conversation().empty()
+               && codexConversationExists(terminal->conversation())) {
+        script = "exec codex resume " + shellQuote(terminal->conversation()) + flags + "\n";
+    } else {
+        script = "exec " + terminal->agent() + flags + "\n";
+    }
+    // The user's login shell, which macOS and servers may only say in the
+    // password database.
+    std::string shell = env("SHELL");
+    if (shell.empty())
+        if (const passwd *user = ::getpwuid(::getuid()); user && user->pw_shell && *user->pw_shell)
+            shell = user->pw_shell;
+    if (shell.empty())
+        shell = "/bin/sh";
+    // A login, interactive shell reads the same profile and rc files a
+    // terminal does, which is where tools like mise put the agents on PATH.
+    // The script is POSIX sh, so it runs in sh when the login shell is fish.
+    if (endsWith(shell, "/fish"))
+        return {shell, "-l", "-i", "-c", "exec sh -c " + shellQuote(script)};
+    return {shell, "-l", "-i", "-c", script};
+}
+
+bool Daemon::knownAgent(const std::string &agent) { return agent == "claude" || agent == "agy" || agent == "codex"; }
+
+void Daemon::close(Terminal *terminal) {
+    auto it = std::find(m_terminals.begin(), m_terminals.end(), terminal);
+    if (it == m_terminals.end())
+        return;
+    m_terminals.erase(it);
+    terminal->stop();
+    m_restartPending.erase(terminal);
+    m_codexStarted.erase(terminal);
+    for (const auto &client : m_clients) {
+        client->watching.erase(terminal);
+        if (client->viewing == terminal)
+            client->viewing = nullptr;
+    }
+    // It goes once the process has had a moment to hear the hang-up.
+    terminal->on = {};
+    m_closing.emplace_back(terminal);
+    Loop::instance().after(4000, [this, alive = std::weak_ptr<bool>(m_alive), terminal] {
+        if (alive.expired())
+            return;
+        m_closing.erase(std::remove_if(m_closing.begin(), m_closing.end(),
+                                       [terminal](const auto &t) { return t.get() == terminal; }),
+                        m_closing.end());
+    });
+    broadcastList();
+    saveLater();
+    checkIdle();
+}
+
+void Daemon::restart(Terminal *terminal) {
+    if (terminal->running()) {
+        m_restartPending.insert(terminal);
+        terminal->stop();
+        return;
+    }
+    terminal->setCommand(commandFor(terminal));
+    terminal->start();
+}
+
+void Daemon::move(Terminal *terminal, int to) {
+    auto it = std::find(m_terminals.begin(), m_terminals.end(), terminal);
+    if (it == m_terminals.end())
+        return;
+    const int from = int(it - m_terminals.begin());
+    to = std::clamp(to, 0, int(m_terminals.size()) - 1);
+    if (from == to)
+        return;
+    m_terminals.erase(it);
+    m_terminals.insert(m_terminals.begin() + to, terminal);
+    broadcastList();
+    saveLater();
+}
+
+void Daemon::stopAll() {
+    for (Terminal *terminal : m_terminals)
+        terminal->stop();
+}
+
+std::string Daemon::displayPath(const std::string &path) const {
+    const std::string home = homePath();
+    if (path == home)
+        return "~";
+    if (home != "/" && startsWith(path, home + "/"))
+        return "~" + path.substr(home.size());
+    return path;
+}
+
+std::string Daemon::expandPath(const std::string &path) const {
+    const std::string clean = trimmed(path);
+    if (clean == "~")
+        return homePath();
+    if (startsWith(clean, "~/"))
+        return homePath() + clean.substr(1);
+    if (!startsWith(clean, "/"))
+        return homePath() + "/" + clean;
+    return clean;
+}
+
+Strings Daemon::completions(const std::string &partial) const {
+    const std::string expanded = expandPath(partial.empty() ? "~/" : partial);
+    const bool inside = partial.empty() || endsWith(partial, "/");
+    const std::string folder = inside ? expanded : parentPath(expanded);
+    const std::string prefix = inside ? "" : fileName(expanded);
+    Strings names;
+    for (const std::string &name : listDirectory(folder)) {
+        // Hidden folders only when the user has started typing one.
+        if (startsWith(name, ".") && !startsWith(prefix, "."))
+            continue;
+        if (startsWithFolded(name, prefix) && isDirectory(folder + "/" + name))
+            names.push_back(name);
+    }
+    std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) {
+        const std::string la = lowercase(a), lb = lowercase(b);
+        return la != lb ? la < lb : a < b;
+    });
+    Strings found;
+    for (const std::string &name : names)
+        found.push_back(displayPath(cleanPath(folder + "/" + name)) + "/");
+    return found;
+}
+
+void Daemon::remember(const std::string &directory) {
+    m_recent.erase(std::remove(m_recent.begin(), m_recent.end(), directory), m_recent.end());
+    m_recent.insert(m_recent.begin(), directory);
+    if (m_recent.size() > recentLimit)
+        m_recent.resize(recentLimit);
+}
+
+void Daemon::saveLater() { m_saveLater.start(); }
+
+void Daemon::load() {
+    std::string contents;
+    if (!readFile(m_stateFile, &contents))
+        return;
+    const Value state = Value::fromJson(contents);
+    for (const Value &entry : state["sessions"].list()) {
+        const std::string &agent = entry["agent"].toString();
+        const std::string &directory = entry["directory"].toString();
+        if (!knownAgent(agent) || directory.empty())
+            continue;
+        const std::string &id = entry["id"].toString();
+        Terminal *terminal = add(id.empty() ? newUuid() : id, agent, directory, entry["name"].toString(),
+                                 entry["skipPermissions"].toBool());
+        if (const std::string &conversation = entry["conversation"].toString(); !conversation.empty()) {
+            terminal->setConversation(conversation);
+            terminal->setCommand(commandFor(terminal));
+        }
+    }
+    for (const Value &value : state["recent"].list())
+        if (!value.toString().empty())
+            m_recent.push_back(value.toString());
+}
+
+void Daemon::save() {
+    m_saveLater.stop();
+    // What the window kept here before it had a file of its own stays, so a
+    // window that hasn't moved it yet still finds it.
+    Value state;
+    if (std::string contents; readFile(m_stateFile, &contents))
+        state = Value::fromJson(contents);
+    if (!state.isMap())
+        state = Value::map();
+    Value::List sessions;
+    for (const Terminal *terminal : m_terminals) {
+        sessions.push_back(Value::map({{"id", terminal->id()},
+                                       {"agent", terminal->agent()},
+                                       {"directory", terminal->directory()},
+                                       {"name", terminal->name()},
+                                       {"skipPermissions", terminal->skipPermissions()},
+                                       {"conversation", terminal->conversation()}}));
+    }
+    state.insert("sessions", Value(std::move(sessions)));
+    state.insert("recent", Value::strings(m_recent));
+    makePath(parentPath(m_stateFile));
+    writeFileAtomically(m_stateFile, state.toJson());
+}
+
+// Where Codex keeps its conversations: $CODEX_HOME, else the Omarchy agent
+// account's home, else ~/.codex.
+Strings Daemon::codexSessionFolders() const {
+    if (!m_codexFolders.empty())
+        return m_codexFolders;
+    std::string home = env("CODEX_HOME");
+    if (home.empty() && !findExecutable("omarchy-agent-account-home").empty())
+        home = commandOutput({"omarchy-agent-account-home", "codex"});
+    if (home.empty())
+        home = homePath() + "/.codex";
+    m_codexFolders = {home + "/sessions", home + "/archived_sessions"};
+    return m_codexFolders;
+}
+
+bool Daemon::codexConversationExists(const std::string &id) const {
+    for (const std::string &folder : codexSessionFolders())
+        if (hasRollout(folder, id + ".jsonl", 0))
+            return true;
+    return false;
+}
+
+void Daemon::findCodexConversations() {
+    if (m_codexStarted.empty()) {
+        m_codexWatch.stop();
+        return;
+    }
+    int64_t earliest = nowMs();
+    for (const auto &entry : m_codexStarted)
+        earliest = std::min(earliest, entry.second);
+    // A little slack for clocks that read files and clocks that write them.
+    earliest -= 2000;
+
+    // Every conversation that began since the earliest waiting agent did,
+    // oldest first, with the folder it began in.
+    struct Found {
+        int64_t began;
+        std::string id, directory;
+    };
+    std::vector<Found> found;
+    std::set<std::string> taken;
+    for (const Terminal *terminal : m_terminals)
+        if (!terminal->conversation().empty())
+            taken.insert(terminal->conversation());
+    const std::string folder = codexSessionFolders().front();
+    // Sessions are filed by the day they began, in local time, so only the
+    // days since then are read: a day either side covers any time zone.
+    constexpr int64_t day = 24 * 60 * 60 * 1000;
+    const int64_t last = nowMs() + day;
+    std::set<std::string> days;
+    for (int64_t when = earliest - day; when <= last; when += day)
+        days.insert(utcDayPath(when));
+    days.insert(utcDayPath(last));
+    for (const std::string &dated : days) {
+        const std::string path = folder + dated;
+        for (const std::string &name : listDirectory(path)) {
+            if (!startsWith(name, "rollout-") || !endsWith(name, ".jsonl"))
+                continue;
+            const std::string file = path + "/" + name;
+            if (modifiedMs(file) < earliest)
+                continue;
+            std::string first;
+            if (!readFirstLine(file, &first))
+                continue;
+            const Value line = Value::fromJson(first);
+            const Value &meta = line["payload"];
+            const std::string &id = meta["id"].toString();
+            const int64_t began = parseIsoTime(meta["timestamp"].toString());
+            if (line["type"].toString() != "session_meta" || id.empty() || taken.count(id) || began < 0
+                || began < earliest)
+                continue;
+            found.push_back({began, id, canonicalPath(meta["cwd"].toString())});
+        }
+    }
+    std::stable_sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.began < b.began; });
+
+    // Agents claim them in the order they started; two that started in the
+    // same millisecond, in the order they're listed.
+    std::vector<Terminal *> waiting;
+    for (Terminal *terminal : m_terminals)
+        if (m_codexStarted.count(terminal))
+            waiting.push_back(terminal);
+    std::stable_sort(waiting.begin(), waiting.end(),
+                     [this](Terminal *a, Terminal *b) { return m_codexStarted.at(a) < m_codexStarted.at(b); });
+    bool changed = false;
+    for (Terminal *terminal : waiting) {
+        const int64_t started = m_codexStarted.at(terminal) - 2000;
+        const std::string directory = canonicalPath(terminal->directory());
+        for (size_t i = 0; i < found.size(); ++i) {
+            if (found[i].began < started || found[i].directory != directory)
+                continue;
+            terminal->setConversation(found[i].id);
+            terminal->setCommand(commandFor(terminal));
+            m_codexStarted.erase(terminal);
+            found.erase(found.begin() + long(i));
+            changed = true;
+            break;
+        }
+    }
+    if (changed)
+        saveLater();
+    if (m_codexStarted.empty())
+        m_codexWatch.stop();
+}
+
+} // namespace crewd

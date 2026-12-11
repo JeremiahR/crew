@@ -17,7 +17,7 @@
 #include <csignal>
 
 #include "backend.h"
-#include "daemon.h"
+#include "embeddedcrewd.h"
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
@@ -51,11 +51,9 @@ int main(int argc, char *argv[]) {
     // screenshot never starts or resizes the real ones.
     const bool looking = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
     QTemporaryDir lookFolder;
-    std::unique_ptr<Daemon> lookDaemon;
-    if (looking) {
-        lookDaemon = std::make_unique<Daemon>(lookFolder.path(), lookFolder.path() + "/crewd.sock");
-        lookDaemon->listen();
-    }
+    std::unique_ptr<EmbeddedCrewd> lookDaemon;
+    if (looking)
+        lookDaemon = std::make_unique<EmbeddedCrewd>(lookFolder.path(), lookFolder.path() + "/crewd.sock");
     Backend backend(looking ? lookFolder.path() : QString(), looking ? lookDaemon->socketPath() : QString());
 
     QQmlApplicationEngine engine;

@@ -5,6 +5,8 @@
 
 #include <QCborArray>
 #include <QDir>
+#include <QFile>
+#include <QRegularExpression>
 #include <QLocalSocket>
 #include <QProcess>
 
@@ -15,19 +17,24 @@ constexpr int retryLongest = 30 * 1000;
 
 } // namespace
 
-Host::Host(const QString &key, const QStringList &command, QObject *parent)
-    : QObject(parent), m_key(key), m_command(command) {
+Host::Host(const QString &key, const QStringList &command, const QStringList &installCommand, QObject *parent)
+    : QObject(parent), m_key(key), m_command(command), m_installCommand(installCommand) {
     m_retry.setSingleShot(true);
     connect(&m_retry, &QTimer::timeout, this, &Host::connectTo);
 }
 
 Host *Host::overSocket(const QString &key, const QString &socketPath, QObject *parent) {
-    auto *host = new Host(key, {}, parent);
+    auto *host = new Host(key, {}, {}, parent);
     host->m_socketPath = socketPath;
     return host;
 }
 
 Host::~Host() {
+    if (m_installer) {
+        m_installer->disconnect(this);
+        m_installer->kill();
+        m_installer->waitForFinished(500);
+    }
     // The relay goes once its stdin closes; ssh with it.
     if (m_process) {
         m_process->disconnect(this);
@@ -41,10 +48,95 @@ Host::~Host() {
 void Host::start() { connectTo(); }
 
 void Host::retry() {
+    if (m_installer)
+        return;
     m_retryDelay = 500;
     m_incompatible = false;
     m_retry.stop();
     connectTo();
+}
+
+bool Host::installable() const {
+    return (m_missing || m_incompatible) && !m_installCommand.isEmpty() && !m_installer;
+}
+
+void Host::install() {
+    if (m_installer || m_installCommand.isEmpty())
+        return;
+    QFile bundle(":/crewd-bundle.tar.gz");
+    if (!bundle.open(QIODevice::ReadOnly))
+        return;
+    m_retry.stop();
+    if (m_process || m_socket)
+        lost(m_error);
+    m_retry.stop();
+
+    // The bundle unpacks in a folder of its own there, and its installer
+    // runs from it. The command is the same whatever the login shell is.
+    const QString remote = QStringLiteral("sh -c 'd=$(mktemp -d \"${TMPDIR:-/tmp}/crewd.XXXXXX\") && cd \"$d\" "
+                                          "&& tar xzf - && exec sh crewd/install.sh%1'")
+                               .arg(m_incompatible ? QStringLiteral(" replace") : QString());
+
+    m_installOutput.clear();
+    m_installErrors.clear();
+    m_progress = tr("Sending crewd to %1…").arg(name());
+    m_installer = new QProcess(this);
+    connect(m_installer, &QProcess::readyReadStandardOutput, this, [this] {
+        m_installOutput += QString::fromUtf8(m_installer->readAllStandardOutput());
+        // Its latest step, as the window words it.
+        const QStringList lines = m_installOutput.split('\n', Qt::SkipEmptyParts);
+        for (const QString &line : lines) {
+            if (line == "crew: building")
+                m_progress = tr("Building crewd on %1…").arg(name());
+            else if (line == "crew: installing")
+                m_progress = tr("Installing crewd on %1…").arg(name());
+        }
+        emit stateChanged();
+    });
+    connect(m_installer, &QProcess::readyReadStandardError, this, [this] {
+        m_installErrors += QString::fromUtf8(m_installer->readAllStandardError());
+        if (m_installErrors.size() > 8192)
+            m_installErrors = m_installErrors.right(8192);
+    });
+    connect(m_installer, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
+        installFinished(status == QProcess::NormalExit ? exitCode : -1);
+    });
+    connect(m_installer, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            installFinished(-1);
+    });
+    setStatus(QStringLiteral("installing"), {});
+    m_installer->start(m_installCommand.value(0), m_installCommand.mid(1) << remote);
+    m_installer->write(bundle.readAll());
+    m_installer->closeWriteChannel();
+}
+
+void Host::installFinished(int exitCode) {
+    if (!m_installer)
+        return;
+    m_installer->disconnect(this);
+    m_installer->deleteLater();
+    m_installer = nullptr;
+    m_progress.clear();
+    m_installWhenMissing = false;
+    if (exitCode == 0 && m_installOutput.contains("crew: done")) {
+        m_missing = false;
+        m_incompatible = false;
+        setStatus(QStringLiteral("connecting"));
+        retry();
+        return;
+    }
+    QString reason;
+    static const QRegularExpression noCompiler("^crew: no-compiler (.*)$", QRegularExpression::MultilineOption);
+    if (const QRegularExpressionMatch match = noCompiler.match(m_installOutput); match.hasMatch()) {
+        reason = tr("Crew has no ready-made crewd for %1 (%2), and there's no C++ compiler there to build one. "
+                    "Install one there, then install crewd again.")
+                     .arg(name(), match.captured(1).trimmed());
+    } else {
+        const QStringList said = m_installErrors.split('\n', Qt::SkipEmptyParts);
+        reason = tr("Couldn't install crewd on %1. %2").arg(name(), said.isEmpty() ? QString() : said.last().trimmed());
+    }
+    setStatus(QStringLiteral("offline"), reason.trimmed());
 }
 
 QString Host::name() const {
@@ -142,8 +234,10 @@ void Host::lost(const QString &why) {
         while (!said.isEmpty() && said.last().trimmed().isEmpty())
             said.removeLast();
         const QString last = said.isEmpty() ? QString() : said.last().trimmed();
-        if (last.contains("crewd") && (last.contains("not found") || last.contains("No such file")))
+        if (last.contains("crewd") && (last.contains("not found") || last.contains("No such file"))) {
             reason = tr("crewd isn't installed on %1.").arg(name());
+            m_missing = true;
+        }
         else if (!last.isEmpty())
             reason = last;
         else
@@ -174,7 +268,13 @@ void Host::lost(const QString &why) {
         reply({{"lost", true}});
     setStatus(QStringLiteral("offline"), reason);
 
-    if (!m_incompatible) {
+    // A computer just added gets crewd without asking; otherwise the window
+    // offers to install it, and doesn't keep trying meanwhile.
+    if (m_missing && m_installWhenMissing && !m_installCommand.isEmpty()) {
+        install();
+        return;
+    }
+    if (!m_incompatible && !installable()) {
         m_retry.start(m_retryDelay);
         m_retryDelay = qMin(retryLongest, m_retryDelay * 2);
     }
@@ -202,15 +302,15 @@ void Host::received(const QCborMap &message) {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
         m_retryDelay = 500;
+        m_missing = false;
         emit nameChanged();
         setStatus(QStringLiteral("connected"));
         for (Session *session : std::as_const(m_sessions))
             session->reattach();
     } else if (type == "incompatible") {
         m_incompatible = true;
-        m_error = tr("crewd on %1 is a different version from this window. Update Crew there, and run crewd --stop "
-                     "to restart it.")
-                      .arg(name());
+        m_error = tr("crewd there is a different version from this window's. Updating it stops the agents running "
+                     "there.");
         lost(m_error);
     } else if (type == "sessions") {
         QList<Session *> sessions;

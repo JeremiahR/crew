@@ -1,26 +1,14 @@
 #include "wire.h"
 
 #include <QCborValue>
-#include <QDir>
 #include <QIODevice>
-#include <QStandardPaths>
 #include <QtEndian>
 
 #include <cstring>
-#include <unistd.h>
 
 namespace {
 
-// Bigger than any screen or snapshot; anything larger is a stream that isn't
-// crewd's.
-constexpr quint32 frameLimit = 64 * 1024 * 1024;
-
-int packAttrs(const VTermScreenCellAttrs &a) {
-    return int(a.bold) | int(a.underline) << 1 | int(a.italic) << 3 | int(a.blink) << 4 | int(a.reverse) << 5
-         | int(a.conceal) << 6 | int(a.strike) << 7 | int(a.font) << 8 | int(a.dwl) << 12 | int(a.dhl) << 13
-         | int(a.small) << 15 | int(a.baseline) << 16;
-}
-
+// crewd packs these in crewd/rows.cpp; the two change together.
 VTermScreenCellAttrs unpackAttrs(qint64 v) {
     VTermScreenCellAttrs a;
     std::memset(&a, 0, sizeof a);
@@ -39,14 +27,6 @@ VTermScreenCellAttrs unpackAttrs(qint64 v) {
     return a;
 }
 
-// The color's type flags above 24 bits of either an index or RGB.
-qint64 packColor(const VTermColor &c) {
-    const qint64 type = c.type;
-    if (VTERM_COLOR_IS_INDEXED(&c))
-        return type << 24 | c.indexed.idx;
-    return type << 24 | qint64(c.rgb.red) << 16 | qint64(c.rgb.green) << 8 | c.rgb.blue;
-}
-
 VTermColor unpackColor(qint64 v) {
     VTermColor c;
     std::memset(&c, 0, sizeof c);
@@ -61,40 +41,9 @@ VTermColor unpackColor(qint64 v) {
     return c;
 }
 
-int codepoints(const VTermScreenCell &cell) {
-    int n = 0;
-    while (n < VTERM_MAX_CHARS_PER_CELL && cell.chars[n] && cell.chars[n] != uint32_t(-1))
-        ++n;
-    return n;
-}
-
-bool isBlank(const VTermScreenCell &cell) {
-    return (cell.chars[0] == 0 || cell.chars[0] == ' ') && VTERM_COLOR_IS_DEFAULT_BG(&cell.bg)
-        && !cell.attrs.reverse && !cell.attrs.underline && !cell.attrs.strike;
-}
-
-QString fromCodepoint(uint32_t c) {
-    const char32_t ch = c;
-    return QString::fromUcs4(&ch, 1);
-}
-
 } // namespace
 
 namespace wire {
-
-QString defaultSocketPath() {
-    if (const QString path = qEnvironmentVariable("CREW_SOCKET"); !path.isEmpty())
-        return path;
-    QString folder = qEnvironmentVariable("XDG_RUNTIME_DIR");
-    folder = folder.isEmpty() ? QStringLiteral("/tmp/crew-%1").arg(::getuid()) : folder + "/crew";
-    return folder + "/crewd.sock";
-}
-
-QString defaultStateDirectory() {
-    if (const QString path = qEnvironmentVariable("CREW_STATE"); !path.isEmpty())
-        return path;
-    return QDir::homePath() + "/.config/crew";
-}
 
 VTermScreenCell blankCell() {
     VTermScreenCell cell;
@@ -103,37 +52,6 @@ VTermScreenCell blankCell() {
     cell.fg.type = VTERM_COLOR_DEFAULT_FG;
     cell.bg.type = VTERM_COLOR_DEFAULT_BG;
     return cell;
-}
-
-QCborArray encodeRow(const VTermScreenCell *cells, int count) {
-    while (count > 0 && isBlank(cells[count - 1]))
-        --count;
-    QCborArray runs;
-    int i = 0;
-    while (i < count) {
-        const VTermScreenCell &first = cells[i];
-        const int width = first.width >= 2 ? 2 : 1;
-        const qint64 attrs = packAttrs(first.attrs), fg = packColor(first.fg), bg = packColor(first.bg);
-        if (codepoints(first) > 1) {
-            QString text;
-            for (int k = 0; k < codepoints(first); ++k)
-                text += fromCodepoint(first.chars[k]);
-            runs.append(QCborArray{attrs, fg, bg, width, text, true});
-            i += width;
-            continue;
-        }
-        QString text;
-        while (i < count) {
-            const VTermScreenCell &cell = cells[i];
-            if ((cell.width >= 2 ? 2 : 1) != width || codepoints(cell) > 1 || packAttrs(cell.attrs) != attrs
-                || packColor(cell.fg) != fg || packColor(cell.bg) != bg)
-                break;
-            text += codepoints(cell) == 0 ? QStringLiteral(" ") : fromCodepoint(cell.chars[0]);
-            i += width;
-        }
-        runs.append(QCborArray{attrs, fg, bg, width, text});
-    }
-    return runs;
 }
 
 QVector<VTermScreenCell> decodeRow(const QCborArray &runs, int cols) {
@@ -204,7 +122,7 @@ void Channel::read() {
     QPointer<Channel> self(this);
     while (self && m_buffer.size() >= 4) {
         const quint32 length = qFromBigEndian<quint32>(m_buffer.constData());
-        if (length > frameLimit) {
+        if (length > crewd::frameLimit) {
             m_garbled = true;
             emit garbled();
             return;

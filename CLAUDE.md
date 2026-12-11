@@ -9,9 +9,14 @@ nearby code.
 
 - **Keep platform code in one place.** Put OS-specific code behind
   `#ifdef __APPLE__` / `Q_OS_MACOS` in the few files that need it (e.g. pty
-  setup in `terminal.cpp`), not spread across the app. Prefer Qt APIs
-  (`QStandardPaths`, `QProcess`, `QFileSystemWatcher`) over POSIX or Linux
-  calls when Qt has one.
+  setup in `crewd/terminal.cpp`), not spread across the app. In the window
+  (`src/`), prefer Qt APIs (`QStandardPaths`, `QProcess`,
+  `QFileSystemWatcher`) over POSIX or Linux calls when Qt has one.
+- **crewd is plain C++.** `crewd/` uses POSIX and libvterm and nothing
+  else, so it builds as one static binary for any Linux and as a macOS one
+  (`bin/build-crewd`), and with only a compiler on a server. Don't add Qt or
+  any other library to it; the window shares only `crewd/protocol.h`, and
+  talks to it through the wire format.
 - **No Linux-only APIs.** That means no `/proc`, inotify, epoll, `prctl`, or
   `<pty.h>` (macOS has `forkpty` in `<util.h>`). If one can't be avoided, wrap
   it and give macOS its own path.
@@ -29,7 +34,7 @@ nearby code.
 - **Build and packaging.** Keep `CMakeLists.txt` building on both platforms.
   Linux installs a `.desktop` file and a hicolor icon; macOS will need an app
   bundle (`MACOSX_BUNDLE`, `Info.plist`, `.icns`, `macdeployqt`). Keep
-  dependencies (Qt 6, libvterm) to ones available from Homebrew as well as
-  Arch.
+  dependencies (Qt 6) to ones available from Homebrew as well as Arch;
+  libvterm is vendored in `3rdparty/libvterm`.
 - **Tests.** New tests should pass on both platforms. CI only runs on Arch
   today, so call out anything you couldn't check on macOS.

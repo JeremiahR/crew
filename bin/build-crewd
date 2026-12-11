@@ -1,0 +1,64 @@
+#!/bin/bash
+# Builds crewd, ready to run, for every system a Crew window may install it
+# on, into dist/: static Linux binaries (musl) for x86_64 and aarch64, and
+# macOS ones for both. The window carries them, and installs the one that
+# fits on a computer it reaches over ssh (crewd/install.sh).
+#
+# It cross-compiles them all here with zig, in a podman container, so it
+# needs podman and nothing else. Without them the window carries only
+# crewd's source, and builds crewd on the computer instead.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+dist="$root/dist"
+targets=(linux-x86_64:x86_64-linux-musl linux-aarch64:aarch64-linux-musl
+         darwin-x86_64:x86_64-macos darwin-aarch64:aarch64-macos)
+
+# Nothing to do when every binary is newer than everything it's built from.
+fresh=1
+for target in "${targets[@]}"; do
+    out="$dist/crewd-${target%%:*}"
+    if [ ! -f "$out" ] || [ -n "$(find "$root/crewd" "$root/3rdparty/libvterm" -newer "$out" -print -quit)" ]; then
+        fresh=0
+    fi
+done
+if [ "$fresh" = 1 ] && [ "${1:-}" != --force ]; then
+    exit 0
+fi
+
+if ! command -v podman >/dev/null 2>&1; then
+    echo "build-crewd: podman isn't installed, so the window will build crewd on other computers instead." >&2
+    exit 0
+fi
+
+image=localhost/crew-zig
+if ! podman image exists "$image"; then
+    podman build --quiet -t "$image" -f - "$root" >/dev/null <<'EOF'
+FROM docker.io/library/alpine:3.22
+RUN apk add --no-cache zig
+EOF
+fi
+
+mkdir -p "$dist"
+specs=$(printf '%s ' "${targets[@]}")
+podman run --rm --network=none \
+    -v "$root/crewd:/src/crewd:ro,Z" -v "$root/3rdparty:/src/3rdparty:ro,Z" -v "$dist:/dist:Z" \
+    -v crew-zig-cache:/root/.cache/zig \
+    "$image" sh -euc '
+for spec in '"$specs"'; do
+    name=${spec%%:*}
+    target=${spec#*:}
+    work=/tmp/$name
+    mkdir -p "$work"
+    for source in /src/3rdparty/libvterm/src/*.c; do
+        zig cc -target "$target" -O2 -std=c99 -w -I/src/3rdparty/libvterm/include \
+            -c "$source" -o "$work/$(basename "$source" .c).o"
+    done
+    static=
+    case "$target" in *linux*) static=-static ;; esac
+    zig c++ -target "$target" -O2 -std=c++17 -s $static -I/src/3rdparty/libvterm/include \
+        /src/crewd/*.cpp "$work"/*.o -o "$work/crewd"
+    mv "$work/crewd" "/dist/crewd-$name"
+    echo "built crewd-$name"
+done
+'

@@ -27,23 +27,40 @@ class Host : public QObject {
     Q_PROPERTY(QString key READ key CONSTANT)
     Q_PROPERTY(QString name READ name NOTIFY nameChanged)
     Q_PROPERTY(bool local READ isLocal CONSTANT)
-    // connecting, connected or offline.
+    // connecting, connected, installing (crewd, there) or offline.
     Q_PROPERTY(QString status READ status NOTIFY stateChanged)
     Q_PROPERTY(bool connected READ connected NOTIFY stateChanged)
     // Why it's offline, in words for the user.
     Q_PROPERTY(QString error READ error NOTIFY stateChanged)
     Q_PROPERTY(QStringList recentDirectories READ recentDirectories NOTIFY recentDirectoriesChanged)
     Q_PROPERTY(int sessionCount READ sessionCount NOTIFY sessionsChanged)
+    // crewd isn't there, or is another version, and the window can install
+    // its own there: install() does.
+    Q_PROPERTY(bool installable READ installable NOTIFY stateChanged)
+    // Installing would replace a crewd of another version, stopping its agents.
+    Q_PROPERTY(bool incompatible READ incompatible NOTIFY stateChanged)
+    // How installing is going, in words for the user.
+    Q_PROPERTY(QString progress READ progress NOTIFY stateChanged)
 
 public:
     // Reaches crewd by running `command` and talking over its stdin and stdout.
-    Host(const QString &key, const QStringList &command, QObject *parent = nullptr);
+    // `installCommand` runs a shell command there with the window's crewd
+    // bundle on its stdin: ssh, without the command; nothing for this computer.
+    Host(const QString &key, const QStringList &command, const QStringList &installCommand = {},
+         QObject *parent = nullptr);
     // Reaches crewd straight over its socket: the tests, and look mode.
     static Host *overSocket(const QString &key, const QString &socketPath, QObject *parent = nullptr);
     ~Host() override;
 
     void start();
     Q_INVOKABLE void retry();
+    // Puts the window's own crewd in ~/.local/bin there, and connects once
+    // it's in: a ready-built one for that system when the window carries
+    // one, else built there from source. It needs no root.
+    Q_INVOKABLE void install();
+    // Installs crewd without asking when it turns out not to be there: for a
+    // computer just added.
+    void setInstallWhenMissing(bool install) { m_installWhenMissing = install; }
 
     QString key() const { return m_key; }
     QString name() const;
@@ -56,6 +73,9 @@ public:
     QList<Session *> sessions() const { return m_sessions; }
     Session *session(const QString &id) const;
     QStringList command() const { return m_command; }
+    bool installable() const;
+    bool incompatible() const { return m_incompatible; }
+    QString progress() const { return m_progress; }
 
     // Paths as the user writes them on that computer: ~ for its home.
     Q_INVOKABLE QString displayPath(const QString &path) const;
@@ -81,6 +101,7 @@ private:
     void received(const QCborMap &message);
     void lost(const QString &why);
     void setStatus(const QString &status, const QString &error = {});
+    void installFinished(int exitCode);
 
     QString m_key;
     QStringList m_command;
@@ -91,6 +112,12 @@ private:
     QString m_status = QStringLiteral("connecting");
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
+    // ssh found no crewd there.
+    bool m_missing = false;
+    bool m_installWhenMissing = false;
+    QStringList m_installCommand;
+    QProcess *m_installer = nullptr;
+    QString m_progress, m_installOutput, m_installErrors;
     QStringList m_recent;
     QList<Session *> m_sessions;
     QHash<qint64, std::function<void(const QCborMap &)>> m_requests;

@@ -323,7 +323,7 @@ Rectangle {
             Text {
                 Layout.fillWidth: true
                 visible: dialog.addingHost
-                text: qsTr("It needs crewd installed there, and ssh that logs in without asking for a password.")
+                text: qsTr("It needs ssh that logs in without asking for a password. Crew installs crewd there if it isn't yet.")
                 color: win.faint
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
@@ -333,14 +333,23 @@ Rectangle {
                 objectName: "hostStatus"
                 Layout.fillWidth: true
                 visible: !dialog.addingHost && !!dialog.hostObject && !dialog.hostObject.connected
+                readonly property bool waiting: !!dialog.hostObject && (dialog.hostObject.status === "installing"
+                    || (dialog.hostObject.status === "connecting" && !dialog.hostObject.error.length))
                 text: !dialog.hostObject ? ""
+                    : dialog.hostObject.status === "installing" ? dialog.hostObject.progress
                     : dialog.hostObject.status === "connecting" && !dialog.hostObject.error.length
                         ? qsTr("Connecting to %1…").arg(dialog.hostObject.name)
                         : dialog.hostObject.error
-                color: dialog.hostObject && dialog.hostObject.status === "connecting" && !dialog.hostObject.error.length
-                       ? win.faint : theme.colors.red
+                color: waiting ? win.faint : theme.colors.red
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
+            }
+
+            FlatButton {
+                objectName: "installCrewd"
+                visible: !dialog.addingHost && !!dialog.hostObject && dialog.hostObject.installable
+                label: dialog.hostObject && dialog.hostObject.incompatible ? qsTr("Update crewd") : qsTr("Install crewd")
+                onClicked: dialog.hostObject.install()
             }
 
             Text {

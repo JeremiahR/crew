@@ -2,5 +2,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# Ready-built crewds for other computers, which the window carries; quick
+# when they're up to date.
+"$root/bin/build-crewd"
 cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$root/build" -j"$(nproc)"
