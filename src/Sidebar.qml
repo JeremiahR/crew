@@ -399,40 +399,56 @@ Rectangle {
                 id: trouble
                 required property var modelData
                 readonly property var host: modelData
-                readonly property bool shown: host.status === "offline" || host.status === "installing"
-                                              || (!host.connected && host.error.length > 0)
+                readonly property bool shown: host.status === "installing"
+                                              || (!host.dismissed && (host.status === "offline"
+                                                                      || (!host.connected && host.error.length > 0)))
                 readonly property bool installing: host.status === "installing"
                 objectName: "hostTrouble:" + host.key
                 Layout.fillWidth: true
-                Layout.preferredHeight: shown ? note.implicitHeight + 16 : 0
+                Layout.preferredHeight: shown ? troubleColumn.implicitHeight + 20 : 0
                 visible: shown
 
                 Rectangle { width: parent.width; height: 1; color: win.line }
-                Text {
-                    id: note
+                ColumnLayout {
+                    id: troubleColumn
                     x: 16
-                    y: 8
-                    width: parent.width - retry.width - 40
-                    text: trouble.installing ? trouble.host.progress
-                        : qsTr("Can't reach %1. %2").arg(trouble.host.name).arg(trouble.host.error)
-                    color: trouble.installing ? win.faint : theme.colors.red
-                    font.pixelSize: 12
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 3
-                    elide: Text.ElideRight
-                }
-                Text {
-                    id: retry
-                    anchors.right: parent.right
-                    anchors.rightMargin: 14
-                    y: 8
-                    visible: !trouble.installing
-                    text: !trouble.host.installable ? qsTr("Try again")
-                        : trouble.host.incompatible ? qsTr("Update crewd") : qsTr("Install crewd")
-                    color: again.hovered ? win.ink : win.faint
-                    font.pixelSize: 12
-                    HoverHandler { id: again; cursorShape: Qt.PointingHandCursor }
-                    TapHandler { onTapped: trouble.host.installable ? trouble.host.install() : trouble.host.retry() }
+                    y: 10
+                    width: parent.width - 30
+                    spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text {
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignTop
+                            text: trouble.installing ? trouble.host.progress
+                                : qsTr("Can't reach %1. %2").arg(trouble.host.name).arg(trouble.host.error)
+                            color: trouble.installing ? win.faint : theme.colors.red
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 3
+                            elide: Text.ElideRight
+                        }
+                        // Puts the note away; Crew keeps trying meanwhile.
+                        FlatButton {
+                            objectName: "dismissTrouble:" + trouble.host.key
+                            Layout.alignment: Qt.AlignTop
+                            visible: !trouble.installing
+                            implicitWidth: 24
+                            implicitHeight: 24
+                            label: "×"
+                            description: qsTr("Dismiss")
+                            onClicked: trouble.host.dismiss()
+                        }
+                    }
+                    FlatButton {
+                        objectName: "retryTrouble:" + trouble.host.key
+                        visible: !trouble.installing
+                        label: !trouble.host.installable ? qsTr("Try again")
+                            : trouble.host.incompatible ? qsTr("Update crewd") : qsTr("Install crewd")
+                        onClicked: trouble.host.installable ? trouble.host.install() : trouble.host.retry()
+                    }
                 }
             }
         }

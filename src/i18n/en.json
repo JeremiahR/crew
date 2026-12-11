@@ -27,6 +27,7 @@
   "Crew has no ready-made crewd for %1 (%2), and there's no C++ compiler there to build one. Install one there, then install crewd again.": "Crew has no ready-made crewd for %1 (%2), and there's no C++ compiler there to build one. Install one there, then install crewd again.",
   "Crew runs Claude Code, Antigravity or Codex.": "Crew runs Claude Code, Antigravity or Codex.",
   "Ctrl+D switches": "Ctrl+D switches",
+  "Dismiss": "Dismiss",
   "Every other key goes to the agent. Select with the mouse to copy; hold Shift when the agent has the mouse.": "Every other key goes to the agent. Select with the mouse to copy; hold Shift when the agent has the mouse.",
   "Exited · %1": "Exited · %1",
   "Find an agent": "Find an agent",

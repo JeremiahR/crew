@@ -749,8 +749,18 @@ private slots:
         QTest::qWait(1200);
         QCOMPARE(bare->status(), QString("offline"));
 
+        // The note can be put away, and stays away while nothing changes.
+        QVERIFY(!bare->dismissed());
+        bare->dismiss();
+        QVERIFY(bare->dismissed());
+        bare->retry();
+        QVERIFY(!bare->dismissed());
+        QTRY_COMPARE(bare->status(), QString("offline"));
+        bare->dismiss();
+
         // Asked to install it, it says what went wrong.
         bare->install();
+        QVERIFY(!bare->dismissed());
         QTRY_COMPARE(bare->status(), QString("offline"));
         QVERIFY2(bare->error().startsWith("Couldn't install crewd on bare."), qPrintable(bare->error()));
 

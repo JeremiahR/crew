@@ -50,10 +50,18 @@ void Host::start() { connectTo(); }
 void Host::retry() {
     if (m_installer)
         return;
+    m_dismissed = false;
     m_retryDelay = 500;
     m_incompatible = false;
     m_retry.stop();
     connectTo();
+}
+
+void Host::dismiss() {
+    if (m_dismissed)
+        return;
+    m_dismissed = true;
+    emit stateChanged();
 }
 
 bool Host::installable() const {
@@ -63,6 +71,7 @@ bool Host::installable() const {
 void Host::install() {
     if (m_installer || m_installCommand.isEmpty())
         return;
+    m_dismissed = false;
     QFile bundle(":/crewd-bundle.tar.gz");
     if (!bundle.open(QIODevice::ReadOnly))
         return;
@@ -176,6 +185,8 @@ void Host::setStatus(const QString &status, const QString &error) {
     const bool was = connected();
     m_status = status;
     m_error = error;
+    if (connected())
+        m_dismissed = false;
     emit stateChanged();
     if (was != connected())
         for (Session *session : std::as_const(m_sessions))

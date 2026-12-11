@@ -41,6 +41,9 @@ class Host : public QObject {
     Q_PROPERTY(bool incompatible READ incompatible NOTIFY stateChanged)
     // How installing is going, in words for the user.
     Q_PROPERTY(QString progress READ progress NOTIFY stateChanged)
+    // The user has put away the note saying it can't be reached. It comes
+    // back once the computer has been reached again, or when they try.
+    Q_PROPERTY(bool dismissed READ dismissed NOTIFY stateChanged)
 
 public:
     // Reaches crewd by running `command` and talking over its stdin and stdout.
@@ -58,6 +61,7 @@ public:
     // it's in: a ready-built one for that system when the window carries
     // one, else built there from source. It needs no root.
     Q_INVOKABLE void install();
+    Q_INVOKABLE void dismiss();
     // Installs crewd without asking when it turns out not to be there: for a
     // computer just added.
     void setInstallWhenMissing(bool install) { m_installWhenMissing = install; }
@@ -76,6 +80,7 @@ public:
     bool installable() const;
     bool incompatible() const { return m_incompatible; }
     QString progress() const { return m_progress; }
+    bool dismissed() const { return m_dismissed; }
 
     // Paths as the user writes them on that computer: ~ for its home.
     Q_INVOKABLE QString displayPath(const QString &path) const;
@@ -115,6 +120,7 @@ private:
     // ssh found no crewd there.
     bool m_missing = false;
     bool m_installWhenMissing = false;
+    bool m_dismissed = false;
     QStringList m_installCommand;
     QProcess *m_installer = nullptr;
     QString m_progress, m_installOutput, m_installErrors;

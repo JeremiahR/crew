@@ -27,6 +27,7 @@
   "Crew has no ready-made crewd for %1 (%2), and there's no C++ compiler there to build one. Install one there, then install crewd again.": "Crew har ingen færdigbygget crewd til %1 (%2), og der er ingen C++-compiler der til at bygge en. Installer en der, og installer så crewd igen.",
   "Crew runs Claude Code, Antigravity or Codex.": "Crew kører Claude Code, Antigravity eller Codex.",
   "Ctrl+D switches": "Ctrl+D skifter",
+  "Dismiss": "Luk",
   "Every other key goes to the agent. Select with the mouse to copy; hold Shift when the agent has the mouse.": "Alle andre taster går til agenten. Markér med musen for at kopiere; hold Shift nede, når agenten bruger musen.",
   "Exited · %1": "Afsluttet · %1",
   "Find an agent": "Find en agent",

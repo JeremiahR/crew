@@ -8,6 +8,8 @@ Rectangle {
     property string label
     property bool primary: false
     property bool checked: false
+    // What a screen reader says, when the label is only a symbol.
+    property string description: label
     signal clicked()
 
     implicitWidth: text.implicitWidth + 24
@@ -19,7 +21,7 @@ Rectangle {
     border.width: primary ? 0 : 1
     border.color: checked ? theme.accent : win.line
     Accessible.role: Accessible.Button
-    Accessible.name: label
+    Accessible.name: description
     opacity: enabled ? 1 : 0.4
 
     Text {
