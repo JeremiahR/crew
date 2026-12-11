@@ -2,8 +2,17 @@
 
 # Crew
 
-Claude Code, Antigravity and Codex agents, each in its own terminal,
-listed down the left of one window. It looks like Daybook and follows the Omarchy theme.
+A harness of harnesses. 
+
+Run Claude Code, Antigravity, and Codex in their own terminals in a single window with 
+good keyboard shortcuts and organization.
+
+Terminals survive restarts of the Crew UI and support instant resume.
+
+You can also connect to agents on remote servers via SSH. Connecting to a remote server
+installs a small `crewd` process to support resumes.
+
+_Coming soon_: shared state across machines and phones.
 
 - **Every agent in the sidebar**: its name, its folder or the title the agent
   sets, and a dot for what it's doing. A pulsing accent dot means it's
