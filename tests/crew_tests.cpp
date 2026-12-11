@@ -657,6 +657,26 @@ private slots:
         QTRY_COMPARE(backend.current(), 0);
         QCOMPARE(terminal->session(), session);
 
+        // Dragging a row in the sidebar moves the agent; the one shown stays shown.
+        auto *list = item(window->contentItem(), "sessionList");
+        QVERIFY(list);
+        const auto dragRow = [&](int from, int to) {
+            const QPoint start = list->mapToScene(QPointF(list->width() / 2, 52 * from + 26)).toPoint();
+            const QPoint end = list->mapToScene(QPointF(list->width() / 2, 52 * to + 26)).toPoint();
+            QTest::mousePress(window, Qt::LeftButton, {}, start);
+            for (int step = 1; step <= 10; ++step)
+                QTest::mouseMove(window, start + (end - start) * step / 10, 10);
+            QTest::mouseRelease(window, Qt::LeftButton, {}, end, 10);
+        };
+        dragRow(1, 0);
+        QTRY_COMPARE(backend.session(0)->name(), QString("reviewer"));
+        QCOMPARE(backend.session(1), session);
+        QCOMPARE(backend.current(), 1);
+        QCOMPARE(terminal->session(), session);
+        dragRow(0, 1);
+        QTRY_COMPARE(backend.session(0), session);
+        QCOMPARE(backend.current(), 0);
+
         // Closing a running agent asks first.
         QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
         auto *confirm = item(window->contentItem(), "confirmClose");

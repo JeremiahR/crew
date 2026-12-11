@@ -43,7 +43,7 @@ Every key not listed here goes to the agent.
 | `Ctrl+Shift+N` | New agent (Shift+Tab in the dialog picks Claude Code or Antigravity; Tab completes the folder, then moves to the name) |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Previous or next agent |
 | `Ctrl+1` … `Ctrl+9` | Go to an agent |
-| `Ctrl+Shift+PgUp` / `PgDn` | Move an agent up or down |
+| `Ctrl+Shift+PgUp` / `PgDn` | Move an agent up or down (or drag it in the sidebar) |
 | `Ctrl+Shift+F` | Find an agent |
 | `F2` | Rename an agent (or double-click it) |
 | `Ctrl+Shift+R` | Restart the agent |

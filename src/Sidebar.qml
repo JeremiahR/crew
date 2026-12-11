@@ -13,6 +13,9 @@ Rectangle {
     property string filter: ""
     // The row whose name is being edited, or -1.
     property int renaming: -1
+    // The row being dragged and where it would land, or -1.
+    property int dragFrom: -1
+    property int dragTo: -1
 
     function search() {
         win.sidebarVisible = true
@@ -159,7 +162,28 @@ Rectangle {
             clip: true
             model: backend.sessions
             boundsBehavior: Flickable.StopAtBounds
+            interactive: sidebar.dragFrom < 0
             ScrollBar.vertical: ScrollBar {}
+
+            // Where the dragged row would land, from the height of its middle
+            // in the list's content: the row under it, or the first or last.
+            function landing(middle) {
+                const index = indexAt(width / 2, middle)
+                if (index >= 0)
+                    return index
+                return middle < 0 ? 0 : backend.sessions.length - 1
+            }
+
+            // Scrolls while a dragged row is held near the top or bottom.
+            Timer {
+                id: edgeScroll
+                property real step: 0
+                interval: 16
+                repeat: true
+                running: sidebar.dragFrom >= 0 && step !== 0
+                onTriggered: list.contentY = Math.max(0, Math.min(list.contentHeight - list.height,
+                                                                  list.contentY + step))
+            }
 
             delegate: Item {
                 id: entry
@@ -171,9 +195,39 @@ Rectangle {
                 readonly property bool shown: sidebar.matches(session)
                 readonly property bool editing: sidebar.renaming === index
 
+                readonly property bool dragged: sidebar.dragFrom === index
+                // How far the dragged row has been pulled, counting any scroll
+                // since, and how far the others step aside to make room for it.
+                property real startContentY: 0
+                readonly property real pulled: dragged ? drag.activeTranslation.y + list.contentY - startContentY : 0
+                readonly property real shift: {
+                    const from = sidebar.dragFrom, to = sidebar.dragTo
+                    if (from < 0 || dragged || !shown)
+                        return 0
+                    if (from < index && index <= to)
+                        return -52
+                    if (to <= index && index < from)
+                        return 52
+                    return 0
+                }
+
                 width: list.width
                 height: shown ? 52 : 0
                 visible: shown
+                z: dragged ? 2 : 0
+                transform: Translate {
+                    y: entry.dragged ? entry.pulled : entry.shift
+                    Behavior on y {
+                        enabled: !entry.dragged
+                        NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+                    }
+                }
+
+                onPulledChanged: if (dragged) {
+                    sidebar.dragTo = list.landing(y + pulled + height / 2)
+                    const top = y + pulled - list.contentY
+                    edgeScroll.step = top < 0 ? -6 : top + height > list.height ? 6 : 0
+                }
 
                 Rectangle {
                     anchors.fill: parent
@@ -182,7 +236,10 @@ Rectangle {
                     anchors.topMargin: 1
                     anchors.bottomMargin: 1
                     radius: win.smallRadius
-                    color: entry.chosen ? Qt.alpha(theme.accent, 0.14) : hover.hovered ? win.raised : "transparent"
+                    color: entry.dragged ? win.raised
+                        : entry.chosen ? Qt.alpha(theme.accent, 0.14)
+                        : hover.hovered && sidebar.dragFrom < 0 ? win.raised : "transparent"
+                    border.color: entry.dragged ? win.line : "transparent"
                 }
 
                 StatusDot {
@@ -247,6 +304,31 @@ Rectangle {
                 }
 
                 HoverHandler { id: hover }
+                // Drag a row up or down the list to put it somewhere else.
+                DragHandler {
+                    id: drag
+                    target: null
+                    xAxis.enabled: false
+                    enabled: !entry.editing
+                    cursorShape: Qt.ClosedHandCursor
+                    // The list would scroll rather than let go of the row.
+                    grabPermissions: PointerHandler.CanTakeOverFromAnything
+                    onActiveChanged: {
+                        if (active) {
+                            entry.startContentY = list.contentY
+                            sidebar.dragTo = entry.index
+                            sidebar.dragFrom = entry.index
+                        } else if (sidebar.dragFrom === entry.index) {
+                            const from = sidebar.dragFrom, to = sidebar.dragTo
+                            sidebar.dragFrom = -1
+                            sidebar.dragTo = -1
+                            edgeScroll.step = 0
+                            sidebar.finished()
+                            // Last: the list is made again, and this row with it.
+                            backend.move(from, to)
+                        }
+                    }
+                }
                 TapHandler {
                     onTapped: { backend.current = entry.index; sidebar.finished() }
                     onDoubleTapped: sidebar.rename(entry.index)
