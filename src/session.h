@@ -26,6 +26,7 @@ class Session : public QObject {
     Q_PROPERTY(QString directory READ directory CONSTANT)
     Q_PROPERTY(QString name READ name WRITE setName NOTIFY nameChanged)
     Q_PROPERTY(QString title READ title NOTIFY titleChanged)
+    Q_PROPERTY(bool skipPermissions READ skipPermissions CONSTANT)
     Q_PROPERTY(bool started READ started NOTIFY stateChanged)
     Q_PROPERTY(bool running READ running NOTIFY stateChanged)
     Q_PROPERTY(int exitCode READ exitCode NOTIFY stateChanged)
@@ -46,6 +47,10 @@ public:
     QString name() const { return m_name; }
     void setName(const QString &name);
     QString title() const { return m_title; }
+    // Whether the agent runs with --dangerously-skip-permissions: it does
+    // whatever it decides to without asking first. Set when it's created.
+    bool skipPermissions() const { return m_skipPermissions; }
+    void setSkipPermissions(bool skip) { m_skipPermissions = skip; }
     bool started() const { return m_started; }
     bool running() const { return m_pid > 0; }
     int exitCode() const { return m_exitCode; }
@@ -139,6 +144,7 @@ private:
     QByteArray m_pending;
     QTimer m_reapRetry;
 
+    bool m_skipPermissions = false;
     bool m_visible = false;
     bool m_busy = false;
     bool m_attention = false;

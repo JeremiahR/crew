@@ -154,7 +154,7 @@ ApplicationWindow {
         delegate: Item {
             required property int index
             Shortcut {
-                sequences: ["Alt+" + (index + 1)]
+                sequences: ["Ctrl+" + (index + 1)]
                 enabled: !win.overlayOpen && index < backend.sessions.length
                 onActivated: backend.current = index
             }

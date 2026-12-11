@@ -226,8 +226,9 @@ Rectangle {
                             Keys.onEscapePressed: { sidebar.renaming = -1; sidebar.finished() }
                         }
                         Text {
-                            text: entry.session.agent
-                            color: win.faint
+                            // Red when the agent doesn't ask before it acts.
+                            text: entry.session.skipPermissions ? entry.session.agent + " !" : entry.session.agent
+                            color: entry.session.skipPermissions ? theme.colors.red : win.faint
                             font.pixelSize: 11
                             font.family: "monospace"
                         }

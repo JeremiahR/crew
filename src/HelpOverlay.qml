@@ -10,7 +10,7 @@ Rectangle {
     readonly property var shortcuts: [
         [qsTr("New agent"), "Ctrl+Shift+N"],
         [qsTr("Previous or next agent"), "Ctrl+PgUp / PgDn"],
-        [qsTr("Go to an agent"), "Alt+1 … 9"],
+        [qsTr("Go to an agent"), "Ctrl+1 … 9"],
         [qsTr("Move an agent up or down"), "Ctrl+Shift+PgUp / PgDn"],
         [qsTr("Find an agent"), "Ctrl+Shift+F"],
         [qsTr("Rename an agent"), "F2"],

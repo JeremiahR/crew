@@ -288,7 +288,7 @@ private slots:
         {
             Backend backend(state.path(), {{"claude", {"/bin/true"}}, {"agy", {"/bin/true"}}});
             QCOMPARE(backend.create("claude", work.path() + "/alpha"), QString());
-            QCOMPARE(backend.create("agy", work.path() + "/beta"), QString());
+            QCOMPARE(backend.create("agy", work.path() + "/beta", {}, true), QString());
             QCOMPARE(backend.current(), 1);
             backend.rename(0, "Alpha work");
             backend.setFontSize(16);
@@ -300,6 +300,8 @@ private slots:
         QCOMPARE(backend.session(0)->id(), firstId);
         QCOMPARE(backend.session(1)->agent(), QString("agy"));
         QCOMPARE(backend.session(1)->name(), QString("beta"));
+        QVERIFY(!backend.session(0)->skipPermissions());
+        QVERIFY(backend.session(1)->skipPermissions());
         QCOMPARE(backend.current(), 1);
         QCOMPARE(backend.fontSize(), 16);
         QCOMPARE(backend.lastAgent(), QString("agy"));
@@ -341,6 +343,18 @@ private slots:
         QVERIFY(claude.last().contains("--session-id \"$id\""));
         QVERIFY(claude.last().contains("id='" + backend.session(0)->id() + "'"));
         QCOMPARE(backend.commandFor(backend.session(1)).last(), QString("exec agy\n"));
+        QVERIFY(!claude.last().contains("skip-permissions"));
+    }
+
+    void agentsCanSkipPermissions() {
+        QTemporaryDir dir;
+        Backend backend(dir.path());
+        backend.create("claude", dir.path(), {}, true);
+        backend.create("agy", dir.path(), {}, true);
+        const QString claude = backend.commandFor(backend.session(0)).last();
+        QVERIFY(claude.contains("exec claude --resume \"$id\" --dangerously-skip-permissions\n"));
+        QVERIFY(claude.contains("exec claude --session-id \"$id\" --dangerously-skip-permissions\n"));
+        QCOMPARE(backend.commandFor(backend.session(1)).last(), QString("exec agy --dangerously-skip-permissions\n"));
     }
 
     void completionsListFolders() {
@@ -606,13 +620,41 @@ private slots:
         QTRY_VERIFY(folder->hasActiveFocus());
         QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
         QCOMPARE(dialog->property("agent").toString(), QString("agy"));
-        folder->setProperty("text", dir.path());
+        folder->setProperty("text", dir.path() + "/");
+        // With nothing left to complete, Tab moves on to the name.
+        // Ctrl+D asks for an agent that doesn't ask; a second press undoes it.
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
+        QVERIFY(dialog->property("skipPermissions").toBool());
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
+        QVERIFY(!dialog->property("skipPermissions").toBool());
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
+        auto *name = item(window->contentItem(), "nameField");
+        QVERIFY(name);
+        QCOMPARE(name->property("text").toString(), QString());
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(name->hasActiveFocus());
+        for (const char c : QByteArray("reviewer"))
+            QTest::keyClick(window, c);
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_COMPARE(backend.sessions().size(), 2);
         QCOMPARE(backend.session(1)->agent(), QString("agy"));
+        QCOMPARE(backend.session(1)->name(), QString("reviewer"));
+        QVERIFY(backend.session(1)->skipPermissions());
+        QVERIFY(!session->skipPermissions());
+        auto *badge = item(window->contentItem(), "skipPermissionsBadge");
+        QVERIFY(badge);
+        QTRY_VERIFY(badge->isVisible());
+        QCOMPARE(session->name(), QFileInfo(dir.path()).fileName());
         QTRY_VERIFY(screen(backend.session(1)).contains("agy here"));
         QTest::keyClick(window, Qt::Key_PageUp, Qt::ControlModifier);
         QCOMPARE(backend.current(), 0);
+        QCOMPARE(terminal->session(), session);
+
+        // Ctrl and a number go straight to that agent.
+        QTest::keyClick(window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_COMPARE(backend.current(), 1);
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        QTRY_COMPARE(backend.current(), 0);
         QCOMPARE(terminal->session(), session);
 
         // Closing a running agent asks first.

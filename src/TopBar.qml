@@ -67,6 +67,22 @@ Rectangle {
                 font.weight: Font.DemiBold
             }
         }
+        Rectangle {
+            objectName: "skipPermissionsBadge"
+            visible: !!bar.session && bar.session.skipPermissions
+            implicitWidth: skipLabel.implicitWidth + 16
+            implicitHeight: 22
+            radius: win.smallRadius
+            color: Qt.alpha(theme.colors.red, 0.14)
+            Text {
+                id: skipLabel
+                anchors.centerIn: parent
+                text: qsTr("Skips permissions")
+                color: theme.colors.red
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+        }
         FlatButton {
             visible: !!bar.session && bar.session.started
             label: bar.session && bar.session.running ? qsTr("Restart") : qsTr("Start again")

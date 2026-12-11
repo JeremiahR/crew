@@ -79,7 +79,7 @@ void Backend::setFontSize(int size) {
     m_saveLater.start();
 }
 
-QString Backend::create(const QString &agent, const QString &directory, const QString &name) {
+QString Backend::create(const QString &agent, const QString &directory, const QString &name, bool skipPermissions) {
     if (agent != "claude" && agent != "agy")
         return tr("Crew runs Claude Code or Antigravity.");
     const QString path = expandPath(directory.trimmed().isEmpty() ? QStringLiteral("~") : directory);
@@ -90,7 +90,7 @@ QString Backend::create(const QString &agent, const QString &directory, const QS
         return tr("%1 is a file, not a folder.").arg(displayPath(path));
 
     Session *session = add(QUuid::createUuid().toString(QUuid::WithoutBraces), agent,
-                           QDir::cleanPath(info.absoluteFilePath()), name);
+                           QDir::cleanPath(info.absoluteFilePath()), name, skipPermissions);
     remember(session->directory());
     if (m_lastAgent != agent) {
         m_lastAgent = agent;
@@ -102,8 +102,10 @@ QString Backend::create(const QString &agent, const QString &directory, const QS
     return {};
 }
 
-Session *Backend::add(const QString &id, const QString &agent, const QString &directory, const QString &name) {
+Session *Backend::add(const QString &id, const QString &agent, const QString &directory, const QString &name,
+                      bool skipPermissions) {
     auto *session = new Session(id, agent, directory, this);
+    session->setSkipPermissions(skipPermissions);
     if (!name.trimmed().isEmpty())
         session->setName(name);
     session->setCommand(commandFor(session));
@@ -124,6 +126,8 @@ QStringList Backend::commandFor(Session *session) const {
     if (m_programs.contains(session->agent()))
         return m_programs.value(session->agent());
 
+    // Claude Code and Antigravity spell it the same way.
+    const QString flags = session->skipPermissions() ? QStringLiteral(" --dangerously-skip-permissions") : QString();
     QString script;
     if (session->agent() == "claude") {
         // Every Claude Code session has its own conversation id, so each one
@@ -138,12 +142,12 @@ QStringList Backend::commandFor(Session *session) const {
                      "fi\n"
                      "home=${home:-$HOME/.claude}\n"
                      "if ls \"$home\"/projects/*/\"$id\".jsonl >/dev/null 2>&1; then\n"
-                     "  exec claude --resume \"$id\"\n"
+                     "  exec claude --resume \"$id\"%2\n"
                      "fi\n"
-                     "exec claude --session-id \"$id\"\n")
-                     .arg(shellQuote(session->id()));
+                     "exec claude --session-id \"$id\"%2\n")
+                     .arg(shellQuote(session->id()), flags);
     } else {
-        script = QStringLiteral("exec %1\n").arg(session->agent());
+        script = QStringLiteral("exec %1%2\n").arg(session->agent(), flags);
     }
     const QString shell = qEnvironmentVariable("SHELL", "/bin/bash");
     // A login, interactive shell reads the same profile and rc files a
@@ -276,7 +280,7 @@ void Backend::load() {
             continue;
         const QString id = entry.value("id").toString();
         add(id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : id, agent, directory,
-            entry.value("name").toString());
+            entry.value("name").toString(), entry.value("skipPermissions").toBool());
     }
     for (const QJsonValue &value : state.value("recent").toArray())
         if (!value.toString().isEmpty())
@@ -293,7 +297,8 @@ void Backend::save() {
         sessions.append(QJsonObject{{"id", session->id()},
                                     {"agent", session->agent()},
                                     {"directory", session->directory()},
-                                    {"name", session->name()}});
+                                    {"name", session->name()},
+                                    {"skipPermissions", session->skipPermissions()}});
     }
     const QJsonObject state{{"sessions", sessions},
                             {"current", m_current},

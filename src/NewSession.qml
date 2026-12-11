@@ -1,13 +1,16 @@
 import QtQuick
 import QtQuick.Layouts
 
-// Which agent, and in which folder. Tab completes the folder; Up and Down
-// pick from the suggestions under it.
+// Which agent, in which folder, and what to call it. Tab completes the
+// folder, and moves on to the name once there's nothing left to complete;
+// Up and Down pick from the suggestions under the folder.
 Rectangle {
     id: dialog
     objectName: "newSession"
 
     property string agent: "claude"
+    // Off each time the dialog opens, so it's never on by accident.
+    property bool skipPermissions: false
     property string error: ""
     property var suggestions: []
     property int highlighted: -1
@@ -20,12 +23,22 @@ Rectangle {
     function open(which) {
         agent = which
         error = ""
+        skipPermissions = false
         const recent = backend.recentDirectories
         folder.text = recent.length ? backend.displayPath(recent[0]) : "~/"
+        nameField.text = ""
         refresh()
         visible = true
         folder.forceActiveFocus()
         folder.selectAll()
+    }
+
+    // Ctrl+D, from either field, turns skipping permissions on or off.
+    function toggleKey(event) {
+        if (event.key === Qt.Key_D && event.modifiers === Qt.ControlModifier) {
+            skipPermissions = !skipPermissions
+            event.accepted = true
+        }
     }
 
     function close() {
@@ -46,10 +59,23 @@ Rectangle {
         suggestions = backend.completions(typed).slice(0, 8)
     }
 
+    // The folder that Enter would start in.
+    function chosenPath() {
+        return highlighted >= 0 ? suggestions[highlighted] : folder.text
+    }
+
+    // What the agent is called when no name is given: its folder's name.
+    function defaultName() {
+        const parts = chosenPath().replace(/\/+$/, "").split("/")
+        return parts[parts.length - 1] || chosenPath()
+    }
+
     function complete() {
         const found = backend.completions(folder.text)
-        if (!found.length)
+        if (!found.length) {
+            nameField.forceActiveFocus()
             return
+        }
         // As far as every candidate agrees.
         let common = found[0]
         for (const candidate of found)
@@ -57,12 +83,13 @@ Rectangle {
                 common = common.slice(0, -1)
         if (common.length > folder.text.length)
             folder.text = common
+        else
+            nameField.forceActiveFocus()
         refresh()
     }
 
     function start() {
-        const path = highlighted >= 0 ? suggestions[highlighted] : folder.text
-        const problem = backend.create(agent, path, "")
+        const problem = backend.create(agent, chosenPath(), nameField.text, skipPermissions)
         if (problem.length) {
             error = problem
             return
@@ -117,6 +144,26 @@ Rectangle {
                 }
             }
 
+            RowLayout {
+                spacing: 8
+                FlatButton {
+                    objectName: "skipPermissionsButton"
+                    label: qsTr("Skip permissions")
+                    checked: dialog.skipPermissions
+                    onClicked: { dialog.skipPermissions = !dialog.skipPermissions; folder.forceActiveFocus() }
+                }
+                Text {
+                    Layout.leftMargin: 4
+                    Layout.fillWidth: true
+                    text: dialog.skipPermissions
+                          ? qsTr("It won't ask before it runs commands or changes files.")
+                          : qsTr("Ctrl+D switches")
+                    color: dialog.skipPermissions ? theme.colors.red : win.faint
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                }
+            }
+
             Text {
                 Layout.topMargin: 4
                 text: qsTr("Folder")
@@ -147,6 +194,7 @@ Rectangle {
                     selectByMouse: true
                     onTextEdited: { dialog.error = ""; dialog.refresh() }
                     Keys.onTabPressed: dialog.complete()
+                    Keys.onPressed: event => dialog.toggleKey(event)
                     Keys.onBacktabPressed: dialog.agent = dialog.agent === "claude" ? "agy" : "claude"
                     Keys.onDownPressed: dialog.highlighted = Math.min(dialog.suggestions.length - 1, dialog.highlighted + 1)
                     Keys.onUpPressed: dialog.highlighted = Math.max(-1, dialog.highlighted - 1)
@@ -185,6 +233,53 @@ Rectangle {
                             onTapped: { folder.text = parent.modelData; dialog.refresh(); folder.forceActiveFocus() }
                             onDoubleTapped: { folder.text = parent.modelData; dialog.highlighted = -1; dialog.start() }
                         }
+                    }
+                }
+            }
+
+            Text {
+                Layout.topMargin: 4
+                text: qsTr("Name")
+                color: win.dim
+                font.pixelSize: 12
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 36
+                radius: win.smallRadius
+                color: win.bg
+                border.color: nameField.activeFocus ? theme.accent : win.line
+
+                TextInput {
+                    id: nameField
+                    objectName: "nameField"
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    verticalAlignment: TextInput.AlignVCenter
+                    color: win.ink
+                    selectionColor: theme.accent
+                    selectedTextColor: theme.accentForeground
+                    font.pixelSize: 14
+                    clip: true
+                    selectByMouse: true
+                    Keys.onTabPressed: folder.forceActiveFocus()
+                    Keys.onPressed: event => dialog.toggleKey(event)
+                    Keys.onBacktabPressed: folder.forceActiveFocus()
+                    Keys.onReturnPressed: dialog.start()
+                    Keys.onEnterPressed: dialog.start()
+                    Keys.onEscapePressed: dialog.close()
+
+                    // Until something is typed, the name the agent gets anyway.
+                    Text {
+                        anchors.fill: parent
+                        verticalAlignment: Text.AlignVCenter
+                        visible: !nameField.text.length
+                        text: dialog.defaultName()
+                        color: win.faint
+                        font: nameField.font
+                        elide: Text.ElideRight
                     }
                 }
             }

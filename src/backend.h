@@ -38,8 +38,10 @@ public:
     QString lastAgent() const { return m_lastAgent; }
 
     // Starts an agent in a folder and shows it. Returns what's wrong, or an
-    // empty string when it started.
-    Q_INVOKABLE QString create(const QString &agent, const QString &directory, const QString &name = {});
+    // empty string when it started. With skipPermissions the agent never
+    // asks before it acts.
+    Q_INVOKABLE QString create(const QString &agent, const QString &directory, const QString &name = {},
+                               bool skipPermissions = false);
     Q_INVOKABLE void close(int index);
     Q_INVOKABLE void restart(int index);
     Q_INVOKABLE void rename(int index, const QString &name);
@@ -66,7 +68,8 @@ signals:
     void lastAgentChanged();
 
 private:
-    Session *add(const QString &id, const QString &agent, const QString &directory, const QString &name);
+    Session *add(const QString &id, const QString &agent, const QString &directory, const QString &name,
+                 bool skipPermissions);
     void load();
     void save();
     void remember(const QString &directory);
