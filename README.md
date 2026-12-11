@@ -2,15 +2,9 @@
 
 # Crew
 
-A harness of harnesses.
-
-Run Claude Code, Antigravity, and Codex in their own terminals in a single window with
-good keyboard shortcuts and organization.
-
-Terminals survive restarts of the Crew UI and support instant resume.
-
-You can also connect to agents on remote servers via SSH. Connecting to a remote server
-installs a small `crewd` process to support resumes.
+A harness of harnesses. Run Claude Code, Antigravity and Codex in real terminals in a
+single window with persistence across sessions, support for remote computers over SSH, 
+good keyboard shortcuts and organization. iPhone support coming soon.
 
 _Coming soon_: shared state across machines and phones.
 
