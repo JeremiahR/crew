@@ -414,10 +414,14 @@ void Backend::findCodexConversations() {
     }
     std::sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.began < b.began; });
 
-    // Agents claim them in the order they started.
-    QList<Session *> waiting = m_codexStarted.keys();
-    std::sort(waiting.begin(), waiting.end(),
-              [this](Session *a, Session *b) { return m_codexStarted.value(a) < m_codexStarted.value(b); });
+    // Agents claim them in the order they started; two that started in the
+    // same millisecond, in the order they're listed.
+    QList<Session *> waiting;
+    for (Session *session : std::as_const(m_sessions))
+        if (m_codexStarted.contains(session))
+            waiting << session;
+    std::stable_sort(waiting.begin(), waiting.end(),
+                     [this](Session *a, Session *b) { return m_codexStarted.value(a) < m_codexStarted.value(b); });
     bool changed = false;
     for (Session *session : waiting) {
         const QDateTime started = m_codexStarted.value(session).addSecs(-2);
