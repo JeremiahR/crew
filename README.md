@@ -117,6 +117,19 @@ Every key not listed here goes to the agent.
 Selecting with the mouse copies to the primary selection, and the middle
 button pastes it. Hold Shift to select when the agent has the mouse.
 
+## How it's put together
+
+- `src/`: the window, in C++ and Qt Quick (QML).
+- `crewd/`: `crewd`, in plain C++ with POSIX and libvterm and nothing else,
+  so it builds as one small static binary. `crewd/protocol.h` is all the
+  window shares with it; the two talk in length-prefixed CBOR.
+  `crewd/install.sh` installs it on another computer.
+- `3rdparty/libvterm/`: libvterm 0.3.3, as released.
+- `bin/build`, `bin/test`: build, and run the tests (`QT_QPA_PLATFORM=offscreen`).
+  `bin/build-crewd`: the ready-built `crewd`s in `dist/`.
+- `tests/`: one Qt Test suite. It runs `crewd` in the same process, and
+  stands in for ssh and the agents (`CREW_SSH`, `CREW_PROGRAM_CLAUDE`, …).
+
 ## What it doesn't do yet
 
 - Antigravity agents start a new conversation when Crew restarts them;
