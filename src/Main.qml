@@ -30,6 +30,17 @@ ApplicationWindow {
     readonly property color faint: Qt.tint(bg, Qt.alpha(theme.foreground, 0.45))
     readonly property color scrim: theme.light ? "#80000000" : "#c0000000"
     readonly property int smallRadius: Math.min(4, theme.radius)
+    // For an agent that waits for you.
+    readonly property color amber: theme.colors.yellow !== undefined ? theme.colors.yellow
+        : theme.colors.orange !== undefined ? theme.colors.orange : "#e0af68"
+    // For an agent that finished while you were away: the accent, unless
+    // the theme's accent is itself amber, which would read as waiting.
+    readonly property color unread: {
+        const a = theme.accent, b = amber
+        const d = Math.abs(a.hslHue - b.hslHue)
+        const near = a.hslHue >= 0 && b.hslHue >= 0 && Math.min(d, 1 - d) < 0.07
+        return near && theme.colors.blue !== undefined ? theme.colors.blue : a
+    }
 
     // The sixteen terminal colors, from the theme's own where it names them.
     readonly property var ansi: {
@@ -107,6 +118,9 @@ ApplicationWindow {
     Connections {
         target: backend
         function onCurrentChanged() { Qt.callLater(win.focusTerminal) }
+        // An agent waits for you: when you're elsewhere, ask the desktop to
+        // mark the window.
+        function onBlocked() { if (!win.active) win.alert(0) }
     }
 
     // Only keys no agent needs: Ctrl+Shift chords, Ctrl+PgUp/PgDn, Alt and a

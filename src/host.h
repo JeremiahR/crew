@@ -99,6 +99,8 @@ signals:
     void sessionsChanged();
     // Something about one agent has changed, such as whether it runs.
     void sessionChanged(Session *session);
+    // One agent has just begun to wait for the user.
+    void sessionBlocked(Session *session);
 
 private:
     void connectTo();

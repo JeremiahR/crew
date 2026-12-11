@@ -77,6 +77,8 @@ signals:
     void hostsChanged();
     void lastHostChanged();
     void created(const QString &error);
+    // An agent has just begun to wait for the user.
+    void blocked(QObject *session);
     void completed(const QString &host, const QString &partial, const QStringList &folders);
 
 private:

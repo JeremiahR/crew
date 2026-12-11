@@ -546,6 +546,75 @@ private slots:
         QVERIFY(!meta["busy"].toBool());
     }
 
+    void sessionSaysWhatTheAgentIsDoing() {
+        Rig rig;
+        QTRY_VERIFY(rig.local()->connected());
+        Session session(rig.local(), "a");
+        QCOMPARE(session.phase(), QString("offline"));
+        QSignalSpy blocked(&session, &Session::blocked);
+        const QCborMap running{{"agent", "claude"}, {"started", true}, {"running", true}};
+        const auto with = [&](std::initializer_list<std::pair<const char *, QCborValue>> extra) {
+            QCborMap meta = running;
+            for (const auto &[key, value] : extra)
+                meta.insert(QString::fromLatin1(key), value);
+            return meta;
+        };
+
+        // Blocked from the first news of it: no shake for that.
+        session.apply(with({{"activity", "blocked"}, {"kind", "permission"}, {"msg", " approve Bash:\n rm -rf build "}}));
+        QCOMPARE(session.phase(), QString("blocked"));
+        QCOMPARE(session.kind(), QString("permission"));
+        QCOMPARE(session.message(), QString("approve Bash: rm -rf build"));
+        QCOMPARE(blocked.count(), 0);
+
+        session.apply(with({{"activity", "working"}}));
+        QCOMPARE(session.phase(), QString("working"));
+        session.apply(with({{"activity", "blocked"}, {"kind", "question"}}));
+        QCOMPARE(session.phase(), QString("blocked"));
+        QCOMPARE(blocked.count(), 1);
+        QCOMPARE(session.message(), QString());
+
+        // An older crewd says only busy and attention.
+        session.apply(with({{"busy", true}}));
+        QCOMPARE(session.phase(), QString("working"));
+        session.apply(with({{"attention", true}}));
+        QCOMPARE(session.phase(), QString("unread"));
+        session.apply(running);
+        QCOMPARE(session.phase(), QString("idle"));
+        // What the agent says wins over busy.
+        session.apply(with({{"busy", true}, {"activity", "done"}}));
+        QCOMPARE(session.phase(), QString("idle"));
+
+        session.apply(with({{"failed", true}, {"activity", "blocked"}}));
+        QCOMPARE(session.phase(), QString("failed"));
+        session.apply({{"agent", "claude"}, {"started", true}, {"exit", 1}});
+        QCOMPARE(session.phase(), QString("failed"));
+        session.apply({{"agent", "claude"}, {"started", true}});
+        QCOMPARE(session.phase(), QString("stopped"));
+        session.apply({{"agent", "claude"}, {"activity", "blocked"}});
+        QCOMPARE(session.phase(), QString("notStarted"));
+
+        // No computer to reach: offline, whatever it said last.
+        Session lost(nullptr, "b");
+        lost.apply(with({{"activity", "blocked"}}));
+        QCOMPARE(lost.phase(), QString("offline"));
+        QCOMPARE(blocked.count(), 1);
+    }
+
+    void titlesLoseTheAgentsMarks() {
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u2733 Claude Code")), QString());
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u2733 Fix the login bug")), QString("Fix the login bug"));
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u25d0 Refactor parser")), QString("Refactor parser"));
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u280b codex")), QString());
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u2839 Running tests")), QString("Running tests"));
+        QCOMPARE(Session::cleanTitle("[ ! ] Action Required | Codex"), QString());
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("[ . ] Action Required | \u2827 Write docs")),
+                 QString("Write docs"));
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8(" \u00b7 Antigravity ")), QString());
+        QCOMPARE(Session::cleanTitle("Claude Code review notes"), QString("Claude Code review notes"));
+        QCOMPARE(Session::cleanTitle(""), QString());
+    }
+
     void crewdRemembersItsAgents() {
         QTemporaryDir state, work;
         QVERIFY(QDir(work.path()).mkpath("alpha"));

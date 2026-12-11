@@ -333,6 +333,7 @@ void Host::received(const QCborMap &message) {
             if (!session) {
                 session = new Session(this, id, this);
                 connect(session, &Session::stateChanged, this, [this, session] { emit sessionChanged(session); });
+                connect(session, &Session::blocked, this, [this, session] { emit sessionBlocked(session); });
                 fresh << session;
             }
             session->apply(meta);

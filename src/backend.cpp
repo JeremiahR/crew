@@ -83,6 +83,7 @@ Host *Backend::addHostObject(Host *host) {
     m_hosts << host;
     connect(host, &Host::sessionsChanged, this, &Backend::rebuild);
     connect(host, &Host::sessionChanged, this, &Backend::runningChanged);
+    connect(host, &Host::sessionBlocked, this, &Backend::blocked);
     return host;
 }
 

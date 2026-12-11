@@ -9,10 +9,13 @@ good keyboard shortcuts and organization. iPhone support coming soon.
 _Coming soon_: shared state across machines and phones.
 
 - **Every agent in the sidebar**: its name, its folder or the title the agent
-  sets, and a dot for what it's doing. A pulsing accent dot means it's
-  working; a solid accent dot means it finished while you were looking at
-  another one; green means it's waiting; hollow means it hasn't started or
-  has stopped.
+  sets, and a dot for what it's doing. Amber, with a ring spreading from it,
+  means it's waiting for you (a permission, a question, signing in): the row
+  says what for and gives a little shake when it starts waiting. Green,
+  breathing slowly, means it's at work; a solid accent dot means it finished
+  while you were looking at another one; a small gray dot means it has nothing
+  to do; red means something went wrong; a hollow ring means it isn't running
+  or its computer can't be reached. F1 shows the legend.
 - **Real terminals.** Each agent runs on its own pseudo-terminal, drawn by
   libvterm, with color, scrollback, mouse selection, and bracketed paste.
   Agents keep running while another one is shown.

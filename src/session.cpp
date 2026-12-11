@@ -74,7 +74,7 @@ void Session::apply(const QCborMap &meta) {
         m_name = name;
         emit nameChanged();
     }
-    if (const QString title = meta.value("title").toString(); title != m_title) {
+    if (const QString title = cleanTitle(meta.value("title").toString()); title != m_title) {
         m_title = title;
         emit titleChanged();
     }
@@ -98,6 +98,75 @@ void Session::apply(const QCborMap &meta) {
         m_attention = attention;
         emit attentionChanged();
     }
+    QString message = meta.value("msg").toString().simplified();
+    if (message.size() > 200)
+        message = message.left(199) + QChar(0x2026);
+    const QString activity = meta.value("activity").toString(), kind = meta.value("kind").toString();
+    const bool failed = meta.value("failed").toBool();
+    if (activity != m_activity || kind != m_kind || message != m_message || failed != m_failed) {
+        m_activity = activity;
+        m_kind = kind;
+        m_message = message;
+        m_failed = failed;
+        emit activityChanged();
+    }
+    updatePhase();
+    m_heard = true;
+}
+
+// The one thing worth knowing about the agent, most pressing first.
+void Session::updatePhase() {
+    const QString phase = !reachable()                                         ? QStringLiteral("offline")
+        : !m_started                                                           ? QStringLiteral("notStarted")
+        : m_problem || m_failed || (!m_running && m_exitCode != 0)             ? QStringLiteral("failed")
+        : !m_running                                                           ? QStringLiteral("stopped")
+        : m_activity == "blocked"                                              ? QStringLiteral("blocked")
+        : m_activity == "working" || (m_activity.isEmpty() && m_busy)          ? QStringLiteral("working")
+        : m_attention                                                          ? QStringLiteral("unread")
+                                                                               : QStringLiteral("idle");
+    if (phase == m_phase)
+        return;
+    const QString was = m_phase;
+    m_phase = phase;
+    emit phaseChanged();
+    if (phase == "blocked" && m_heard && was != "offline")
+        emit blocked();
+}
+
+QString Session::cleanTitle(const QString &title) {
+    static const QStringList prefixes{QStringLiteral("[ . ] Action Required | "),
+                                      QStringLiteral("[ ! ] Action Required | ")};
+    // Claude Code's mark and spinners, a dot, and the braille spinners
+    // Codex uses.
+    const auto isMark = [](QChar c) {
+        const ushort u = c.unicode();
+        return c.isSpace() || u == 0x2733 || (u >= 0x25D0 && u <= 0x25D3) || u == 0x00B7 || u == 0x2022
+            || (u >= 0x2800 && u <= 0x28FF);
+    };
+    QString rest = title;
+    for (bool again = true; again;) {
+        again = false;
+        qsizetype i = 0;
+        while (i < rest.size() && isMark(rest[i]))
+            ++i;
+        if (i) {
+            rest = rest.mid(i);
+            again = true;
+        }
+        for (const QString &prefix : prefixes)
+            if (rest.startsWith(prefix.trimmed())) {
+                rest = rest.mid(prefix.trimmed().size());
+                again = true;
+            }
+    }
+    rest = rest.trimmed();
+    static const QStringList products{QStringLiteral("Claude Code"), QStringLiteral("Claude"),
+                                      QStringLiteral("Codex"),       QStringLiteral("OpenAI Codex"),
+                                      QStringLiteral("Antigravity"), QStringLiteral("Gemini")};
+    for (const QString &product : products)
+        if (rest.compare(product, Qt::CaseInsensitive) == 0)
+            return {};
+    return rest;
 }
 
 void Session::setSize(int rows, int cols) {
@@ -170,7 +239,10 @@ void Session::applyUpdate(const QCborMap &update) {
 
 // The screen stays as it was while crewd can't be reached; watching again
 // brings a fresh copy.
-void Session::setReachable(bool) { emit reachableChanged(); }
+void Session::setReachable(bool) {
+    emit reachableChanged();
+    updatePhase();
+}
 
 void Session::reattach() {
     if (!m_host)

@@ -194,15 +194,18 @@ Rectangle {
                 height: sidebar.grouped ? 30 : 0
                 visible: sidebar.grouped && !!host
 
+                // Only when the computer can't be reached: hollow while the
+                // window tries, red once it has failed.
                 Rectangle {
+                    readonly property bool trying: !!header.host && (header.host.status === "installing"
+                        || (header.host.status === "connecting" && !header.host.error.length))
                     x: 18
                     anchors.verticalCenter: label.verticalCenter
                     width: 6; height: 6; radius: 3
-                    color: !header.host ? win.faint
-                        : header.host.connected ? theme.colors.green
-                        : header.host.status === "installing" ? win.faint
-                        : header.host.status === "connecting" && !header.host.error.length ? win.faint
-                        : theme.colors.red
+                    visible: !!header.host && !header.host.connected
+                    color: trying ? "transparent" : theme.colors.red
+                    border.width: trying ? 1 : 0
+                    border.color: win.faint
                 }
                 Text {
                     id: label
@@ -255,16 +258,36 @@ Rectangle {
                     return 0
                 }
 
+                readonly property string phase: session.phase
+                readonly property bool waiting: phase === "blocked"
+                // A shake, once, when the agent begins to wait for you.
+                property real shakeX: 0
+
                 width: list.width
                 height: shown ? 52 : 0
                 visible: shown
                 z: dragged ? 2 : 0
                 transform: Translate {
+                    x: entry.shakeX
                     y: entry.dragged ? entry.pulled : entry.shift
                     Behavior on y {
                         enabled: !entry.dragged
                         NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
                     }
+                }
+
+                SequentialAnimation {
+                    id: shake
+                    NumberAnimation { target: entry; property: "shakeX"; to: 5; duration: 45; easing.type: Easing.OutSine }
+                    NumberAnimation { target: entry; property: "shakeX"; to: -4; duration: 80; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: entry; property: "shakeX"; to: 3; duration: 80; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: entry; property: "shakeX"; to: -2; duration: 80; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: entry; property: "shakeX"; to: 1; duration: 80; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: entry; property: "shakeX"; to: 0; duration: 85; easing.type: Easing.OutSine }
+                }
+                Connections {
+                    target: entry.session
+                    function onBlocked() { if (!entry.dragged) shake.restart() }
                 }
 
                 onPulledChanged: if (dragged) {
@@ -307,7 +330,7 @@ Rectangle {
                             text: entry.session.name
                             color: entry.chosen ? theme.accent : win.ink
                             font.pixelSize: 14
-                            font.weight: entry.session.attention ? Font.DemiBold : Font.Normal
+                            font.weight: entry.waiting || entry.phase === "unread" ? Font.DemiBold : Font.Normal
                             elide: Text.ElideRight
                         }
                         TextInput {
@@ -327,11 +350,15 @@ Rectangle {
                             Keys.onEscapePressed: { sidebar.renaming = -1; sidebar.finished() }
                         }
                         Text {
-                            // Red when the agent doesn't ask before it acts.
-                            text: entry.session.skipPermissions ? entry.session.agent + " !" : entry.session.agent
-                            color: entry.session.skipPermissions ? theme.colors.red : win.faint
+                            text: entry.session.skipPermissions ? qsTr("%1 · auto").arg(entry.session.agent)
+                                                                : entry.session.agent
+                            color: win.faint
                             font.pixelSize: 11
                             font.family: "monospace"
+                            HoverHandler { id: agentHover; enabled: entry.session.skipPermissions }
+                            ToolTip.visible: agentHover.hovered && entry.session.skipPermissions
+                            ToolTip.delay: 500
+                            ToolTip.text: qsTr("Runs without asking permission")
                         }
                     }
                     Text {
@@ -339,9 +366,15 @@ Rectangle {
                         text: entry.session.error.length ? entry.session.error
                             : !entry.session.started ? qsTr("Not started · %1").arg(entry.session.displayDirectory)
                             : !entry.session.running ? qsTr("Exited · %1").arg(entry.session.displayDirectory)
+                            : entry.waiting ? (entry.session.message.length ? entry.session.message
+                                               : entry.session.kind === "permission" ? qsTr("Needs your permission")
+                                               : entry.session.kind === "question" ? qsTr("Has a question")
+                                               : entry.session.kind === "auth" ? qsTr("Needs you to sign in")
+                                               : qsTr("Waiting for you"))
                             : entry.session.title.length ? entry.session.title
                             : entry.session.displayDirectory
-                        color: entry.session.error.length ? theme.colors.red : win.faint
+                        color: entry.session.error.length ? theme.colors.red
+                            : entry.waiting ? win.amber : win.faint
                         font.pixelSize: 12
                         elide: Text.ElideRight
                     }
@@ -462,15 +495,52 @@ Rectangle {
             Layout.bottomMargin: 12
             spacing: 6
 
+            // How many wait for you, in amber, then how many are at work and
+            // how many have nothing to do.
             Text {
+                objectName: "summaryWaiting"
+                visible: sidebar.counts.blocked > 0
+                text: qsTr("%Ln need you", "", sidebar.counts.blocked)
+                color: win.amber
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+            Text {
+                objectName: "summary"
                 Layout.fillWidth: true
-                text: backend.sessions.length === 0 ? qsTr("No agents")
-                    : qsTr("%Ln running", "", backend.runningCount)
+                text: {
+                    if (backend.sessions.length === 0)
+                        return qsTr("No agents")
+                    const c = sidebar.counts, parts = []
+                    if (c.working)
+                        parts.push(qsTr("%Ln working", "", c.working))
+                    if (c.idle)
+                        parts.push(qsTr("%Ln idle", "", c.idle))
+                    if (c.stopped)
+                        parts.push(qsTr("%Ln stopped", "", c.stopped))
+                    if (c.offline)
+                        parts.push(qsTr("%Ln offline", "", c.offline))
+                    return (c.blocked && parts.length ? "· " : "") + parts.join(" · ")
+                }
                 color: win.faint
                 font.pixelSize: 12
                 elide: Text.ElideRight
             }
         }
+    }
+
+    // Agents by what they're doing, for the line at the bottom.
+    readonly property var counts: {
+        const c = { blocked: 0, working: 0, idle: 0, stopped: 0, offline: 0 }
+        for (const session of backend.sessions) {
+            const phase = session.phase
+            if (phase === "blocked") ++c.blocked
+            else if (phase === "working") ++c.working
+            else if (phase === "idle" || phase === "unread") ++c.idle
+            else if (phase === "offline") ++c.offline
+            else ++c.stopped
+        }
+        return c
     }
 
     function pick() {

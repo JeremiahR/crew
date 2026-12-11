@@ -38,6 +38,18 @@ class Session : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY stateChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(bool attention READ attention NOTIFY attentionChanged)
+    // What the agent says it is doing, when its crewd knows: working,
+    // blocked, done or idle; empty from an older crewd, or before it says.
+    Q_PROPERTY(QString activity READ activity NOTIFY activityChanged)
+    // Why it is blocked: permission, question or auth; empty when unknown.
+    Q_PROPERTY(QString kind READ kind NOTIFY activityChanged)
+    // A line from the agent about it, such as what it asks to be allowed.
+    Q_PROPERTY(QString message READ message NOTIFY activityChanged)
+    // The agent said something went wrong.
+    Q_PROPERTY(bool failed READ failed NOTIFY activityChanged)
+    // All of the above, as the one thing the sidebar shows: offline,
+    // notStarted, failed, stopped, blocked, working, unread or idle.
+    Q_PROPERTY(QString phase READ phase NOTIFY phaseChanged)
     Q_PROPERTY(QObject *host READ hostObject CONSTANT)
     Q_PROPERTY(QString hostKey READ hostKey CONSTANT)
     // Whether the window can reach the agent's crewd just now.
@@ -61,6 +73,14 @@ public:
     QString error() const;
     bool busy() const { return m_busy; }
     bool attention() const { return m_attention; }
+    QString activity() const { return m_activity; }
+    QString kind() const { return m_kind; }
+    QString message() const { return m_message; }
+    bool failed() const { return m_failed; }
+    QString phase() const { return m_phase; }
+    // A title as the agent sets it, without the spinners and marks agents
+    // put in front, and empty when all that's left is the agent's own name.
+    static QString cleanTitle(const QString &title);
     Host *host() const { return m_host; }
     QObject *hostObject() const;
     QString hostKey() const;
@@ -113,6 +133,11 @@ signals:
     void stateChanged();
     void busyChanged();
     void attentionChanged();
+    void activityChanged();
+    void phaseChanged();
+    // The agent has just begun to wait for the user: not on the first
+    // news of it, nor when the window finds it again after losing crewd.
+    void blocked();
     void reachableChanged();
     void damaged();
     // +1 when a line scrolls off the top, -1 when one comes back, 0 when
@@ -124,9 +149,12 @@ private:
     void input(const QCborMap &message);
     void setSize(int rows, int cols);
     void applyCursor(const QCborMap &message);
+    void updatePhase();
 
     QPointer<Host> m_host;
     QString m_id, m_agent, m_directory, m_name, m_title, m_problemDetail;
+    QString m_activity, m_kind, m_message, m_phase = QStringLiteral("offline");
+    bool m_failed = false, m_heard = false;
     int m_problem = 0;
     bool m_skipPermissions = false, m_started = false, m_running = false, m_busy = false, m_attention = false;
     int m_exitCode = 0;
