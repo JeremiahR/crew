@@ -53,6 +53,8 @@ public:
     Q_INVOKABLE void rename(int index, const QString &name);
     // Within one computer's agents: one can't move to another computer.
     Q_INVOKABLE void move(int from, int to);
+    // Puts text on the clipboard.
+    Q_INVOKABLE void copy(const QString &text);
     Q_INVOKABLE void next();
     Q_INVOKABLE void previous();
 

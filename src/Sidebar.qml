@@ -410,6 +410,10 @@ Rectangle {
                     onTapped: { backend.current = entry.index; sidebar.finished() }
                     onDoubleTapped: sidebar.rename(entry.index)
                 }
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: (point) => rowMenu.show(entry.index, entry, point.position)
+                }
             }
 
             Text {
@@ -541,6 +545,73 @@ Rectangle {
             else ++c.stopped
         }
         return c
+    }
+
+    // What can be done to one agent, on a right click on its row.
+    Menu {
+        id: rowMenu
+        objectName: "rowMenu"
+        property int index: -1
+        readonly property var session: backend.sessions[index] || null
+        readonly property bool reachable: !!session && session.reachable
+
+        // At the pointer, which the desktop may not tell Qt about otherwise.
+        function show(index, row, at) {
+            rowMenu.index = index
+            popup(row, at.x, at.y)
+        }
+
+        padding: 4
+        implicitWidth: 200
+        background: Rectangle {
+            implicitWidth: 200
+            radius: Math.min(8, theme.radius)
+            color: win.raised
+            border.color: win.line
+        }
+        delegate: MenuItem {
+            id: menuItem
+            implicitHeight: 30
+            leftPadding: 10
+            rightPadding: 10
+            contentItem: Text {
+                text: menuItem.text
+                color: menuItem.enabled ? win.ink : win.faint
+                font.pixelSize: 13
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+            }
+            background: Rectangle {
+                radius: win.smallRadius
+                color: menuItem.highlighted && menuItem.enabled ? Qt.alpha(theme.accent, 0.14) : "transparent"
+            }
+        }
+        onClosed: sidebar.finished()
+
+        Action {
+            text: qsTr("Rename")
+            onTriggered: sidebar.rename(rowMenu.index)
+        }
+        Action {
+            text: rowMenu.session && rowMenu.session.running ? qsTr("Restart") : qsTr("Start again")
+            enabled: rowMenu.reachable && rowMenu.session.started
+            onTriggered: backend.restart(rowMenu.index)
+        }
+        Action {
+            text: qsTr("Copy folder path")
+            enabled: !!rowMenu.session
+            onTriggered: backend.copy(rowMenu.session.directory)
+        }
+        MenuSeparator {
+            topPadding: 4
+            bottomPadding: 4
+            contentItem: Rectangle { implicitHeight: 1; color: win.line }
+        }
+        Action {
+            text: qsTr("Close")
+            enabled: rowMenu.reachable
+            onTriggered: win.closeAt(rowMenu.index)
+        }
     }
 
     function pick() {

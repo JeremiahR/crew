@@ -82,13 +82,22 @@ ApplicationWindow {
 
     function newSession(agent) { newDialog.open(agent || backend.lastAgent) }
 
-    function closeCurrent() {
-        if (!session)
+    // The agent the close prompt asks about.
+    property var closing: null
+
+    function closeCurrent() { closeAt(backend.current) }
+
+    // A running agent is stopped by closing it, so that asks first.
+    function closeAt(index) {
+        const target = backend.sessions[index]
+        if (!target)
             return
-        if (session.running)
+        if (target.running) {
+            closing = target
             confirmClose = true
-        else
-            backend.close(backend.current)
+        } else {
+            backend.close(index)
+        }
     }
 
     // The agents run in crewd and keep working after the window has gone;
@@ -380,11 +389,17 @@ ApplicationWindow {
         Prompt {
             objectName: "confirmClose"
             visible: win.confirmClose
-            heading: win.session ? qsTr("Close %1?").arg(win.session.name) : ""
+            heading: win.closing ? qsTr("Close %1?").arg(win.closing.name) : ""
             body: qsTr("The agent is stopped and taken off the list.")
             actionLabel: qsTr("Close")
             dismissLabel: qsTr("Keep it")
-            onActed: { win.confirmClose = false; backend.close(backend.current) }
+            onActed: {
+                win.confirmClose = false
+                const index = backend.sessions.indexOf(win.closing)
+                win.closing = null
+                if (index >= 0)
+                    backend.close(index)
+            }
             onDismissed: win.dismiss()
         }
     }

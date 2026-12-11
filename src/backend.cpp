@@ -1,6 +1,8 @@
 #include "backend.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QGuiApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -263,6 +265,11 @@ void Backend::move(int from, int to) {
     if (own.value(local) == session)
         return;
     session->host()->send({{"t", "move"}, {"id", session->id()}, {"to", local}});
+}
+
+void Backend::copy(const QString &text) {
+    if (auto *clipboard = QGuiApplication::clipboard())
+        clipboard->setText(text);
 }
 
 void Backend::next() {

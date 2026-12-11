@@ -1423,6 +1423,35 @@ private slots:
         QTRY_VERIFY(!confirm->isVisible());
         QCOMPARE(backend.sessions().size(), 2);
 
+        // A right click on a row offers what can be done to that agent; Close
+        // asks about that one, not the one shown.
+        QObject *menu = window->findChild<QObject *>("rowMenu");
+        QVERIFY(menu);
+        const auto menuItem = [&](const QString &text) -> QQuickItem * {
+            for (int i = 0; i < menu->property("count").toInt(); ++i) {
+                QQuickItem *entry = nullptr;
+                QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, entry), Q_ARG(int, i));
+                if (entry && entry->property("text") == text)
+                    return entry;
+            }
+            return nullptr;
+        };
+        QTest::mouseClick(window, Qt::RightButton, {}, list->mapToScene(QPointF(list->width() / 2, 52 + 26)).toPoint());
+        QTRY_VERIFY(menu->property("visible").toBool());
+        QCOMPARE(menu->property("index").toInt(), 1);
+        QVERIFY(menuItem("Rename") && menuItem("Restart") && menuItem("Copy folder path"));
+        QQuickItem *close = menuItem("Close");
+        QVERIFY(close && close->isEnabled());
+        QTRY_VERIFY(close->isVisible() && close->height() > 0);
+        QTest::mouseClick(window, Qt::LeftButton, {}, close->mapToScene(QPointF(close->width() / 2, close->height() / 2)).toPoint());
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(confirm->isVisible());
+        QCOMPARE(confirm->property("heading").toString(), QString("Close reviewer?"));
+        QCOMPARE(backend.current(), 0);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirm->isVisible());
+        QCOMPARE(backend.sessions().size(), 2);
+
         auto *help = item(window->contentItem(), "help");
         QTest::keyClick(window, Qt::Key_F1);
         QTRY_VERIFY(help->isVisible());
