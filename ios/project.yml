@@ -1,5 +1,5 @@
-# The Xcode project, for XcodeGen: `xcodegen` here writes Crew.xcodeproj
-# (which isn't kept in git). See README.md.
+# The Xcode project, for XcodeGen: `xcodegen` here writes Crew.xcodeproj,
+# which is kept in git for Xcode Cloud. See README.md.
 name: Crew
 options:
   bundleIdPrefix: com.example

@@ -21,7 +21,7 @@ On a Mac, with Xcode 16 or later:
 ```sh
 brew install xcodegen
 cd ios
-xcodegen            # writes Crew.xcodeproj
+xcodegen            # writes Crew.xcodeproj (kept in git, for Xcode Cloud)
 open Crew.xcodeproj
 ```
 
