@@ -2,9 +2,9 @@
 
 # Crew
 
-A harness of harnesses. 
+A harness of harnesses.
 
-Run Claude Code, Antigravity, and Codex in their own terminals in a single window with 
+Run Claude Code, Antigravity, and Codex in their own terminals in a single window with
 good keyboard shortcuts and organization.
 
 Terminals survive restarts of the Crew UI and support instant resume.
