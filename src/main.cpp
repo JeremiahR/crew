@@ -47,14 +47,23 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
 
-    // `omarchy agent look app` gets a crewd of its own, with no agents, so a
-    // screenshot never starts or resizes the real ones.
+    // `omarchy agent look app` gets a crewd of its own, so a screenshot never
+    // starts or resizes the real agents. It has none, unless $CREW_STATE
+    // names a folder of agents to show (sessions.json, and window.json), with
+    // $CREW_PROGRAM_CLAUDE, _AGY or _CODEX standing in for each agent.
     const bool looking = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
     QTemporaryDir lookFolder;
+    const QString lookState = qEnvironmentVariable("CREW_STATE", lookFolder.path());
     std::unique_ptr<EmbeddedCrewd> lookDaemon;
-    if (looking)
-        lookDaemon = std::make_unique<EmbeddedCrewd>(lookFolder.path(), lookFolder.path() + "/crewd.sock");
-    Backend backend(looking ? lookFolder.path() : QString(), looking ? lookDaemon->socketPath() : QString());
+    if (looking) {
+        std::map<std::string, crewd::Strings> programs;
+        for (const char *agent : {"claude", "agy", "codex"})
+            if (const QString script = qEnvironmentVariable(("CREW_PROGRAM_" + QByteArray(agent).toUpper()).constData());
+                !script.isEmpty())
+                programs[agent] = {"/bin/sh", "-c", script.toStdString()};
+        lookDaemon = std::make_unique<EmbeddedCrewd>(lookState, lookFolder.path() + "/crewd.sock", programs);
+    }
+    Backend backend(looking ? lookState : QString(), looking ? lookDaemon->socketPath() : QString());
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

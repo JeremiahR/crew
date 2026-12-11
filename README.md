@@ -1,4 +1,4 @@
-![Crew with no agents yet](screenshot.png)
+![Crew in the Cosmos Latte theme, with a Claude Code agent at work and three more](screenshot.png)
 
 # Crew
 
