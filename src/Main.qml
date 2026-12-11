@@ -281,7 +281,7 @@ ApplicationWindow {
                         }
                         Text {
                             Layout.fillWidth: true
-                            text: qsTr("Start Claude Code or Antigravity in a folder. Each one gets its own terminal, listed on the left, and keeps working while you look at another.")
+                            text: qsTr("Start Claude Code, Antigravity or Codex in a folder. Each one gets its own terminal, listed on the left, and keeps working while you look at another.")
                             color: win.dim
                             font.pixelSize: 15
                             wrapMode: Text.Wrap
@@ -298,6 +298,10 @@ ApplicationWindow {
                             FlatButton {
                                 label: qsTr("New Antigravity")
                                 onClicked: win.newSession("agy")
+                            }
+                            FlatButton {
+                                label: qsTr("New Codex")
+                                onClicked: win.newSession("codex")
                             }
                             Text {
                                 Layout.leftMargin: 8

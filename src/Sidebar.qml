@@ -123,19 +123,12 @@ Rectangle {
             Layout.topMargin: 8
             Layout.bottomMargin: 6
             spacing: 8
+            // One button for every kind: the dialog picks which.
             FlatButton {
-                objectName: "newClaude"
+                objectName: "newAgent"
                 Layout.fillWidth: true
-                Layout.preferredWidth: 1
-                label: qsTr("New Claude")
-                onClicked: win.newSession("claude")
-            }
-            FlatButton {
-                objectName: "newAgy"
-                Layout.fillWidth: true
-                Layout.preferredWidth: 1
-                label: qsTr("New Antigravity")
-                onClicked: win.newSession("agy")
+                label: qsTr("New agent")
+                onClicked: win.newSession()
             }
         }
 

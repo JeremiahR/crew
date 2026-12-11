@@ -6,6 +6,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDirIterator>
+#include <QProcess>
+#include <QSet>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUuid>
@@ -34,6 +37,8 @@ Backend::Backend(const QString &stateDirectory, const QHash<QString, QStringList
     m_saveLater.setSingleShot(true);
     m_saveLater.setInterval(200);
     connect(&m_saveLater, &QTimer::timeout, this, &Backend::save);
+    m_codexWatch.setInterval(2000);
+    connect(&m_codexWatch, &QTimer::timeout, this, &Backend::findCodexConversations);
     load();
 }
 
@@ -80,8 +85,8 @@ void Backend::setFontSize(int size) {
 }
 
 QString Backend::create(const QString &agent, const QString &directory, const QString &name, bool skipPermissions) {
-    if (agent != "claude" && agent != "agy")
-        return tr("Crew runs Claude Code or Antigravity.");
+    if (!knownAgent(agent))
+        return tr("Crew runs Claude Code, Antigravity or Codex.");
     const QString path = expandPath(directory.trimmed().isEmpty() ? QStringLiteral("~") : directory);
     const QFileInfo info(path);
     if (!info.exists())
@@ -111,6 +116,16 @@ Session *Backend::add(const QString &id, const QString &agent, const QString &di
     session->setCommand(commandFor(session));
     connect(session, &Session::stateChanged, this, [this, session] {
         emit runningChanged();
+        if (session->agent() == "codex" && session->conversation().isEmpty()) {
+            if (session->running()) {
+                m_codexStarted.insert(session, QDateTime::currentDateTimeUtc());
+                m_codexWatch.start();
+            } else if (m_codexStarted.contains(session)) {
+                // Its last words may have been the first that were saved.
+                findCodexConversations();
+                m_codexStarted.remove(session);
+            }
+        }
         if (!session->running() && m_restartPending.take(session)) {
             session->setCommand(commandFor(session));
             session->start();
@@ -126,8 +141,10 @@ QStringList Backend::commandFor(Session *session) const {
     if (m_programs.contains(session->agent()))
         return m_programs.value(session->agent());
 
-    // Claude Code and Antigravity spell it the same way.
-    const QString flags = session->skipPermissions() ? QStringLiteral(" --dangerously-skip-permissions") : QString();
+    // Claude Code and Antigravity spell it the same way; Codex its own way.
+    const QString flags = !session->skipPermissions() ? QString()
+        : session->agent() == "codex" ? QStringLiteral(" --dangerously-bypass-approvals-and-sandbox")
+                                      : QStringLiteral(" --dangerously-skip-permissions");
     QString script;
     if (session->agent() == "claude") {
         // Every Claude Code session has its own conversation id, so each one
@@ -146,6 +163,9 @@ QStringList Backend::commandFor(Session *session) const {
                      "fi\n"
                      "exec claude --session-id \"$id\"%2\n")
                      .arg(shellQuote(session->id()), flags);
+    } else if (session->agent() == "codex" && !session->conversation().isEmpty()
+               && codexConversationExists(session->conversation())) {
+        script = QStringLiteral("exec codex resume %1%2\n").arg(shellQuote(session->conversation()), flags);
     } else {
         script = QStringLiteral("exec %1%2\n").arg(session->agent(), flags);
     }
@@ -165,6 +185,7 @@ void Backend::close(int index) {
     session->stop();
     m_sessions.removeAt(index);
     m_restartPending.remove(session);
+    m_codexStarted.remove(session);
     // It goes once the process has had a moment to hear the hang-up; the view
     // lets go of it as soon as the list changes.
     session->setParent(nullptr);
@@ -276,17 +297,23 @@ void Backend::load() {
         const QJsonObject entry = value.toObject();
         const QString agent = entry.value("agent").toString();
         const QString directory = entry.value("directory").toString();
-        if ((agent != "claude" && agent != "agy") || directory.isEmpty())
+        if (!knownAgent(agent) || directory.isEmpty())
             continue;
         const QString id = entry.value("id").toString();
-        add(id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : id, agent, directory,
-            entry.value("name").toString(), entry.value("skipPermissions").toBool());
+        Session *session = add(id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : id, agent,
+                               directory, entry.value("name").toString(), entry.value("skipPermissions").toBool());
+        if (const QString conversation = entry.value("conversation").toString(); !conversation.isEmpty()) {
+            session->setConversation(conversation);
+            session->setCommand(commandFor(session));
+        }
     }
     for (const QJsonValue &value : state.value("recent").toArray())
         if (!value.toString().isEmpty())
             m_recent << value.toString();
     m_fontSize = qBound(9, state.value("fontSize").toInt(14), 32);
-    m_lastAgent = state.value("lastAgent").toString("claude") == "agy" ? "agy" : "claude";
+    m_lastAgent = state.value("lastAgent").toString("claude");
+    if (!knownAgent(m_lastAgent))
+        m_lastAgent = QStringLiteral("claude");
     // A restored agent starts the first time it's shown, not all at once.
     m_current = m_sessions.isEmpty() ? -1 : qBound(0, state.value("current").toInt(0), int(m_sessions.size()) - 1);
 }
@@ -298,7 +325,8 @@ void Backend::save() {
                                     {"agent", session->agent()},
                                     {"directory", session->directory()},
                                     {"name", session->name()},
-                                    {"skipPermissions", session->skipPermissions()}});
+                                    {"skipPermissions", session->skipPermissions()},
+                                    {"conversation", session->conversation()}});
     }
     const QJsonObject state{{"sessions", sessions},
                             {"current", m_current},
@@ -312,4 +340,101 @@ void Backend::save() {
         file.write(QJsonDocument(state).toJson());
         file.commit();
     }
+}
+
+bool Backend::knownAgent(const QString &agent) {
+    return agent == "claude" || agent == "agy" || agent == "codex";
+}
+
+// Where Codex keeps its conversations: $CODEX_HOME, else the Omarchy agent
+// account's home, else ~/.codex.
+QStringList Backend::codexSessionFolders() const {
+    if (!m_codexFolders.isEmpty())
+        return m_codexFolders;
+    QString home = qEnvironmentVariable("CODEX_HOME");
+    if (home.isEmpty() && !QStandardPaths::findExecutable("omarchy-agent-account-home").isEmpty()) {
+        QProcess lookup;
+        lookup.start("omarchy-agent-account-home", {"codex"});
+        if (lookup.waitForFinished(2000) && lookup.exitCode() == 0)
+            home = QString::fromLocal8Bit(lookup.readAllStandardOutput()).trimmed();
+    }
+    if (home.isEmpty())
+        home = QDir::homePath() + "/.codex";
+    m_codexFolders = {home + "/sessions", home + "/archived_sessions"};
+    return m_codexFolders;
+}
+
+bool Backend::codexConversationExists(const QString &id) const {
+    for (const QString &folder : codexSessionFolders()) {
+        QDirIterator files(folder, {"rollout-*" + id + ".jsonl"}, QDir::Files, QDirIterator::Subdirectories);
+        if (files.hasNext())
+            return true;
+    }
+    return false;
+}
+
+void Backend::findCodexConversations() {
+    if (m_codexStarted.isEmpty()) {
+        m_codexWatch.stop();
+        return;
+    }
+    QDateTime earliest = QDateTime::currentDateTimeUtc();
+    for (const QDateTime &started : std::as_const(m_codexStarted))
+        earliest = qMin(earliest, started);
+    // A little slack for clocks that read files and clocks that write them.
+    earliest = earliest.addSecs(-2);
+
+    // Every conversation that began since the earliest waiting agent did,
+    // oldest first, with the folder it began in.
+    struct Found { QDateTime began; QString id, directory; };
+    QList<Found> found;
+    QSet<QString> taken;
+    for (Session *session : std::as_const(m_sessions))
+        if (!session->conversation().isEmpty())
+            taken.insert(session->conversation());
+    const QString folder = codexSessionFolders().first();
+    // Sessions are filed by date, so only the days since then are read.
+    for (QDate day = earliest.date().addDays(-1); day <= QDate::currentDate().addDays(1); day = day.addDays(1)) {
+        QDir dated(folder + day.toString("/yyyy/MM/dd"));
+        for (const QFileInfo &info : dated.entryInfoList({"rollout-*.jsonl"}, QDir::Files)) {
+            if (info.lastModified().toUTC() < earliest)
+                continue;
+            QFile file(info.filePath());
+            if (!file.open(QIODevice::ReadOnly))
+                continue;
+            const QJsonObject line = QJsonDocument::fromJson(file.readLine()).object();
+            const QJsonObject meta = line.value("payload").toObject();
+            const QString id = meta.value("id").toString();
+            const QDateTime began = QDateTime::fromString(meta.value("timestamp").toString(), Qt::ISODateWithMs);
+            if (line.value("type").toString() != "session_meta" || id.isEmpty() || taken.contains(id)
+                || !began.isValid() || began < earliest)
+                continue;
+            found << Found{began, id, QFileInfo(meta.value("cwd").toString()).canonicalFilePath()};
+        }
+    }
+    std::sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.began < b.began; });
+
+    // Agents claim them in the order they started.
+    QList<Session *> waiting = m_codexStarted.keys();
+    std::sort(waiting.begin(), waiting.end(),
+              [this](Session *a, Session *b) { return m_codexStarted.value(a) < m_codexStarted.value(b); });
+    bool changed = false;
+    for (Session *session : waiting) {
+        const QDateTime started = m_codexStarted.value(session).addSecs(-2);
+        const QString directory = QFileInfo(session->directory()).canonicalFilePath();
+        for (qsizetype i = 0; i < found.size(); ++i) {
+            if (found[i].began < started || found[i].directory != directory)
+                continue;
+            session->setConversation(found[i].id);
+            session->setCommand(commandFor(session));
+            m_codexStarted.remove(session);
+            found.removeAt(i);
+            changed = true;
+            break;
+        }
+    }
+    if (changed)
+        m_saveLater.start();
+    if (m_codexStarted.isEmpty())
+        m_codexWatch.stop();
 }

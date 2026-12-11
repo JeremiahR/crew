@@ -33,6 +33,13 @@ Rectangle {
         folder.selectAll()
     }
 
+    readonly property var agents: ["claude", "agy", "codex"]
+
+    // Shift+Tab goes round them.
+    function nextAgent() {
+        agent = agents[(agents.indexOf(agent) + 1) % agents.length]
+    }
+
     // Ctrl+D, from either field, turns skipping permissions on or off.
     function toggleKey(event) {
         if (event.key === Qt.Key_D && event.modifiers === Qt.ControlModifier) {
@@ -136,6 +143,11 @@ Rectangle {
                     checked: dialog.agent === "agy"
                     onClicked: { dialog.agent = "agy"; folder.forceActiveFocus() }
                 }
+                FlatButton {
+                    label: "Codex"
+                    checked: dialog.agent === "codex"
+                    onClicked: { dialog.agent = "codex"; folder.forceActiveFocus() }
+                }
                 Text {
                     Layout.leftMargin: 4
                     text: qsTr("Shift+Tab switches")
@@ -195,7 +207,7 @@ Rectangle {
                     onTextEdited: { dialog.error = ""; dialog.refresh() }
                     Keys.onTabPressed: dialog.complete()
                     Keys.onPressed: event => dialog.toggleKey(event)
-                    Keys.onBacktabPressed: dialog.agent = dialog.agent === "claude" ? "agy" : "claude"
+                    Keys.onBacktabPressed: dialog.nextAgent()
                     Keys.onDownPressed: dialog.highlighted = Math.min(dialog.suggestions.length - 1, dialog.highlighted + 1)
                     Keys.onUpPressed: dialog.highlighted = Math.max(-1, dialog.highlighted - 1)
                     Keys.onReturnPressed: dialog.start()

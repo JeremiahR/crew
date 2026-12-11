@@ -51,6 +51,10 @@ public:
     // whatever it decides to without asking first. Set when it's created.
     bool skipPermissions() const { return m_skipPermissions; }
     void setSkipPermissions(bool skip) { m_skipPermissions = skip; }
+    // The agent's own id for its conversation, when Crew can't choose it up
+    // front and has to learn it (Codex).
+    QString conversation() const { return m_conversation; }
+    void setConversation(const QString &id) { m_conversation = id; }
     bool started() const { return m_started; }
     bool running() const { return m_pid > 0; }
     int exitCode() const { return m_exitCode; }
@@ -145,6 +149,7 @@ private:
     QTimer m_reapRetry;
 
     bool m_skipPermissions = false;
+    QString m_conversation;
     bool m_visible = false;
     bool m_busy = false;
     bool m_attention = false;

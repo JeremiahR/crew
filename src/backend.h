@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QDateTime>
 #include <QHash>
 #include <QObject>
 #include <QStringList>
@@ -57,6 +58,13 @@ public:
     Q_INVOKABLE QStringList completions(const QString &partial) const;
 
     QStringList commandFor(Session *session) const;
+    // claude, agy or codex.
+    static bool knownAgent(const QString &agent);
+    // Codex picks its own conversation id once something has been said.
+    // Crew finds it in Codex's session files: the first one that starts in
+    // the agent's folder after the agent did, and that no other agent has.
+    // It runs every couple of seconds while a Codex agent has none yet.
+    void findCodexConversations();
     Session *session(int index) const { return m_sessions.value(index); }
 
 signals:
@@ -73,6 +81,8 @@ private:
     void load();
     void save();
     void remember(const QString &directory);
+    QStringList codexSessionFolders() const;
+    bool codexConversationExists(const QString &id) const;
 
     QString m_stateFile;
     QHash<QString, QStringList> m_programs;
@@ -83,5 +93,8 @@ private:
     int m_fontSize = 14;
     QString m_lastAgent = QStringLiteral("claude");
     QTimer m_saveLater;
+    QHash<Session *, QDateTime> m_codexStarted;
+    QTimer m_codexWatch;
+    mutable QStringList m_codexFolders;
     bool m_loading = false;
 };

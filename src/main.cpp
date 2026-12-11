@@ -1,4 +1,4 @@
-// Crew: Claude Code and Antigravity agents, each in its own terminal,
+// Crew: Claude Code, Antigravity and Codex agents, each in its own terminal,
 // listed down the left of one window.
 
 #include <QGuiApplication>

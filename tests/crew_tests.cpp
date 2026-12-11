@@ -275,7 +275,7 @@ private slots:
         QTemporaryDir dir;
         Backend backend(dir.path(), {{"claude", {"/bin/true"}}});
         QVERIFY(!backend.create("claude", dir.path() + "/missing").isEmpty());
-        QVERIFY(!backend.create("codex", dir.path()).isEmpty());
+        QVERIFY(!backend.create("aider", dir.path()).isEmpty());
         QCOMPARE(backend.sessions().size(), 0);
         QCOMPARE(backend.current(), -1);
     }
@@ -355,6 +355,64 @@ private slots:
         QVERIFY(claude.contains("exec claude --resume \"$id\" --dangerously-skip-permissions\n"));
         QVERIFY(claude.contains("exec claude --session-id \"$id\" --dangerously-skip-permissions\n"));
         QCOMPARE(backend.commandFor(backend.session(1)).last(), QString("exec agy --dangerously-skip-permissions\n"));
+        backend.create("codex", dir.path(), {}, true);
+        QCOMPARE(backend.commandFor(backend.session(2)).last(),
+                 QString("exec codex --dangerously-bypass-approvals-and-sandbox\n"));
+    }
+
+    // Writes a Codex session file the way Codex does: filed by date, its
+    // first line saying which conversation it is and where it began.
+    static void writeCodexSession(const QString &home, const QString &id, const QString &cwd, const QDateTime &began) {
+        const QString folder = home + "/sessions" + began.date().toString("/yyyy/MM/dd");
+        QVERIFY(QDir().mkpath(folder));
+        QFile file(folder + "/rollout-" + began.toString("yyyy-MM-ddThh-mm-ss") + "-" + id + ".jsonl");
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QJsonObject meta{{"id", id}, {"cwd", cwd}, {"timestamp", began.toString(Qt::ISODateWithMs)}};
+        file.write(QJsonDocument(QJsonObject{{"type", "session_meta"}, {"payload", meta}}).toJson(QJsonDocument::Compact));
+        file.write("\n");
+    }
+
+    void codexFindsItsOwnConversation() {
+        QTemporaryDir state, work, home;
+        QVERIFY(QDir(work.path()).mkpath("one"));
+        QVERIFY(QDir(work.path()).mkpath("two"));
+        const QString one = work.path() + "/one", two = work.path() + "/two";
+        qputenv("CODEX_HOME", home.path().toLocal8Bit());
+        {
+            Backend backend(state.path(), {{"codex", {"/bin/sh", "-c", "sleep 30"}}});
+            QCOMPARE(backend.create("codex", one), QString());
+            QCOMPARE(backend.create("codex", one), QString());
+            QCOMPARE(backend.create("codex", two), QString());
+            for (int i = 0; i < 3; ++i)
+                backend.session(i)->attach(24, 80);
+            QTRY_VERIFY(backend.session(2)->running());
+
+            // One from before any of them started, which none may take.
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            writeCodexSession(home.path(), "old", one, now.addSecs(-60));
+            backend.findCodexConversations();
+            QVERIFY(backend.session(0)->conversation().isEmpty());
+
+            // Then the second folder's, and two in the first: the first
+            // agent there gets the earlier one.
+            writeCodexSession(home.path(), "for-two", two, now.addMSecs(100));
+            writeCodexSession(home.path(), "later", one, now.addMSecs(300));
+            writeCodexSession(home.path(), "earlier", one, now.addMSecs(200));
+            backend.findCodexConversations();
+            QCOMPARE(backend.session(0)->conversation(), QString("earlier"));
+            QCOMPARE(backend.session(1)->conversation(), QString("later"));
+            QCOMPARE(backend.session(2)->conversation(), QString("for-two"));
+            for (int i = 0; i < 3; ++i)
+                backend.session(i)->stop();
+        }
+        // Remembered, and used to resume once Crew runs the real thing.
+        Backend backend(state.path());
+        QCOMPARE(backend.session(0)->conversation(), QString("earlier"));
+        QCOMPARE(backend.commandFor(backend.session(0)).last(), QString("exec codex resume 'earlier'\n"));
+        // A conversation Codex no longer has starts a new one instead.
+        backend.session(1)->setConversation("gone");
+        QCOMPARE(backend.commandFor(backend.session(1)).last(), QString("exec codex\n"));
+        qunsetenv("CODEX_HOME");
     }
 
     void completionsListFolders() {

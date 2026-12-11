@@ -94,6 +94,8 @@ QString Session::agentName() const {
         return QStringLiteral("Claude Code");
     if (m_agent == "agy")
         return QStringLiteral("Antigravity");
+    if (m_agent == "codex")
+        return QStringLiteral("Codex");
     return m_agent;
 }
 
