@@ -280,43 +280,62 @@ Rectangle {
                 }
             }
 
-            Rectangle {
+            // The computer's ssh name, and a button to add it (Enter does too).
+            RowLayout {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 36
                 visible: dialog.addingHost
-                radius: win.smallRadius
-                color: win.bg
-                border.color: hostField.activeFocus ? theme.accent : win.line
+                spacing: 8
 
-                TextInput {
-                    id: hostField
-                    objectName: "hostField"
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    verticalAlignment: TextInput.AlignVCenter
-                    color: win.ink
-                    selectionColor: theme.accent
-                    selectedTextColor: theme.accentForeground
-                    font.pixelSize: 14
-                    font.family: "monospace"
-                    clip: true
-                    selectByMouse: true
-                    onTextEdited: dialog.error = ""
-                    Keys.onReturnPressed: dialog.addHost()
-                    Keys.onEnterPressed: dialog.addHost()
-                    Keys.onTabPressed: { dialog.addingHost = false; folder.forceActiveFocus() }
-                    Keys.onEscapePressed: dialog.close()
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 36
+                    radius: win.smallRadius
+                    color: win.bg
+                    border.color: hostField.activeFocus ? theme.accent : win.line
 
-                    Text {
+                    TextInput {
+                        id: hostField
+                        objectName: "hostField"
                         anchors.fill: parent
-                        verticalAlignment: Text.AlignVCenter
-                        visible: !hostField.text.length
-                        text: qsTr("How ssh reaches it: an alias, or user@host")
-                        color: win.faint
-                        font.pixelSize: 13
-                        elide: Text.ElideRight
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: win.ink
+                        selectionColor: theme.accent
+                        selectedTextColor: theme.accentForeground
+                        font.pixelSize: 14
+                        font.family: "monospace"
+                        clip: true
+                        selectByMouse: true
+                        onTextEdited: dialog.error = ""
+                        Keys.onReturnPressed: dialog.addHost()
+                        Keys.onEnterPressed: dialog.addHost()
+                        Keys.onTabPressed: { dialog.addingHost = false; folder.forceActiveFocus() }
+                        Keys.onEscapePressed: dialog.close()
+
+                        Text {
+                            anchors.fill: parent
+                            verticalAlignment: Text.AlignVCenter
+                            visible: !hostField.text.length
+                            text: qsTr("How ssh reaches it: an alias, or user@host")
+                            color: win.faint
+                            font.pixelSize: 13
+                            elide: Text.ElideRight
+                        }
                     }
+                }
+                FlatButton {
+                    objectName: "addHostConfirm"
+                    implicitHeight: 36
+                    label: qsTr("Add")
+                    enabled: hostField.text.trim().length > 0
+                    onClicked: dialog.addHost()
+                }
+                FlatButton {
+                    objectName: "addHostCancel"
+                    implicitHeight: 36
+                    label: qsTr("Cancel")
+                    onClicked: { dialog.addingHost = false; hostField.text = ""; dialog.error = ""; folder.forceActiveFocus() }
                 }
             }
 

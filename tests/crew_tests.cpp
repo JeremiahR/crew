@@ -1060,6 +1060,23 @@ private slots:
         QTRY_VERIFY(dialog->isVisible());
         auto *folder = item(window->contentItem(), "folderField");
         QTRY_VERIFY(folder->hasActiveFocus());
+
+        // Adding a computer has buttons for it: Add, once there's a name,
+        // and Cancel, which puts the field away and leaves the dialog open.
+        QMetaObject::invokeMethod(item(window->contentItem(), "addHostButton"), "clicked");
+        auto *hostField = item(window->contentItem(), "hostField");
+        auto *addHost = item(window->contentItem(), "addHostConfirm");
+        QTRY_VERIFY(hostField->isVisible() && hostField->hasActiveFocus());
+        QVERIFY(addHost->isVisible());
+        QVERIFY(!addHost->isEnabled());
+        hostField->setProperty("text", "somewhere");
+        QVERIFY(addHost->isEnabled());
+        QMetaObject::invokeMethod(item(window->contentItem(), "addHostCancel"), "clicked");
+        QTRY_VERIFY(!hostField->isVisible());
+        QVERIFY(dialog->isVisible());
+        QCOMPARE(hostField->property("text").toString(), QString());
+        QTRY_VERIFY(folder->hasActiveFocus());
+
         folder->setProperty("text", dir.path());
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY(!dialog->isVisible());
