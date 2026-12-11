@@ -1,9 +1,10 @@
 import QtQuick
 import QtQuick.Layouts
 
-// Which agent, in which folder, and what to call it. Tab completes the
-// folder, and moves on to the name once there's nothing left to complete;
-// Up and Down pick from the suggestions under the folder.
+// Which agent, on which computer, in which folder, and what to call it. Tab
+// completes the folder, and moves on to the name once there's nothing left to
+// complete; Up and Down pick from the suggestions under the folder. The
+// computer answers the folder questions, so they come back a moment later.
 Rectangle {
     id: dialog
     objectName: "newSession"
@@ -14,6 +15,13 @@ Rectangle {
     property string error: ""
     property var suggestions: []
     property int highlighted: -1
+    // Which computer's crewd starts it: "local", or how ssh reaches another.
+    property string host: "local"
+    readonly property var hostObject: backend.hosts.length >= 0 ? backend.host(host) : null
+    // Waiting on the computer: a Tab's completions, or the agent starting.
+    property bool tabbing: false
+    property bool starting: false
+    property bool addingHost: false
 
     signal done()
 
@@ -24,8 +32,11 @@ Rectangle {
         agent = which
         error = ""
         skipPermissions = false
-        const recent = backend.recentDirectories
-        folder.text = recent.length ? backend.displayPath(recent[0]) : "~/"
+        starting = false
+        tabbing = false
+        addingHost = false
+        host = backend.host(backend.lastHost) ? backend.lastHost : "local"
+        resetFolder()
         nameField.text = ""
         refresh()
         visible = true
@@ -34,6 +45,37 @@ Rectangle {
     }
 
     readonly property var agents: ["claude", "agy", "codex"]
+
+    function recent() {
+        return hostObject ? hostObject.recentDirectories : []
+    }
+
+    function resetFolder() {
+        const folders = recent()
+        folder.text = folders.length ? folders[0] : "~/"
+    }
+
+    function pickHost(key) {
+        if (host === key)
+            return
+        host = key
+        error = ""
+        resetFolder()
+        refresh()
+        folder.forceActiveFocus()
+        folder.selectAll()
+    }
+
+    function addHost() {
+        const problem = backend.addHost(hostField.text)
+        if (problem.length) {
+            error = problem
+            return
+        }
+        addingHost = false
+        pickHost(hostField.text.trim())
+        hostField.text = ""
+    }
 
     // Shift+Tab goes round them.
     function nextAgent() {
@@ -58,12 +100,36 @@ Rectangle {
     function refresh() {
         highlighted = -1
         const typed = folder.text
-        const recent = backend.recentDirectories.map(p => backend.displayPath(p))
-        if (!typed.length || recent.indexOf(typed) >= 0 || folder.selectedText === typed) {
-            suggestions = recent
+        const folders = recent()
+        if (!typed.length || folders.indexOf(typed) >= 0 || folder.selectedText === typed) {
+            suggestions = folders
             return
         }
-        suggestions = backend.completions(typed).slice(0, 8)
+        backend.complete(host, typed)
+    }
+
+    Connections {
+        target: backend
+        // Only an answer to what's in the field now, from the computer picked.
+        function onCompleted(key, partial, folders) {
+            if (!dialog.visible || key !== dialog.host || partial !== folder.text)
+                return
+            if (dialog.tabbing) {
+                dialog.tabbing = false
+                dialog.completeWith(folders)
+            } else if (folder.text.length && dialog.recent().indexOf(folder.text) < 0) {
+                dialog.suggestions = folders.slice(0, 8)
+            }
+        }
+        function onCreated(problem) {
+            if (!dialog.starting)
+                return
+            dialog.starting = false
+            if (problem.length)
+                dialog.error = problem
+            else
+                dialog.close()
+        }
     }
 
     // The folder that Enter would start in.
@@ -78,7 +144,11 @@ Rectangle {
     }
 
     function complete() {
-        const found = backend.completions(folder.text)
+        tabbing = true
+        backend.complete(host, folder.text)
+    }
+
+    function completeWith(found) {
         if (!found.length) {
             nameField.forceActiveFocus()
             return
@@ -96,12 +166,11 @@ Rectangle {
     }
 
     function start() {
-        const problem = backend.create(agent, chosenPath(), nameField.text, skipPermissions)
-        if (problem.length) {
-            error = problem
+        if (starting)
             return
-        }
-        close()
+        error = ""
+        starting = true
+        backend.create(host, agent, chosenPath(), nameField.text, skipPermissions)
     }
 
     MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: dialog.close() }
@@ -174,6 +243,104 @@ Rectangle {
                     font.pixelSize: 12
                     wrapMode: Text.Wrap
                 }
+            }
+
+            Text {
+                Layout.topMargin: 4
+                text: qsTr("Computer")
+                color: win.dim
+                font.pixelSize: 12
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: backend.hosts
+                    delegate: FlatButton {
+                        required property var modelData
+                        objectName: "host:" + modelData.key
+                        label: modelData.name
+                        checked: dialog.host === modelData.key
+                        onClicked: dialog.pickHost(modelData.key)
+                    }
+                }
+                FlatButton {
+                    objectName: "addHostButton"
+                    visible: !dialog.addingHost
+                    label: qsTr("Add a computer…")
+                    onClicked: { dialog.addingHost = true; dialog.error = ""; hostField.forceActiveFocus() }
+                }
+                // Only a computer that runs no agents, so none are forgotten.
+                FlatButton {
+                    visible: !dialog.addingHost && !!dialog.hostObject && !dialog.hostObject.local
+                             && dialog.hostObject.sessionCount === 0
+                    label: qsTr("Remove %1").arg(dialog.hostObject ? dialog.hostObject.name : "")
+                    onClicked: { backend.removeHost(dialog.host); dialog.pickHost("local") }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 36
+                visible: dialog.addingHost
+                radius: win.smallRadius
+                color: win.bg
+                border.color: hostField.activeFocus ? theme.accent : win.line
+
+                TextInput {
+                    id: hostField
+                    objectName: "hostField"
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    verticalAlignment: TextInput.AlignVCenter
+                    color: win.ink
+                    selectionColor: theme.accent
+                    selectedTextColor: theme.accentForeground
+                    font.pixelSize: 14
+                    font.family: "monospace"
+                    clip: true
+                    selectByMouse: true
+                    onTextEdited: dialog.error = ""
+                    Keys.onReturnPressed: dialog.addHost()
+                    Keys.onEnterPressed: dialog.addHost()
+                    Keys.onTabPressed: { dialog.addingHost = false; folder.forceActiveFocus() }
+                    Keys.onEscapePressed: dialog.close()
+
+                    Text {
+                        anchors.fill: parent
+                        verticalAlignment: Text.AlignVCenter
+                        visible: !hostField.text.length
+                        text: qsTr("How ssh reaches it: an alias, or user@host")
+                        color: win.faint
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: dialog.addingHost
+                text: qsTr("It needs crewd installed there, and ssh that logs in without asking for a password.")
+                color: win.faint
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            Text {
+                objectName: "hostStatus"
+                Layout.fillWidth: true
+                visible: !dialog.addingHost && !!dialog.hostObject && !dialog.hostObject.connected
+                text: !dialog.hostObject ? ""
+                    : dialog.hostObject.status === "connecting" && !dialog.hostObject.error.length
+                        ? qsTr("Connecting to %1…").arg(dialog.hostObject.name)
+                        : dialog.hostObject.error
+                color: dialog.hostObject && dialog.hostObject.status === "connecting" && !dialog.hostObject.error.length
+                       ? win.faint : theme.colors.red
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
             }
 
             Text {
@@ -315,6 +482,7 @@ Rectangle {
                 }
                 FlatButton {
                     objectName: "startButton"
+                    enabled: !dialog.starting
                     label: qsTr("Start")
                     primary: true
                     onClicked: dialog.start()

@@ -1,31 +1,33 @@
 #pragma once
 
-#include <QDateTime>
-#include <QHash>
 #include <QObject>
+#include <QPointer>
 #include <QStringList>
 #include <QTimer>
 
+#include "host.h"
 #include "session.h"
 
-// The list of agents in the sidebar, which one is shown, and what Crew
-// remembers about them between runs.
+// The window's side: every computer's agents in one list down the sidebar,
+// which one is shown, and what the window remembers between runs. The agents
+// themselves run in crewd, one on each computer, and outlive the window.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(QList<QObject *> sessions READ sessions NOTIFY sessionsChanged)
     Q_PROPERTY(int current READ current WRITE setCurrent NOTIFY currentChanged)
     Q_PROPERTY(QObject *currentSession READ currentSession NOTIFY currentChanged)
     Q_PROPERTY(int runningCount READ runningCount NOTIFY runningChanged)
-    Q_PROPERTY(QStringList recentDirectories READ recentDirectories NOTIFY recentDirectoriesChanged)
     Q_PROPERTY(int fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged)
     Q_PROPERTY(QString lastAgent READ lastAgent NOTIFY lastAgentChanged)
+    Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
+    // The computer the last agent was started on.
+    Q_PROPERTY(QString lastHost READ lastHost NOTIFY lastHostChanged)
 
 public:
-    // Tests give a temp state directory and run a fake program in place of
-    // each agent; normally each agent runs in the user's login shell, so it
-    // finds the same PATH a terminal would.
-    explicit Backend(const QString &stateDirectory = {}, const QHash<QString, QStringList> &programs = {},
-                     QObject *parent = nullptr);
+    // Tests and look mode reach this computer's crewd over its socket;
+    // normally the window runs `crewd --stdio`, which starts crewd if it
+    // isn't running.
+    explicit Backend(const QString &stateDirectory = {}, const QString &localSocket = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     QList<QObject *> sessions() const;
@@ -33,68 +35,66 @@ public:
     void setCurrent(int index);
     QObject *currentSession() const;
     int runningCount() const;
-    QStringList recentDirectories() const { return m_recent; }
     int fontSize() const { return m_fontSize; }
     void setFontSize(int size);
     QString lastAgent() const { return m_lastAgent; }
+    QList<QObject *> hosts() const;
+    QString lastHost() const { return m_lastHost; }
 
-    // Starts an agent in a folder and shows it. Returns what's wrong, or an
-    // empty string when it started. With skipPermissions the agent never
-    // asks before it acts.
-    Q_INVOKABLE QString create(const QString &agent, const QString &directory, const QString &name = {},
-                               bool skipPermissions = false);
+    // Starts an agent in a folder on a computer, and shows it once it's
+    // there. `created` says what's wrong, or nothing when it started.
+    Q_INVOKABLE void create(const QString &host, const QString &agent, const QString &directory,
+                            const QString &name = {}, bool skipPermissions = false);
+    // Asks for the folders a partly typed path could go on to; `completed`
+    // brings them.
+    Q_INVOKABLE void complete(const QString &host, const QString &partial);
     Q_INVOKABLE void close(int index);
     Q_INVOKABLE void restart(int index);
     Q_INVOKABLE void rename(int index, const QString &name);
+    // Within one computer's agents: one can't move to another computer.
     Q_INVOKABLE void move(int from, int to);
     Q_INVOKABLE void next();
     Q_INVOKABLE void previous();
-    Q_INVOKABLE void stopAll();
 
-    // Paths as the user writes them: ~ for home.
-    Q_INVOKABLE QString displayPath(const QString &path) const;
-    Q_INVOKABLE QString expandPath(const QString &path) const;
-    // The folders a partly typed path could go on to, for Tab in the dialog.
-    Q_INVOKABLE QStringList completions(const QString &partial) const;
+    // Another computer, reached with ssh: an alias from ~/.ssh/config or
+    // user@host. Returns what's wrong, or nothing.
+    Q_INVOKABLE QString addHost(const QString &destination);
+    Q_INVOKABLE void removeHost(const QString &key);
+    Q_INVOKABLE QObject *host(const QString &key) const;
+    // The command that reaches crewd on another computer.
+    static QStringList sshCommand(const QString &destination);
 
-    QStringList commandFor(Session *session) const;
-    // claude, agy or codex.
-    static bool knownAgent(const QString &agent);
-    // Codex picks its own conversation id once something has been said.
-    // Crew finds it in Codex's session files: the first one that starts in
-    // the agent's folder after the agent did, and that no other agent has.
-    // It runs every couple of seconds while a Codex agent has none yet.
-    void findCodexConversations();
     Session *session(int index) const { return m_sessions.value(index); }
 
 signals:
     void sessionsChanged();
     void currentChanged();
     void runningChanged();
-    void recentDirectoriesChanged();
     void fontSizeChanged();
     void lastAgentChanged();
+    void hostsChanged();
+    void lastHostChanged();
+    void created(const QString &error);
+    void completed(const QString &host, const QString &partial, const QStringList &folders);
 
 private:
-    Session *add(const QString &id, const QString &agent, const QString &directory, const QString &name,
-                 bool skipPermissions);
+    Host *addHostObject(Host *host);
+    Host *hostByKey(const QString &key) const;
+    void rebuild();
     void load();
     void save();
-    void remember(const QString &directory);
-    QStringList codexSessionFolders() const;
-    bool codexConversationExists(const QString &id) const;
+    void select(Session *session);
 
-    QString m_stateFile;
-    QHash<QString, QStringList> m_programs;
+    QString m_stateFile, m_legacyFile;
+    QList<Host *> m_hosts;
     QList<Session *> m_sessions;
-    QHash<Session *, bool> m_restartPending;
     int m_current = -1;
-    QStringList m_recent;
+    QPointer<Session> m_shown;
+    // Shown once it turns up: what was shown last time, or one just started.
+    QString m_pendingHost, m_pendingId;
+    int m_pendingIndex = -1;
     int m_fontSize = 14;
     QString m_lastAgent = QStringLiteral("claude");
+    QString m_lastHost = QStringLiteral("local");
     QTimer m_saveLater;
-    QHash<Session *, QDateTime> m_codexStarted;
-    QTimer m_codexWatch;
-    mutable QStringList m_codexFolders;
-    bool m_loading = false;
 };

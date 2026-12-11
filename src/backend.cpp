@@ -1,45 +1,60 @@
 #include "backend.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QDirIterator>
-#include <QProcess>
-#include <QSet>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
-#include <QUuid>
+
+#include "wire.h"
 
 namespace {
 
-constexpr int recentLimit = 8;
+bool knownAgent(const QString &agent) { return agent == "claude" || agent == "agy" || agent == "codex"; }
 
-QString shellQuote(const QString &text) {
-    QString quoted = text;
-    quoted.replace('\'', "'\\''");
-    return '\'' + quoted + '\'';
+// crewd beside the window when it's run from where it was built or
+// installed, else whichever is on the PATH.
+QString crewdProgram() {
+    const QString beside = QCoreApplication::applicationDirPath() + "/crewd";
+    return QFileInfo(beside).isExecutable() ? beside : QStringLiteral("crewd");
 }
 
 } // namespace
 
-Backend::Backend(const QString &stateDirectory, const QHash<QString, QStringList> &programs, QObject *parent)
-    : QObject(parent), m_programs(programs) {
+Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObject *parent) : QObject(parent) {
     const QString directory = stateDirectory.isEmpty()
         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/crew"
         : stateDirectory;
-    m_stateFile = directory + "/sessions.json";
+    m_stateFile = directory + "/window.json";
+    // Before crewd, the window kept everything in the file crewd now keeps
+    // its agents in.
+    m_legacyFile = directory + "/sessions.json";
 
-    // Saving waits for a quiet moment, so dragging through a rename or a
-    // reorder writes the file once.
     m_saveLater.setSingleShot(true);
     m_saveLater.setInterval(200);
     connect(&m_saveLater, &QTimer::timeout, this, &Backend::save);
-    m_codexWatch.setInterval(2000);
-    connect(&m_codexWatch, &QTimer::timeout, this, &Backend::findCodexConversations);
+
+    addHostObject(localSocket.isEmpty() ? new Host("local", {crewdProgram(), "--stdio"}, this)
+                                        : Host::overSocket("local", localSocket, this));
+    const QStringList remotes = [&] {
+        QFile file(m_stateFile);
+        QStringList keys;
+        if (file.open(QIODevice::ReadOnly))
+            for (const QJsonValue &value : QJsonDocument::fromJson(file.readAll()).object().value("hosts").toArray())
+                keys << value.toString();
+        return keys;
+    }();
+    for (const QString &key : remotes)
+        if (!key.isEmpty() && !hostByKey(key))
+            addHostObject(new Host(key, sshCommand(key), this));
     load();
+    for (Host *host : std::as_const(m_hosts))
+        host->start();
 }
 
 Backend::~Backend() {
@@ -47,11 +62,79 @@ Backend::~Backend() {
         save();
 }
 
+QStringList Backend::sshCommand(const QString &destination) {
+    // Tests stand in for ssh.
+    const QString ssh = qEnvironmentVariable("CREW_SSH", "ssh");
+    // A login shell, so crewd is found where the user's profile puts it,
+    // with ~/.local/bin for a crewd installed there.
+    return {ssh,
+            "-T",
+            "-o", "BatchMode=yes",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "--",
+            destination,
+            "sh -lc 'PATH=\"$HOME/.local/bin:$PATH\" exec crewd --stdio'"};
+}
+
+Host *Backend::addHostObject(Host *host) {
+    m_hosts << host;
+    connect(host, &Host::sessionsChanged, this, &Backend::rebuild);
+    connect(host, &Host::sessionChanged, this, &Backend::runningChanged);
+    return host;
+}
+
+Host *Backend::hostByKey(const QString &key) const {
+    for (Host *host : m_hosts)
+        if (host->key() == key)
+            return host;
+    return nullptr;
+}
+
+QObject *Backend::host(const QString &key) const { return hostByKey(key); }
+
+QList<QObject *> Backend::hosts() const {
+    QList<QObject *> list;
+    for (Host *host : m_hosts)
+        list << host;
+    return list;
+}
+
 QList<QObject *> Backend::sessions() const {
     QList<QObject *> list;
     for (Session *session : m_sessions)
         list << session;
     return list;
+}
+
+void Backend::rebuild() {
+    QList<Session *> sessions;
+    for (Host *host : std::as_const(m_hosts))
+        sessions << host->sessions();
+    const int was = m_current;
+    m_sessions = sessions;
+    emit sessionsChanged();
+    emit runningChanged();
+
+    // What was shown stays shown, wherever it is now. When it's gone, the
+    // one after it moves up into its place, or the one before when it was
+    // the last.
+    int index = m_shown ? int(m_sessions.indexOf(m_shown.data())) : -1;
+    if (index < 0 && !m_pendingId.isEmpty()) {
+        if (Host *host = hostByKey(m_pendingHost); host && host->session(m_pendingId)) {
+            index = int(m_sessions.indexOf(host->session(m_pendingId)));
+            m_pendingId.clear();
+        }
+    }
+    if (index < 0 && m_pendingIndex >= 0 && hostByKey("local")->sessionCount() > 0) {
+        index = qMin(m_pendingIndex, int(m_sessions.size()) - 1);
+        m_pendingIndex = -1;
+    }
+    if (index < 0 && !m_sessions.isEmpty())
+        index = qBound(0, was, int(m_sessions.size()) - 1);
+    m_current = index;
+    m_shown = m_sessions.value(index);
+    emit currentChanged();
 }
 
 void Backend::setCurrent(int index) {
@@ -62,8 +145,15 @@ void Backend::setCurrent(int index) {
     if (index == m_current)
         return;
     m_current = index;
+    m_shown = m_sessions.value(index);
+    m_pendingId.clear();
+    m_pendingIndex = -1;
     emit currentChanged();
     m_saveLater.start();
+}
+
+void Backend::select(Session *session) {
+    setCurrent(int(m_sessions.indexOf(session)));
 }
 
 QObject *Backend::currentSession() const { return m_sessions.value(m_current); }
@@ -84,148 +174,92 @@ void Backend::setFontSize(int size) {
     m_saveLater.start();
 }
 
-QString Backend::create(const QString &agent, const QString &directory, const QString &name, bool skipPermissions) {
-    if (!knownAgent(agent))
-        return tr("Crew runs Claude Code, Antigravity or Codex.");
-    const QString path = expandPath(directory.trimmed().isEmpty() ? QStringLiteral("~") : directory);
-    const QFileInfo info(path);
-    if (!info.exists())
-        return tr("There's no folder at %1.").arg(displayPath(path));
-    if (!info.isDir())
-        return tr("%1 is a file, not a folder.").arg(displayPath(path));
-
-    Session *session = add(QUuid::createUuid().toString(QUuid::WithoutBraces), agent,
-                           QDir::cleanPath(info.absoluteFilePath()), name, skipPermissions);
-    remember(session->directory());
-    if (m_lastAgent != agent) {
-        m_lastAgent = agent;
-        emit lastAgentChanged();
+void Backend::create(const QString &hostKey, const QString &agent, const QString &directory, const QString &name,
+                     bool skipPermissions) {
+    Host *host = hostByKey(hostKey);
+    if (!knownAgent(agent)) {
+        emit created(tr("Crew runs Claude Code, Antigravity or Codex."));
+        return;
     }
-    emit sessionsChanged();
-    setCurrent(int(m_sessions.size()) - 1);
-    m_saveLater.start();
-    return {};
+    if (!host || !host->connected()) {
+        emit created(host && !host->error().isEmpty() ? host->error()
+                                                      : tr("Can't reach %1 just now.").arg(host ? host->name() : hostKey));
+        return;
+    }
+    QPointer<Host> guard(host);
+    host->request({{"t", "create"}, {"agent", agent}, {"dir", directory}, {"name", name}, {"skip", skipPermissions}},
+                  [this, guard, agent, hostKey](const QCborMap &reply) {
+                      if (reply.value("lost").toBool()) {
+                          emit created(tr("Lost the connection to %1.").arg(guard ? guard->name() : hostKey));
+                          return;
+                      }
+                      if (reply.contains(QStringLiteral("problem"))) {
+                          const QCborMap problem = reply.value("problem").toMap();
+                          const QString code = problem.value("code").toString(), arg = problem.value("arg").toString();
+                          emit created(code == "missing" ? tr("There's no folder at %1.").arg(arg)
+                                       : code == "file"  ? tr("%1 is a file, not a folder.").arg(arg)
+                                                         : tr("Crew runs Claude Code, Antigravity or Codex."));
+                          return;
+                      }
+                      if (m_lastAgent != agent) {
+                          m_lastAgent = agent;
+                          emit lastAgentChanged();
+                      }
+                      if (m_lastHost != hostKey) {
+                          m_lastHost = hostKey;
+                          emit lastHostChanged();
+                      }
+                      m_saveLater.start();
+                      // The list with it in has already arrived.
+                      if (Session *session = guard ? guard->session(reply.value("id").toString()) : nullptr)
+                          select(session);
+                      else {
+                          m_pendingHost = hostKey;
+                          m_pendingId = reply.value("id").toString();
+                      }
+                      emit created({});
+                  });
 }
 
-Session *Backend::add(const QString &id, const QString &agent, const QString &directory, const QString &name,
-                      bool skipPermissions) {
-    auto *session = new Session(id, agent, directory, this);
-    session->setSkipPermissions(skipPermissions);
-    if (!name.trimmed().isEmpty())
-        session->setName(name);
-    session->setCommand(commandFor(session));
-    connect(session, &Session::stateChanged, this, [this, session] {
-        emit runningChanged();
-        if (session->agent() == "codex" && session->conversation().isEmpty()) {
-            if (session->running()) {
-                m_codexStarted.insert(session, QDateTime::currentDateTimeUtc());
-                m_codexWatch.start();
-            } else if (m_codexStarted.contains(session)) {
-                // Its last words may have been the first that were saved.
-                findCodexConversations();
-                m_codexStarted.remove(session);
-            }
-        }
-        if (!session->running() && m_restartPending.take(session)) {
-            session->setCommand(commandFor(session));
-            session->start();
-        }
+void Backend::complete(const QString &hostKey, const QString &partial) {
+    Host *host = hostByKey(hostKey);
+    if (!host)
+        return;
+    host->request({{"t", "complete"}, {"partial", partial}}, [this, hostKey, partial](const QCborMap &reply) {
+        QStringList folders;
+        for (const QCborValue &value : reply.value("list").toArray())
+            folders << value.toString();
+        emit completed(hostKey, partial, folders);
     });
-    connect(session, &Session::nameChanged, this, [this] { m_saveLater.start(); });
-    m_sessions << session;
-    return session;
-}
-
-QStringList Backend::commandFor(Session *session) const {
-    QStringList arguments;
-    if (m_programs.contains(session->agent()))
-        return m_programs.value(session->agent());
-
-    // Claude Code and Antigravity spell it the same way; Codex its own way.
-    const QString flags = !session->skipPermissions() ? QString()
-        : session->agent() == "codex" ? QStringLiteral(" --dangerously-bypass-approvals-and-sandbox")
-                                      : QStringLiteral(" --dangerously-skip-permissions");
-    QString script;
-    if (session->agent() == "claude") {
-        // Every Claude Code session has its own conversation id, so each one
-        // picks up its own conversation when Crew starts it again, even when
-        // several share a folder. The conversation only exists once something
-        // has been said; until then the id starts a new one.
-        script = QStringLiteral(
-                     "id=%1\n"
-                     "home=${CLAUDE_CONFIG_DIR:-}\n"
-                     "if [ -z \"$home\" ] && command -v omarchy-agent-account-home >/dev/null 2>&1; then\n"
-                     "  home=$(omarchy-agent-account-home claude 2>/dev/null)\n"
-                     "fi\n"
-                     "home=${home:-$HOME/.claude}\n"
-                     "if ls \"$home\"/projects/*/\"$id\".jsonl >/dev/null 2>&1; then\n"
-                     "  exec claude --resume \"$id\"%2\n"
-                     "fi\n"
-                     "exec claude --session-id \"$id\"%2\n")
-                     .arg(shellQuote(session->id()), flags);
-    } else if (session->agent() == "codex" && !session->conversation().isEmpty()
-               && codexConversationExists(session->conversation())) {
-        script = QStringLiteral("exec codex resume %1%2\n").arg(shellQuote(session->conversation()), flags);
-    } else {
-        script = QStringLiteral("exec %1%2\n").arg(session->agent(), flags);
-    }
-    const QString shell = qEnvironmentVariable("SHELL", "/bin/bash");
-    // A login, interactive shell reads the same profile and rc files a
-    // terminal does, which is where tools like mise put the agents on PATH.
-    // The script is POSIX sh, so it runs in sh when the login shell is fish.
-    if (shell.endsWith("/fish"))
-        return {shell, "-l", "-i", "-c", "exec sh -c " + shellQuote(script)};
-    return {shell, "-l", "-i", "-c", script};
 }
 
 void Backend::close(int index) {
-    Session *session = m_sessions.value(index);
-    if (!session)
-        return;
-    session->stop();
-    m_sessions.removeAt(index);
-    m_restartPending.remove(session);
-    m_codexStarted.remove(session);
-    // It goes once the process has had a moment to hear the hang-up; the view
-    // lets go of it as soon as the list changes.
-    session->setParent(nullptr);
-    QTimer::singleShot(4000, session, &QObject::deleteLater);
-    emit sessionsChanged();
-    emit runningChanged();
-    // The one after it moves up into its place; closing the last shows the
-    // one before.
-    m_current = m_sessions.isEmpty() ? -1 : qMin(m_current, int(m_sessions.size()) - 1);
-    emit currentChanged();
-    m_saveLater.start();
+    if (Session *session = m_sessions.value(index); session && session->host())
+        session->host()->send({{"t", "close"}, {"id", session->id()}});
 }
 
 void Backend::restart(int index) {
-    Session *session = m_sessions.value(index);
-    if (!session)
-        return;
-    if (session->running()) {
-        m_restartPending.insert(session, true);
-        session->stop();
-        return;
-    }
-    session->setCommand(commandFor(session));
-    session->start();
+    if (Session *session = m_sessions.value(index); session && session->host())
+        session->host()->send({{"t", "restart"}, {"id", session->id()}});
 }
 
 void Backend::rename(int index, const QString &name) {
-    if (Session *session = m_sessions.value(index))
-        session->setName(name);
+    Session *session = m_sessions.value(index);
+    if (session && session->host() && !name.trimmed().isEmpty())
+        session->host()->send({{"t", "rename"}, {"id", session->id()}, {"name", name.trimmed()}});
 }
 
 void Backend::move(int from, int to) {
-    if (from < 0 || from >= m_sessions.size() || to < 0 || to >= m_sessions.size() || from == to)
+    Session *session = m_sessions.value(from);
+    if (!session || !session->host() || to < 0 || to >= m_sessions.size() || from == to)
         return;
-    Session *shown = m_sessions.value(m_current);
-    m_sessions.move(from, to);
-    emit sessionsChanged();
-    m_current = int(m_sessions.indexOf(shown));
-    emit currentChanged();
-    m_saveLater.start();
+    // As far as the first or last of its own computer's agents.
+    const QList<Session *> own = session->host()->sessions();
+    const int first = int(m_sessions.indexOf(own.first()));
+    const int local = qBound(0, to - first, int(own.size()) - 1);
+    if (own.value(local) == session)
+        return;
+    session->host()->send({{"t", "move"}, {"id", session->id()}, {"to", local}});
 }
 
 void Backend::next() {
@@ -238,101 +272,71 @@ void Backend::previous() {
         setCurrent((m_current - 1 + int(m_sessions.size())) % int(m_sessions.size()));
 }
 
-void Backend::stopAll() {
-    for (Session *session : m_sessions)
-        session->stop();
+QString Backend::addHost(const QString &destination) {
+    const QString key = destination.trimmed();
+    if (key.isEmpty())
+        return tr("Type how ssh reaches it: an alias from ~/.ssh/config, or user@host.");
+    if (key.contains(QRegularExpression("\\s")) || key.startsWith('-') || key == "local")
+        return tr("That isn't something ssh can reach.");
+    if (hostByKey(key))
+        return tr("%1 is already on the list.").arg(key);
+    addHostObject(new Host(key, sshCommand(key), this))->start();
+    emit hostsChanged();
+    m_saveLater.start();
+    return {};
 }
 
-QString Backend::displayPath(const QString &path) const {
-    const QString home = QDir::homePath();
-    if (path == home)
-        return QStringLiteral("~");
-    if (path.startsWith(home + '/'))
-        return '~' + path.mid(home.size());
-    return path;
-}
-
-QString Backend::expandPath(const QString &path) const {
-    const QString trimmed = path.trimmed();
-    if (trimmed == "~")
-        return QDir::homePath();
-    if (trimmed.startsWith("~/"))
-        return QDir::homePath() + trimmed.mid(1);
-    if (QDir::isRelativePath(trimmed))
-        return QDir::home().absoluteFilePath(trimmed);
-    return trimmed;
-}
-
-QStringList Backend::completions(const QString &partial) const {
-    const QString expanded = expandPath(partial.isEmpty() ? QStringLiteral("~/") : partial);
-    const bool inside = partial.isEmpty() || partial.endsWith('/');
-    const QString folder = inside ? expanded : QFileInfo(expanded).path();
-    const QString prefix = inside ? QString() : QFileInfo(expanded).fileName();
-    QStringList found;
-    const auto entries = QDir(folder).entryInfoList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase);
-    for (const QFileInfo &entry : entries) {
-        // Hidden folders only when the user has started typing one.
-        if (entry.fileName().startsWith('.') && !prefix.startsWith('.'))
-            continue;
-        if (entry.fileName().startsWith(prefix, Qt::CaseInsensitive))
-            found << displayPath(entry.absoluteFilePath()) + '/';
+void Backend::removeHost(const QString &key) {
+    Host *host = hostByKey(key);
+    if (!host || host->isLocal())
+        return;
+    m_hosts.removeOne(host);
+    if (m_lastHost == key) {
+        m_lastHost = QStringLiteral("local");
+        emit lastHostChanged();
     }
-    return found;
-}
-
-void Backend::remember(const QString &directory) {
-    m_recent.removeAll(directory);
-    m_recent.prepend(directory);
-    while (m_recent.size() > recentLimit)
-        m_recent.removeLast();
-    emit recentDirectoriesChanged();
+    emit hostsChanged();
+    rebuild();
+    host->deleteLater();
+    m_saveLater.start();
 }
 
 void Backend::load() {
     QFile file(m_stateFile);
-    if (!file.open(QIODevice::ReadOnly))
-        return;
-    const QJsonObject state = QJsonDocument::fromJson(file.readAll()).object();
-    for (const QJsonValue &value : state.value("sessions").toArray()) {
-        const QJsonObject entry = value.toObject();
-        const QString agent = entry.value("agent").toString();
-        const QString directory = entry.value("directory").toString();
-        if (!knownAgent(agent) || directory.isEmpty())
-            continue;
-        const QString id = entry.value("id").toString();
-        Session *session = add(id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : id, agent,
-                               directory, entry.value("name").toString(), entry.value("skipPermissions").toBool());
-        if (const QString conversation = entry.value("conversation").toString(); !conversation.isEmpty()) {
-            session->setConversation(conversation);
-            session->setCommand(commandFor(session));
+    QJsonObject state;
+    if (file.open(QIODevice::ReadOnly)) {
+        state = QJsonDocument::fromJson(file.readAll()).object();
+    } else {
+        // The first run since the window kept it all in one file.
+        QFile legacy(m_legacyFile);
+        if (legacy.open(QIODevice::ReadOnly)) {
+            const QJsonObject old = QJsonDocument::fromJson(legacy.readAll()).object();
+            state = old;
+            m_pendingIndex = old.value("current").toInt(-1);
+            m_saveLater.start();
         }
     }
-    for (const QJsonValue &value : state.value("recent").toArray())
-        if (!value.toString().isEmpty())
-            m_recent << value.toString();
     m_fontSize = qBound(9, state.value("fontSize").toInt(14), 32);
     m_lastAgent = state.value("lastAgent").toString("claude");
     if (!knownAgent(m_lastAgent))
         m_lastAgent = QStringLiteral("claude");
-    // A restored agent starts the first time it's shown, not all at once.
-    m_current = m_sessions.isEmpty() ? -1 : qBound(0, state.value("current").toInt(0), int(m_sessions.size()) - 1);
+    m_lastHost = state.value("lastHost").toString("local");
+    if (!hostByKey(m_lastHost))
+        m_lastHost = QStringLiteral("local");
+    const QJsonObject current = state.value("current").toObject();
+    m_pendingHost = current.value("host").toString();
+    m_pendingId = current.value("id").toString();
 }
 
 void Backend::save() {
-    QJsonArray sessions;
-    for (Session *session : m_sessions) {
-        sessions.append(QJsonObject{{"id", session->id()},
-                                    {"agent", session->agent()},
-                                    {"directory", session->directory()},
-                                    {"name", session->name()},
-                                    {"skipPermissions", session->skipPermissions()},
-                                    {"conversation", session->conversation()}});
-    }
-    const QJsonObject state{{"sessions", sessions},
-                            {"current", m_current},
-                            {"recent", QJsonArray::fromStringList(m_recent)},
-                            {"fontSize", m_fontSize},
-                            {"lastAgent", m_lastAgent}};
+    QJsonArray remotes;
+    for (Host *host : std::as_const(m_hosts))
+        if (!host->isLocal())
+            remotes.append(host->key());
+    QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
+                      {"hosts", remotes}};
+    if (Session *shown = m_sessions.value(m_current); shown && shown->host())
+        state.insert("current", QJsonObject{{"host", shown->host()->key()}, {"id", shown->id()}});
     QDir().mkpath(QFileInfo(m_stateFile).path());
     QSaveFile file(m_stateFile);
     file.setDirectWriteFallback(false);
@@ -340,105 +344,4 @@ void Backend::save() {
         file.write(QJsonDocument(state).toJson());
         file.commit();
     }
-}
-
-bool Backend::knownAgent(const QString &agent) {
-    return agent == "claude" || agent == "agy" || agent == "codex";
-}
-
-// Where Codex keeps its conversations: $CODEX_HOME, else the Omarchy agent
-// account's home, else ~/.codex.
-QStringList Backend::codexSessionFolders() const {
-    if (!m_codexFolders.isEmpty())
-        return m_codexFolders;
-    QString home = qEnvironmentVariable("CODEX_HOME");
-    if (home.isEmpty() && !QStandardPaths::findExecutable("omarchy-agent-account-home").isEmpty()) {
-        QProcess lookup;
-        lookup.start("omarchy-agent-account-home", {"codex"});
-        if (lookup.waitForFinished(2000) && lookup.exitCode() == 0)
-            home = QString::fromLocal8Bit(lookup.readAllStandardOutput()).trimmed();
-    }
-    if (home.isEmpty())
-        home = QDir::homePath() + "/.codex";
-    m_codexFolders = {home + "/sessions", home + "/archived_sessions"};
-    return m_codexFolders;
-}
-
-bool Backend::codexConversationExists(const QString &id) const {
-    for (const QString &folder : codexSessionFolders()) {
-        QDirIterator files(folder, {"rollout-*" + id + ".jsonl"}, QDir::Files, QDirIterator::Subdirectories);
-        if (files.hasNext())
-            return true;
-    }
-    return false;
-}
-
-void Backend::findCodexConversations() {
-    if (m_codexStarted.isEmpty()) {
-        m_codexWatch.stop();
-        return;
-    }
-    QDateTime earliest = QDateTime::currentDateTimeUtc();
-    for (const QDateTime &started : std::as_const(m_codexStarted))
-        earliest = qMin(earliest, started);
-    // A little slack for clocks that read files and clocks that write them.
-    earliest = earliest.addSecs(-2);
-
-    // Every conversation that began since the earliest waiting agent did,
-    // oldest first, with the folder it began in.
-    struct Found { QDateTime began; QString id, directory; };
-    QList<Found> found;
-    QSet<QString> taken;
-    for (Session *session : std::as_const(m_sessions))
-        if (!session->conversation().isEmpty())
-            taken.insert(session->conversation());
-    const QString folder = codexSessionFolders().first();
-    // Sessions are filed by date, so only the days since then are read.
-    for (QDate day = earliest.date().addDays(-1); day <= QDate::currentDate().addDays(1); day = day.addDays(1)) {
-        QDir dated(folder + day.toString("/yyyy/MM/dd"));
-        for (const QFileInfo &info : dated.entryInfoList({"rollout-*.jsonl"}, QDir::Files)) {
-            if (info.lastModified().toUTC() < earliest)
-                continue;
-            QFile file(info.filePath());
-            if (!file.open(QIODevice::ReadOnly))
-                continue;
-            const QJsonObject line = QJsonDocument::fromJson(file.readLine()).object();
-            const QJsonObject meta = line.value("payload").toObject();
-            const QString id = meta.value("id").toString();
-            const QDateTime began = QDateTime::fromString(meta.value("timestamp").toString(), Qt::ISODateWithMs);
-            if (line.value("type").toString() != "session_meta" || id.isEmpty() || taken.contains(id)
-                || !began.isValid() || began < earliest)
-                continue;
-            found << Found{began, id, QFileInfo(meta.value("cwd").toString()).canonicalFilePath()};
-        }
-    }
-    std::sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.began < b.began; });
-
-    // Agents claim them in the order they started; two that started in the
-    // same millisecond, in the order they're listed.
-    QList<Session *> waiting;
-    for (Session *session : std::as_const(m_sessions))
-        if (m_codexStarted.contains(session))
-            waiting << session;
-    std::stable_sort(waiting.begin(), waiting.end(),
-                     [this](Session *a, Session *b) { return m_codexStarted.value(a) < m_codexStarted.value(b); });
-    bool changed = false;
-    for (Session *session : waiting) {
-        const QDateTime started = m_codexStarted.value(session).addSecs(-2);
-        const QString directory = QFileInfo(session->directory()).canonicalFilePath();
-        for (qsizetype i = 0; i < found.size(); ++i) {
-            if (found[i].began < started || found[i].directory != directory)
-                continue;
-            session->setConversation(found[i].id);
-            session->setCommand(commandFor(session));
-            m_codexStarted.remove(session);
-            found.removeAt(i);
-            changed = true;
-            break;
-        }
-    }
-    if (changed)
-        m_saveLater.start();
-    if (m_codexStarted.isEmpty())
-        m_codexWatch.stop();
 }

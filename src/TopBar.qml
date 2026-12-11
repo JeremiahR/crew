@@ -47,7 +47,7 @@ Rectangle {
         }
         Text {
             Layout.fillWidth: true
-            text: bar.session ? backend.displayPath(bar.session.directory) : ""
+            text: bar.session ? bar.session.place : ""
             color: win.dim
             font.pixelSize: 14
             elide: Text.ElideMiddle
@@ -85,11 +85,13 @@ Rectangle {
         }
         FlatButton {
             visible: !!bar.session && bar.session.started
+            enabled: !!bar.session && bar.session.reachable
             label: bar.session && bar.session.running ? qsTr("Restart") : qsTr("Start again")
             onClicked: { backend.restart(backend.current); win.focusTerminal() }
         }
         FlatButton {
             visible: !!bar.session
+            enabled: !!bar.session && bar.session.reachable
             label: qsTr("Close")
             onClicked: win.closeCurrent()
         }

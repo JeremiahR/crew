@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -15,7 +16,11 @@
 #include <QtQml/qqml.h>
 #include <QtTest>
 
+#include <csignal>
+
 #include "backend.h"
+#include "daemon.h"
+#include "wire.h"
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
@@ -164,6 +169,59 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     return found;
 }
 
+// The whole screen and its scrollback as text, one line per row.
+template <typename T> QString screen(T *session) {
+    const int lines = session->scrollbackLines() + session->rows();
+    return session->text(0, 0, lines - 1, session->cols() - 1);
+}
+
+// A crewd on a temp socket and a window talking to it, as the app has
+// them, in one process.
+struct Rig {
+    QTemporaryDir dir;
+    std::unique_ptr<Daemon> daemon;
+    std::unique_ptr<Backend> backend;
+
+    explicit Rig(const QHash<QString, QStringList> &programs = {}) {
+        startDaemon(programs);
+        startWindow();
+    }
+    QString socket() const { return dir.path() + "/crewd.sock"; }
+    void startDaemon(const QHash<QString, QStringList> &programs) {
+        daemon = std::make_unique<Daemon>(dir.path() + "/crewd", socket(), programs);
+        daemon->listen();
+    }
+    void startWindow() { backend = std::make_unique<Backend>(dir.path() + "/window", socket()); }
+    Host *local() const { return qobject_cast<Host *>(backend->host("local")); }
+};
+
+// Starts an agent from the window and waits for crewd's answer.
+QString create(Backend &backend, const QString &host, const QString &agent, const QString &directory,
+                      const QString &name = {}, bool skip = false) {
+    QSignalSpy created(&backend, &Backend::created);
+    backend.create(host, agent, directory, name, skip);
+    if (created.isEmpty() && !created.wait(5000))
+        return QStringLiteral("no answer");
+    return created.first().first().toString();
+}
+
+// A stand-in for ssh: whatever it's asked, it runs this crewd --stdio
+// with its own socket and folder, and notes its pid and arguments.
+QString fakeSsh(const QString &folder, const QString &body = {}) {
+    const QString script = folder + "/ssh";
+    write(script, "#!/bin/sh\necho $$ > '" + folder.toUtf8() + "/ssh.pid'\necho \"$@\" > '" + folder.toUtf8()
+                      + "/ssh.args'\n"
+                      + (body.isEmpty() ? "exec '" CREWD_PROGRAM "' --stdio --socket '" + folder.toUtf8()
+                                              + "/remote.sock' --state '" + folder.toUtf8() + "/remote'\n"
+                                        : body.toUtf8()));
+    QFile::setPermissions(script, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return script;
+}
+
+void stopCrewd(const QString &socket) {
+    QProcess::execute(CREWD_PROGRAM, {"--stop", "--socket", socket});
+}
+
 } // namespace
 
 class CrewTests : public QObject {
@@ -173,190 +231,160 @@ private slots:
     void initTestCase() {
         QQuickStyle::setStyle("Material");
         qmlRegisterType<TerminalView>("Crew", 1, 0, "TerminalView");
+        // A crewd the tests start leaves no systemd scope behind.
+        qputenv("CREW_SCOPE", "0");
     }
 
-    // The whole screen and its scrollback as text, one line per row.
-    static QString screen(Session *session) {
-        const int lines = session->scrollbackLines() + session->rows();
-        return session->text(0, 0, lines - 1, session->cols() - 1);
-    }
-
-    void sessionDrawsWhatItIsSent() {
-        Session session("id", "claude", QDir::tempPath());
-        session.resize(5, 20);
-        session.feed("hello \x1b[31mred\x1b[0m");
-        QCOMPARE(session.text(0, 0, 0, 19), QString("hello red"));
-        const VTermScreenCell cell = session.cell(0, 6);
+    void terminalDrawsWhatItIsSent() {
+        Terminal terminal("id", "claude", QDir::tempPath());
+        terminal.resize(5, 20);
+        terminal.feed("hello \x1b[31mred\x1b[0m");
+        QCOMPARE(terminal.text(0, 0, 0, 19), QString("hello red"));
+        const VTermScreenCell cell = terminal.cell(0, 6);
         QVERIFY(VTERM_COLOR_IS_INDEXED(&cell.fg));
         QCOMPARE(int(cell.fg.indexed.idx), 1);
-        const VTermScreenCell plain = session.cell(0, 0);
+        const VTermScreenCell plain = terminal.cell(0, 0);
         QVERIFY(VTERM_COLOR_IS_DEFAULT_FG(&plain.fg));
     }
 
-    void sessionKeepsWhatScrollsOff() {
-        Session session("id", "claude", QDir::tempPath());
-        session.resize(5, 20);
-        QSignalSpy pushed(&session, &Session::scrollbackChanged);
+    void terminalKeepsWhatScrollsOff() {
+        Terminal terminal("id", "claude", QDir::tempPath());
+        terminal.resize(5, 20);
+        QSignalSpy pushed(&terminal, &Terminal::linePushed);
         for (int i = 1; i <= 10; ++i)
-            session.feed(QByteArray::number(i) + (i < 10 ? "\r\n" : ""));
-        QCOMPARE(session.scrollbackLines(), 5);
+            terminal.feed(QByteArray::number(i) + (i < 10 ? "\r\n" : ""));
+        QCOMPARE(terminal.scrollbackLines(), 5);
         QCOMPARE(pushed.count(), 5);
-        QCOMPARE(session.text(0, 0, 0, 19), QString("1"));
-        QCOMPARE(session.text(9, 0, 9, 19), QString("10"));
+        QCOMPARE(terminal.text(0, 0, 0, 19), QString("1"));
+        QCOMPARE(terminal.text(9, 0, 9, 19), QString("10"));
         // Wide characters copy once, not once per cell.
-        session.feed("\r\n漢字 ok");
-        QCOMPARE(session.text(10, 0, 10, 19), QString("漢字 ok"));
+        terminal.feed("\r\n漢字 ok");
+        QCOMPARE(terminal.text(10, 0, 10, 19), QString("漢字 ok"));
     }
 
-    void sessionFollowsTheTitle() {
-        Session session("id", "claude", QDir::tempPath());
-        QSignalSpy changed(&session, &Session::titleChanged);
-        session.feed("\x1b]0;\xe2\x9c\xb3 Fixing tests\x07");
-        QCOMPARE(session.title(), QString("✳ Fixing tests"));
+    void terminalFollowsTheTitle() {
+        Terminal terminal("id", "claude", QDir::tempPath());
+        QSignalSpy changed(&terminal, &Terminal::titleChanged);
+        terminal.feed("\x1b]0;\xe2\x9c\xb3 Fixing tests\x07");
+        QCOMPARE(terminal.title(), QString("✳ Fixing tests"));
         QCOMPARE(changed.count(), 1);
     }
 
-    void sessionRunsOnATerminal() {
-        QTemporaryDir dir;
-        Backend backend(dir.path(), {{"claude", {"/bin/sh", "-c",
-                                                 "printf 'ready %s\\n' \"$(stty size)\"; pwd; read line; "
-                                                 "echo \"got:$line\"; exit 3"}}});
-        QCOMPARE(backend.create("claude", dir.path()), QString());
-        Session *session = backend.session(0);
-        QVERIFY(session);
-        QVERIFY(!session->started());
-        session->attach(10, 40);
-        QVERIFY(session->running());
-        QCOMPARE(backend.runningCount(), 1);
-        QTRY_VERIFY(screen(session).contains("ready 10 40"));
-        QVERIFY(screen(session).contains(QDir(dir.path()).canonicalPath()) || screen(session).contains(dir.path()));
+    void rowsCrossTheWireIntact() {
+        Terminal terminal("id", "claude", QDir::tempPath());
+        terminal.resize(3, 30);
+        // Bold red, truecolor on a background, wide, combining, underlined.
+        terminal.feed("\x1b[1;31mab\x1b[0m \x1b[38;2;10;20;30;48;5;200mtc\x1b[0m 漢字 e\xcc\x81 \x1b[4mu\x1b[0m");
+        const QVector<VTermScreenCell> row = terminal.screenRow(0);
+        const QVector<VTermScreenCell> back = wire::decodeRow(wire::encodeRow(row.constData(), int(row.size())), 30);
+        QCOMPARE(back.size(), row.size());
+        for (int col = 0; col < row.size(); ++col) {
+            const VTermScreenCell &a = row[col], &b = back[col];
+            const QByteArray where = "column " + QByteArray::number(col);
+            QVERIFY2(std::equal(a.chars, a.chars + VTERM_MAX_CHARS_PER_CELL, b.chars)
+                         || (a.chars[0] == ' ' && b.chars[0] == 0),
+                     where);
+            QVERIFY2(a.width == b.width, where);
+            QVERIFY2(a.attrs.bold == b.attrs.bold && a.attrs.underline == b.attrs.underline, where);
+            QVERIFY2(a.fg.type == b.fg.type && a.bg.type == b.bg.type, where);
+            if (VTERM_COLOR_IS_RGB(&a.fg) && !VTERM_COLOR_IS_DEFAULT_FG(&a.fg))
+                QVERIFY2(a.fg.rgb.red == b.fg.rgb.red && a.fg.rgb.blue == b.fg.rgb.blue, where);
+            if (VTERM_COLOR_IS_INDEXED(&a.bg))
+                QVERIFY2(a.bg.indexed.idx == b.bg.indexed.idx, where);
+        }
+    }
 
-        session->character('h', VTERM_MOD_NONE);
-        session->character('i', VTERM_MOD_NONE);
-        session->key(VTERM_KEY_ENTER, VTERM_MOD_NONE);
-        QTRY_VERIFY(screen(session).contains("got:hi"));
-        QTRY_VERIFY(!session->running());
-        QCOMPARE(session->exitCode(), 3);
-        QCOMPARE(backend.runningCount(), 0);
+    void crewdRunsAgentsOnTerminals() {
+        QTemporaryDir dir;
+        Daemon daemon(dir.path(), dir.path() + "/crewd.sock",
+                      {{"claude", {"/bin/sh", "-c", "printf 'ready %s\\n' \"$(stty size)\"; pwd; read line; "
+                                                    "echo \"got:$line\"; exit 3"}}});
+        Terminal *terminal = daemon.create("claude", dir.path(), {}, false);
+        QVERIFY(terminal);
+        QVERIFY(!terminal->started());
+        terminal->attach(10, 40);
+        QVERIFY(terminal->running());
+        QTRY_VERIFY(screen(terminal).contains("ready 10 40"));
+        QVERIFY(screen(terminal).contains(QDir(dir.path()).canonicalPath()) || screen(terminal).contains(dir.path()));
+
+        terminal->character('h', VTERM_MOD_NONE);
+        terminal->character('i', VTERM_MOD_NONE);
+        terminal->key(VTERM_KEY_ENTER, VTERM_MOD_NONE);
+        QTRY_VERIFY(screen(terminal).contains("got:hi"));
+        QTRY_VERIFY(!terminal->running());
+        QCOMPARE(terminal->exitCode(), 3);
 
         // Starting again runs it afresh in the same terminal.
-        backend.restart(0);
-        QVERIFY(session->running());
-        QTRY_COMPARE(screen(session).count("ready 10 40"), 2);
+        daemon.restart(terminal);
+        QVERIFY(terminal->running());
+        QTRY_COMPARE(screen(terminal).count("ready 10 40"), 2);
     }
 
-    void sessionSaysWhenTheAgentIsMissing() {
+    void terminalIsBusyWhileTheAgentWrites() {
         QTemporaryDir dir;
-        Backend backend(dir.path(), {{"agy", {dir.path() + "/no-such-agy"}}});
-        QCOMPARE(backend.create("agy", dir.path()), QString());
-        Session *session = backend.session(0);
-        session->attach(10, 40);
-        QTRY_VERIFY(!session->running());
-        QCOMPARE(session->exitCode(), 127);
-        QVERIFY(session->error().contains("no-such-agy"));
+        Daemon daemon(dir.path(), dir.path() + "/crewd.sock",
+                      {{"claude", {"/bin/sh", "-c", "sleep 0.2; echo working; sleep 30"}}});
+        Terminal *terminal = daemon.create("claude", dir.path(), {}, false);
+        terminal->attach(10, 40);
+        QTRY_VERIFY(terminal->busy());
+        // Quiet afterwards, and marked for attention since no window shows it.
+        QTRY_VERIFY_WITH_TIMEOUT(!terminal->busy(), 4000);
+        QVERIFY(terminal->attention());
+        terminal->addViewer();
+        QVERIFY(!terminal->attention());
     }
 
-    void sessionIsBusyWhileTheAgentWrites() {
-        QTemporaryDir dir;
-        Backend backend(dir.path(), {{"claude", {"/bin/sh", "-c", "sleep 0.2; echo working; sleep 30"}}});
-        backend.create("claude", dir.path());
-        Session *session = backend.session(0);
-        session->attach(10, 40);
-        session->setVisible(false);
-        QTRY_VERIFY(session->busy());
-        // Quiet afterwards, and marked for attention since it isn't shown.
-        QTRY_VERIFY_WITH_TIMEOUT(!session->busy(), 4000);
-        QVERIFY(session->attention());
-        session->setVisible(true);
-        QVERIFY(!session->attention());
-    }
-
-    void backendRefusesAFolderThatIsntThere() {
-        QTemporaryDir dir;
-        Backend backend(dir.path(), {{"claude", {"/bin/true"}}});
-        QVERIFY(!backend.create("claude", dir.path() + "/missing").isEmpty());
-        QVERIFY(!backend.create("aider", dir.path()).isEmpty());
-        QCOMPARE(backend.sessions().size(), 0);
-        QCOMPARE(backend.current(), -1);
-    }
-
-    void backendRemembersItsAgents() {
+    void crewdRemembersItsAgents() {
         QTemporaryDir state, work;
         QVERIFY(QDir(work.path()).mkpath("alpha"));
         QVERIFY(QDir(work.path()).mkpath("beta"));
         QString firstId;
         {
-            Backend backend(state.path(), {{"claude", {"/bin/true"}}, {"agy", {"/bin/true"}}});
-            QCOMPARE(backend.create("claude", work.path() + "/alpha"), QString());
-            QCOMPARE(backend.create("agy", work.path() + "/beta", {}, true), QString());
-            QCOMPARE(backend.current(), 1);
-            backend.rename(0, "Alpha work");
-            backend.setFontSize(16);
-            firstId = backend.session(0)->id();
+            Daemon daemon(state.path(), state.path() + "/crewd.sock");
+            QVERIFY(daemon.create("claude", work.path() + "/alpha", {}, false));
+            QVERIFY(daemon.create("agy", work.path() + "/beta", {}, true));
+            daemon.terminal(0)->setName("Alpha work");
+            firstId = daemon.terminal(0)->id();
         }
-        Backend backend(state.path(), {{"claude", {"/bin/true"}}, {"agy", {"/bin/true"}}});
-        QCOMPARE(backend.sessions().size(), 2);
-        QCOMPARE(backend.session(0)->name(), QString("Alpha work"));
-        QCOMPARE(backend.session(0)->id(), firstId);
-        QCOMPARE(backend.session(1)->agent(), QString("agy"));
-        QCOMPARE(backend.session(1)->name(), QString("beta"));
-        QVERIFY(!backend.session(0)->skipPermissions());
-        QVERIFY(backend.session(1)->skipPermissions());
-        QCOMPARE(backend.current(), 1);
-        QCOMPARE(backend.fontSize(), 16);
-        QCOMPARE(backend.lastAgent(), QString("agy"));
-        QCOMPARE(backend.recentDirectories().first(), work.path() + "/beta");
+        Daemon daemon(state.path(), state.path() + "/crewd.sock");
+        QCOMPARE(daemon.terminals().size(), 2);
+        QCOMPARE(daemon.terminal(0)->name(), QString("Alpha work"));
+        QCOMPARE(daemon.terminal(0)->id(), firstId);
+        QCOMPARE(daemon.terminal(1)->agent(), QString("agy"));
+        QCOMPARE(daemon.terminal(1)->name(), QString("beta"));
+        QVERIFY(!daemon.terminal(0)->skipPermissions());
+        QVERIFY(daemon.terminal(1)->skipPermissions());
+        QCOMPARE(daemon.recentDirectories().first(), work.path() + "/beta");
         // Nothing runs until it's shown.
-        QVERIFY(!backend.session(0)->started());
-        QVERIFY(!backend.session(1)->started());
-    }
-
-    void backendClosesAndMoves() {
-        QTemporaryDir dir;
-        Backend backend(dir.path(), {{"claude", {"/bin/true"}}});
-        for (int i = 0; i < 3; ++i)
-            backend.create("claude", dir.path(), QString("s%1").arg(i));
-        backend.setCurrent(1);
-        backend.move(1, 0);
-        QCOMPARE(backend.session(0)->name(), QString("s1"));
-        QCOMPARE(backend.current(), 0);
-        backend.close(0);
-        QCOMPARE(backend.sessions().size(), 2);
-        QCOMPARE(backend.session(0)->name(), QString("s0"));
-        QCOMPARE(backend.current(), 0);
-        backend.setCurrent(1);
-        backend.close(1);
-        QCOMPARE(backend.current(), 0);
-        backend.close(0);
-        QCOMPARE(backend.current(), -1);
-        QVERIFY(!backend.currentSession());
+        QVERIFY(!daemon.terminal(0)->started());
+        QVERIFY(!daemon.terminal(1)->started());
     }
 
     void claudeResumesItsOwnConversation() {
         QTemporaryDir dir;
-        Backend backend(dir.path());
-        backend.create("claude", dir.path());
-        backend.create("agy", dir.path());
-        const QStringList claude = backend.commandFor(backend.session(0));
+        Daemon daemon(dir.path(), dir.path() + "/crewd.sock");
+        daemon.create("claude", dir.path(), {}, false);
+        daemon.create("agy", dir.path(), {}, false);
+        const QStringList claude = daemon.commandFor(daemon.terminal(0));
         QCOMPARE(claude.mid(1, 3), (QStringList{"-l", "-i", "-c"}));
         QVERIFY(claude.last().contains("--resume \"$id\""));
         QVERIFY(claude.last().contains("--session-id \"$id\""));
-        QVERIFY(claude.last().contains("id='" + backend.session(0)->id() + "'"));
-        QCOMPARE(backend.commandFor(backend.session(1)).last(), QString("exec agy\n"));
+        QVERIFY(claude.last().contains("id='" + daemon.terminal(0)->id() + "'"));
+        QCOMPARE(daemon.commandFor(daemon.terminal(1)).last(), QString("exec agy\n"));
         QVERIFY(!claude.last().contains("skip-permissions"));
     }
 
     void agentsCanSkipPermissions() {
         QTemporaryDir dir;
-        Backend backend(dir.path());
-        backend.create("claude", dir.path(), {}, true);
-        backend.create("agy", dir.path(), {}, true);
-        const QString claude = backend.commandFor(backend.session(0)).last();
+        Daemon daemon(dir.path(), dir.path() + "/crewd.sock");
+        daemon.create("claude", dir.path(), {}, true);
+        daemon.create("agy", dir.path(), {}, true);
+        const QString claude = daemon.commandFor(daemon.terminal(0)).last();
         QVERIFY(claude.contains("exec claude --resume \"$id\" --dangerously-skip-permissions\n"));
         QVERIFY(claude.contains("exec claude --session-id \"$id\" --dangerously-skip-permissions\n"));
-        QCOMPARE(backend.commandFor(backend.session(1)).last(), QString("exec agy --dangerously-skip-permissions\n"));
-        backend.create("codex", dir.path(), {}, true);
-        QCOMPARE(backend.commandFor(backend.session(2)).last(),
+        QCOMPARE(daemon.commandFor(daemon.terminal(1)).last(), QString("exec agy --dangerously-skip-permissions\n"));
+        daemon.create("codex", dir.path(), {}, true);
+        QCOMPARE(daemon.commandFor(daemon.terminal(2)).last(),
                  QString("exec codex --dangerously-bypass-approvals-and-sandbox\n"));
     }
 
@@ -379,39 +407,39 @@ private slots:
         const QString one = work.path() + "/one", two = work.path() + "/two";
         qputenv("CODEX_HOME", home.path().toLocal8Bit());
         {
-            Backend backend(state.path(), {{"codex", {"/bin/sh", "-c", "sleep 30"}}});
-            QCOMPARE(backend.create("codex", one), QString());
-            QCOMPARE(backend.create("codex", one), QString());
-            QCOMPARE(backend.create("codex", two), QString());
+            Daemon daemon(state.path(), state.path() + "/crewd.sock", {{"codex", {"/bin/sh", "-c", "sleep 30"}}});
+            QVERIFY(daemon.create("codex", one, {}, false));
+            QVERIFY(daemon.create("codex", one, {}, false));
+            QVERIFY(daemon.create("codex", two, {}, false));
             for (int i = 0; i < 3; ++i)
-                backend.session(i)->attach(24, 80);
-            QTRY_VERIFY(backend.session(2)->running());
+                daemon.terminal(i)->attach(24, 80);
+            QTRY_VERIFY(daemon.terminal(2)->running());
 
             // One from before any of them started, which none may take.
             const QDateTime now = QDateTime::currentDateTimeUtc();
             writeCodexSession(home.path(), "old", one, now.addSecs(-60));
-            backend.findCodexConversations();
-            QVERIFY(backend.session(0)->conversation().isEmpty());
+            daemon.findCodexConversations();
+            QVERIFY(daemon.terminal(0)->conversation().isEmpty());
 
             // Then the second folder's, and two in the first: the first
             // agent there gets the earlier one.
             writeCodexSession(home.path(), "for-two", two, now.addMSecs(100));
             writeCodexSession(home.path(), "later", one, now.addMSecs(300));
             writeCodexSession(home.path(), "earlier", one, now.addMSecs(200));
-            backend.findCodexConversations();
-            QCOMPARE(backend.session(0)->conversation(), QString("earlier"));
-            QCOMPARE(backend.session(1)->conversation(), QString("later"));
-            QCOMPARE(backend.session(2)->conversation(), QString("for-two"));
+            daemon.findCodexConversations();
+            QCOMPARE(daemon.terminal(0)->conversation(), QString("earlier"));
+            QCOMPARE(daemon.terminal(1)->conversation(), QString("later"));
+            QCOMPARE(daemon.terminal(2)->conversation(), QString("for-two"));
             for (int i = 0; i < 3; ++i)
-                backend.session(i)->stop();
+                daemon.terminal(i)->stop();
         }
-        // Remembered, and used to resume once Crew runs the real thing.
-        Backend backend(state.path());
-        QCOMPARE(backend.session(0)->conversation(), QString("earlier"));
-        QCOMPARE(backend.commandFor(backend.session(0)).last(), QString("exec codex resume 'earlier'\n"));
+        // Remembered, and used to resume once crewd runs the real thing.
+        Daemon daemon(state.path(), state.path() + "/crewd.sock");
+        QCOMPARE(daemon.terminal(0)->conversation(), QString("earlier"));
+        QCOMPARE(daemon.commandFor(daemon.terminal(0)).last(), QString("exec codex resume 'earlier'\n"));
         // A conversation Codex no longer has starts a new one instead.
-        backend.session(1)->setConversation("gone");
-        QCOMPARE(backend.commandFor(backend.session(1)).last(), QString("exec codex\n"));
+        daemon.terminal(1)->setConversation("gone");
+        QCOMPARE(daemon.commandFor(daemon.terminal(1)).last(), QString("exec codex\n"));
         qunsetenv("CODEX_HOME");
     }
 
@@ -421,13 +449,263 @@ private slots:
         QVERIFY(QDir(dir.path()).mkpath("project-two"));
         QVERIFY(QDir(dir.path()).mkpath(".hidden"));
         QVERIFY(QDir(dir.path()).mkpath("other"));
-        Backend backend(dir.path());
-        QCOMPARE(backend.completions(dir.path() + "/proj"),
+        Daemon daemon(dir.path(), dir.path() + "/crewd.sock");
+        QCOMPARE(daemon.completions(dir.path() + "/proj"),
                  (QStringList{dir.path() + "/project-one/", dir.path() + "/project-two/"}));
-        QCOMPARE(backend.completions(dir.path() + "/").size(), 3);
-        QCOMPARE(backend.completions(dir.path() + "/.h"), QStringList{dir.path() + "/.hidden/"});
-        QCOMPARE(backend.expandPath("~/x"), QDir::homePath() + "/x");
-        QCOMPARE(backend.displayPath(QDir::homePath() + "/x"), QString("~/x"));
+        QCOMPARE(daemon.completions(dir.path() + "/").size(), 3);
+        QCOMPARE(daemon.completions(dir.path() + "/.h"), QStringList{dir.path() + "/.hidden/"});
+        QCOMPARE(daemon.expandPath("~/x"), QDir::homePath() + "/x");
+        QCOMPARE(daemon.displayPath(QDir::homePath() + "/x"), QString("~/x"));
+
+        // The window asks crewd, and hears back.
+        Rig rig;
+        QTRY_VERIFY(rig.local()->connected());
+        QSignalSpy completed(rig.backend.get(), &Backend::completed);
+        rig.backend->complete("local", dir.path() + "/proj");
+        QVERIFY(completed.wait(5000));
+        QCOMPARE(completed.first().at(2).toStringList(),
+                 (QStringList{dir.path() + "/project-one/", dir.path() + "/project-two/"}));
+    }
+
+    void windowRefusesAFolderThatIsntThere() {
+        Rig rig({{"claude", {"/bin/true"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path() + "/missing"),
+                 QString("There's no folder at %1.").arg(rig.dir.path() + "/missing"));
+        QVERIFY(!create(*rig.backend, "local", "aider", rig.dir.path()).isEmpty());
+        QVERIFY(!create(*rig.backend, "nowhere", "claude", rig.dir.path()).isEmpty());
+        QCOMPARE(rig.backend->sessions().size(), 0);
+        QCOMPARE(rig.backend->current(), -1);
+    }
+
+    void windowMirrorsTheScreen() {
+        // Enough lines to scroll, in color, then whatever's typed back.
+        Rig rig({{"claude", {"/bin/sh", "-c",
+                             "i=1; while [ $i -le 30 ]; do printf '\\033[1;3%dmline %d\\033[0m 漢字\\n' $((i % 7)) $i; "
+                             "i=$((i+1)); done; stty -echo; while read l; do echo \"got:$l\"; done"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path()), QString());
+        QCOMPARE(rig.backend->sessions().size(), 1);
+        QCOMPARE(rig.backend->current(), 0);
+        Session *session = rig.backend->session(0);
+        session->setVisible(true);
+        session->attach(10, 40);
+        QTRY_VERIFY(session->running());
+        Terminal *terminal = rig.daemon->terminal(0);
+        QTRY_VERIFY(screen(terminal).contains("line 30"));
+        QTRY_COMPARE(screen(session), screen(terminal));
+        QCOMPARE(session->scrollbackLines(), terminal->scrollbackLines());
+        QVERIFY(session->scrollbackLines() > 15);
+        const VTermScreenCell bold = session->cell(session->scrollbackLines() - 1, 0);
+        QVERIFY(bold.attrs.bold);
+        QVERIFY(VTERM_COLOR_IS_INDEXED(&bold.fg));
+
+        // Keys go through crewd to the agent.
+        for (const char c : QByteArray("hello"))
+            session->character(uint32_t(c), VTERM_MOD_NONE);
+        session->key(VTERM_KEY_ENTER, VTERM_MOD_NONE);
+        QTRY_VERIFY(screen(session).contains("got:hello"));
+        session->paste("pasted\n");
+        QTRY_VERIFY(screen(session).contains("got:pasted"));
+
+        // The view's size is the terminal's.
+        session->attach(12, 50);
+        QTRY_COMPARE(terminal->cols(), 50);
+        QTRY_COMPARE(session->cols(), 50);
+        QCOMPARE(session->rows(), 12);
+        QTRY_COMPARE(screen(session), screen(terminal));
+    }
+
+    void agentsOutliveTheWindow() {
+        Rig rig({{"claude", {"/bin/sh", "-c", "echo first words; cat"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "keeper"), QString());
+        Session *session = rig.backend->session(0);
+        session->setVisible(true);
+        session->attach(10, 40);
+        QTRY_VERIFY(screen(session).contains("first words"));
+        for (const char c : QByteArray("typed"))
+            session->character(uint32_t(c), VTERM_MOD_NONE);
+        QTRY_VERIFY(screen(session).contains("typed"));
+        rig.backend->setFontSize(18);
+
+        // The window goes; the agent doesn't, and is marked for attention
+        // when it writes with no window to see it.
+        rig.backend.reset();
+        Terminal *terminal = rig.daemon->terminal(0);
+        QVERIFY(terminal->running());
+        terminal->writeRaw(" more");
+        QTRY_VERIFY_WITH_TIMEOUT(terminal->attention(), 4000);
+
+        // A new window finds it as it was, with its place and font.
+        rig.startWindow();
+        QTRY_COMPARE(rig.backend->sessions().size(), 1);
+        session = rig.backend->session(0);
+        QCOMPARE(session->name(), QString("keeper"));
+        QVERIFY(session->running());
+        QVERIFY(session->attention());
+        QCOMPARE(rig.backend->current(), 0);
+        QCOMPARE(rig.backend->fontSize(), 18);
+        session->setVisible(true);
+        session->attach(10, 40);
+        QTRY_VERIFY(screen(session).contains("first words"));
+        QVERIFY(screen(session).contains("typed more"));
+        QTRY_VERIFY(!session->attention());
+    }
+
+    void backendClosesAndMoves() {
+        Rig rig({{"claude", {"/bin/true"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        for (int i = 0; i < 3; ++i)
+            QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), QString("s%1").arg(i)), QString());
+        QCOMPARE(rig.backend->current(), 2);
+        rig.backend->setCurrent(1);
+        rig.backend->move(1, 0);
+        QTRY_COMPARE(rig.backend->session(0)->name(), QString("s1"));
+        QCOMPARE(rig.backend->current(), 0);
+        QCOMPARE(rig.daemon->terminal(0)->name(), QString("s1"));
+        rig.backend->close(0);
+        QTRY_COMPARE(rig.backend->sessions().size(), 2);
+        QCOMPARE(rig.backend->session(0)->name(), QString("s0"));
+        QCOMPARE(rig.backend->current(), 0);
+        rig.backend->setCurrent(1);
+        rig.backend->close(1);
+        QTRY_COMPARE(rig.backend->sessions().size(), 1);
+        QCOMPARE(rig.backend->current(), 0);
+        rig.backend->close(0);
+        QTRY_COMPARE(rig.backend->current(), -1);
+        QVERIFY(!rig.backend->currentSession());
+        QCOMPARE(rig.daemon->terminals().size(), 0);
+    }
+
+    void windowStartsCrewdWhenItIsntRunning() {
+        // The real thing: the window runs crewd --stdio, which starts crewd.
+        QTemporaryDir dir;
+        const QString socket = dir.path() + "/run/crewd.sock";
+        qputenv("CREW_SOCKET", socket.toLocal8Bit());
+        qputenv("CREW_STATE", (dir.path() + "/state").toLocal8Bit());
+        qputenv("CREW_PROGRAM_CLAUDE", "echo from crewd; cat");
+        {
+            Backend backend(dir.path() + "/window");
+            auto *local = qobject_cast<Host *>(backend.host("local"));
+            QTRY_VERIFY_WITH_TIMEOUT(local->connected(), 10000);
+            QCOMPARE(create(backend, "local", "claude", dir.path()), QString());
+            Session *session = backend.session(0);
+            session->attach(10, 40);
+            QTRY_VERIFY(screen(session).contains("from crewd"));
+        }
+        // Still there for the next window.
+        {
+            Backend backend(dir.path() + "/window");
+            QTRY_COMPARE_WITH_TIMEOUT(backend.sessions().size(), 1, 10000);
+            QVERIFY(backend.session(0)->running());
+            backend.session(0)->attach(10, 40);
+            QTRY_VERIFY(screen(backend.session(0)).contains("from crewd"));
+        }
+        stopCrewd(socket);
+        qunsetenv("CREW_SOCKET");
+        qunsetenv("CREW_STATE");
+        qunsetenv("CREW_PROGRAM_CLAUDE");
+    }
+
+    void windowReachesAnotherComputer() {
+        Rig rig({{"claude", {"/bin/sh", "-c", "echo here; cat"}}});
+        QTemporaryDir far;
+        qputenv("CREW_SSH", fakeSsh(far.path()).toLocal8Bit());
+        qputenv("CREW_PROGRAM_CLAUDE", "echo over there; cat");
+        QTRY_VERIFY(rig.local()->connected());
+        QSignalSpy hostsChanged(rig.backend.get(), &Backend::hostsChanged);
+
+        QVERIFY(!rig.backend->addHost("").isEmpty());
+        QVERIFY(!rig.backend->addHost("-oProxyCommand=x").isEmpty());
+        QCOMPARE(rig.backend->addHost("devbox"), QString());
+        QVERIFY(!rig.backend->addHost("devbox").isEmpty());
+        QCOMPARE(rig.backend->hosts().size(), 2);
+        auto *devbox = qobject_cast<Host *>(rig.backend->host("devbox"));
+        QTRY_VERIFY_WITH_TIMEOUT(devbox->connected(), 10000);
+        QCOMPARE(devbox->name(), QString("devbox"));
+        // ssh was asked for devbox, with crewd --stdio to run there.
+        QFile args(far.path() + "/ssh.args");
+        QVERIFY(args.open(QIODevice::ReadOnly));
+        const QString asked = QString::fromUtf8(args.readAll());
+        QVERIFY(asked.contains("-- devbox"));
+        QVERIFY(asked.contains("crewd --stdio"));
+
+        // An agent on each; the window lists this computer's first.
+        QCOMPARE(create(*rig.backend, "devbox", "claude", far.path(), "remote one"), QString());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "local one"), QString());
+        QTRY_COMPARE(rig.backend->sessions().size(), 2);
+        QCOMPARE(rig.backend->session(0)->name(), QString("local one"));
+        Session *remote = rig.backend->session(1);
+        QCOMPARE(remote->hostKey(), QString("devbox"));
+        QVERIFY(remote->place().startsWith("devbox:"));
+        QCOMPARE(rig.backend->lastHost(), QString("local"));
+        remote->setVisible(true);
+        remote->attach(10, 40);
+        QTRY_VERIFY(screen(remote).contains("over there"));
+        // Moving can't take it to another computer's agents.
+        rig.backend->move(1, 0);
+        QTest::qWait(200);
+        QCOMPARE(rig.backend->session(1), remote);
+
+        // The link drops; the agent carries on, and the window finds it again.
+        QFile pidFile(far.path() + "/ssh.pid");
+        QVERIFY(pidFile.open(QIODevice::ReadOnly));
+        ::kill(pidFile.readAll().trimmed().toInt(), SIGKILL);
+        QTRY_VERIFY(!devbox->connected());
+        QVERIFY(!remote->reachable());
+        QCOMPARE(rig.backend->sessions().size(), 2);
+        QTRY_VERIFY_WITH_TIMEOUT(devbox->connected(), 10000);
+        QVERIFY(remote->reachable());
+        QCOMPARE(rig.backend->session(1), remote);
+        for (const char c : QByteArray("still here\r"))
+            remote->character(uint32_t(c), VTERM_MOD_NONE);
+        QTRY_COMPARE(screen(remote).count("still here"), 2);
+
+        // Remembered for the next window.
+        rig.backend.reset();
+        rig.startWindow();
+        QCOMPARE(rig.backend->hosts().size(), 2);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->sessions().size(), 2, 10000);
+
+        stopCrewd(far.path() + "/remote.sock");
+        qunsetenv("CREW_SSH");
+        qunsetenv("CREW_PROGRAM_CLAUDE");
+    }
+
+    void hostSaysWhyItCantConnect() {
+        Rig rig;
+        QTemporaryDir far;
+        qputenv("CREW_SSH", fakeSsh(far.path(), "echo 'sh: 1: crewd: not found' >&2; exit 127\n").toLocal8Bit());
+        QCOMPARE(rig.backend->addHost("bare"), QString());
+        auto *bare = qobject_cast<Host *>(rig.backend->host("bare"));
+        QTRY_COMPARE(bare->status(), QString("offline"));
+        QCOMPARE(bare->error(), QString("crewd isn't installed on bare."));
+        // It can go again, having no agents.
+        rig.backend->removeHost("bare");
+        QCOMPARE(rig.backend->hosts().size(), 1);
+        qunsetenv("CREW_SSH");
+    }
+
+    void hostSaysWhenCrewdIsAnotherVersion() {
+        QTemporaryDir dir;
+        QLocalServer server;
+        QVERIFY(server.listen(dir.path() + "/old.sock"));
+        connect(&server, &QLocalServer::newConnection, this, [&server] {
+            QLocalSocket *socket = server.nextPendingConnection();
+            auto *channel = new Channel(socket, socket);
+            connect(channel, &Channel::received, channel, [channel](const QCborMap &message) {
+                if (message.value("t").toString() == "hello")
+                    channel->send({{"t", "incompatible"}, {"v", 0}});
+            });
+        });
+        std::unique_ptr<Host> host(Host::overSocket("old", dir.path() + "/old.sock"));
+        host->start();
+        QTRY_COMPARE(host->status(), QString("offline"));
+        QVERIFY(host->error().contains("different version"));
+        // It doesn't keep trying a crewd that can't understand it.
+        QTest::qWait(1200);
+        QCOMPARE(host->status(), QString("offline"));
     }
 
     void themeFallsBack() {
@@ -623,8 +901,10 @@ private slots:
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend(dir.path(), {{"claude", {"/bin/sh", "-c", "printf 'hello from the agent\\n'; cat"}},
-                                     {"agy", {"/bin/sh", "-c", "printf 'agy here\\n'; cat"}}});
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'hello from the agent\\n'; cat"}},
+                 {"agy", {"/bin/sh", "-c", "printf 'agy here\\n'; cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -662,8 +942,8 @@ private slots:
         QVERIFY(terminal);
         Session *session = backend.session(0);
         QCOMPARE(terminal->session(), session);
-        QVERIFY(session->running());
-        QCOMPARE(session->cols(), terminal->columns());
+        QTRY_VERIFY(session->running());
+        QTRY_COMPARE(session->cols(), terminal->columns());
         QTRY_VERIFY(screen(session).contains("hello from the agent"));
         QTRY_VERIFY(terminal->hasActiveFocus());
 
@@ -750,7 +1030,7 @@ private slots:
         QTRY_VERIFY(!help->isVisible());
 
         // An agent that stops says so, and Enter starts it again.
-        session->stop();
+        rig.daemon->terminal(0)->stop();
         auto *exited = item(window->contentItem(), "exitedBar");
         QTRY_VERIFY(exited->isVisible());
         QTRY_VERIFY(terminal->hasActiveFocus());

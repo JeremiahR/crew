@@ -56,12 +56,11 @@ ApplicationWindow {
     property bool sidebarVisible: true
     readonly property bool showSidebar: sidebarVisible && width >= 640
     property bool helpVisible: false
-    property bool confirmQuit: false
     property bool confirmClose: false
     // Set once the decision to quit is made, so the close request that
     // quitting sends to the window is let through.
     property bool leaving: false
-    readonly property bool overlayOpen: helpVisible || newDialog.visible || confirmQuit || confirmClose
+    readonly property bool overlayOpen: helpVisible || newDialog.visible || confirmClose
 
     function toggleSidebar() { sidebarVisible = !showSidebar; focusTerminal() }
 
@@ -81,25 +80,16 @@ ApplicationWindow {
             backend.close(backend.current)
     }
 
-    // Agents still working are stopped on the way out; their conversations
-    // are kept, and Claude Code picks its up again next time.
+    // The agents run in crewd and keep working after the window has gone;
+    // the next window finds them as they are.
     function quit() {
-        if (backend.runningCount > 0)
-            confirmQuit = true
-        else
-            leave()
-    }
-
-    function leave() {
         leaving = true
-        backend.stopAll()
         Qt.quit()
     }
 
     function dismiss() {
         if (helpVisible) helpVisible = false
         else if (newDialog.visible) newDialog.close()
-        else if (confirmQuit) confirmQuit = false
         else if (confirmClose) confirmClose = false
         focusTerminal()
     }
@@ -200,7 +190,7 @@ ApplicationWindow {
                         objectName: "terminal"
                         anchors.fill: parent
                         anchors.margins: 16
-                        anchors.bottomMargin: exited.visible ? exited.height + 16 : 16
+                        anchors.bottomMargin: exited.visible ? exited.height + 16 : unreachable.visible ? unreachable.height + 16 : 16
                         LayoutMirroring.enabled: false
                         visible: !!win.session
                         session: win.session
@@ -229,7 +219,7 @@ ApplicationWindow {
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
                         height: 56
-                        visible: !!win.session && win.session.started && !win.session.running
+                        visible: !!win.session && win.session.reachable && win.session.started && !win.session.running
                         color: win.raised
                         Rectangle { width: parent.width; height: 1; color: win.line }
 
@@ -256,6 +246,42 @@ ApplicationWindow {
                             FlatButton {
                                 label: qsTr("Close")
                                 onClicked: backend.close(backend.current)
+                            }
+                        }
+                    }
+
+                    // Shown under an agent whose crewd the window can't reach: the
+                    // screen is as it was last seen, and the agent most likely
+                    // still at work.
+                    Rectangle {
+                        id: unreachable
+                        objectName: "unreachableBar"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 56
+                        visible: !!win.session && !win.session.reachable
+                        color: win.raised
+                        Rectangle { width: parent.width; height: 1; color: win.line }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 16
+                            anchors.rightMargin: 12
+                            spacing: 8
+                            Text {
+                                Layout.fillWidth: true
+                                readonly property var host: win.session ? win.session.host : null
+                                text: !host ? ""
+                                    : host.status === "connecting" && !host.error.length ? qsTr("Connecting to %1…").arg(host.name)
+                                    : qsTr("Can't reach %1. %2").arg(host.name).arg(host.error)
+                                color: host && host.status === "connecting" && !host.error.length ? win.dim : theme.colors.red
+                                font.pixelSize: 13
+                                elide: Text.ElideRight
+                            }
+                            FlatButton {
+                                label: qsTr("Try again")
+                                onClicked: win.session.host.retry()
                             }
                         }
                     }
@@ -325,17 +351,6 @@ ApplicationWindow {
             id: newDialog
             visible: false
             onDone: Qt.callLater(win.focusTerminal)
-        }
-
-        Prompt {
-            objectName: "confirmQuit"
-            visible: win.confirmQuit
-            heading: qsTr("Quit and stop %Ln agents?", "", backend.runningCount)
-            body: qsTr("Their conversations are kept. Claude Code picks up where it left off when Crew starts it again.")
-            actionLabel: qsTr("Quit")
-            dismissLabel: qsTr("Keep working")
-            onActed: win.leave()
-            onDismissed: win.dismiss()
         }
 
         Prompt {

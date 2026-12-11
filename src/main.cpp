@@ -1,5 +1,6 @@
 // Crew: Claude Code, Antigravity and Codex agents, each in its own terminal,
-// listed down the left of one window.
+// listed down the left of one window. The agents run in crewd, on this
+// computer or others, and keep running when the window closes.
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -9,15 +10,22 @@
 #include <QtQml>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
 
+#include <csignal>
+
 #include "backend.h"
+#include "daemon.h"
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    // A crewd or ssh that goes away mid-write shouldn't take the window too.
+    ::signal(SIGPIPE, SIG_IGN);
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("crew");
     app.setApplicationVersion("0.1.0");
@@ -38,7 +46,17 @@ int main(int argc, char *argv[]) {
     qmlRegisterType<TerminalView>("Crew", 1, 0, "TerminalView");
 
     Theme theme;
-    Backend backend;
+
+    // `omarchy agent look app` gets a crewd of its own, with no agents, so a
+    // screenshot never starts or resizes the real ones.
+    const bool looking = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
+    QTemporaryDir lookFolder;
+    std::unique_ptr<Daemon> lookDaemon;
+    if (looking) {
+        lookDaemon = std::make_unique<Daemon>(lookFolder.path(), lookFolder.path() + "/crewd.sock");
+        lookDaemon->listen();
+    }
+    Backend backend(looking ? lookFolder.path() : QString(), looking ? lookDaemon->socketPath() : QString());
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

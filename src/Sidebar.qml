@@ -16,6 +16,9 @@ Rectangle {
     // The row being dragged and where it would land, or -1.
     property int dragFrom: -1
     property int dragTo: -1
+    // Agents are grouped under their computer's name once there's more than
+    // one computer.
+    readonly property bool grouped: backend.hosts.length > 1
 
     function search() {
         win.sidebarVisible = true
@@ -159,12 +162,59 @@ Rectangle {
             ScrollBar.vertical: ScrollBar {}
 
             // Where the dragged row would land, from the height of its middle
-            // in the list's content: the row under it, or the first or last.
-            function landing(middle) {
-                const index = indexAt(width / 2, middle)
-                if (index >= 0)
-                    return index
-                return middle < 0 ? 0 : backend.sessions.length - 1
+            // in the list's content: the row under it, or the nearest past a
+            // computer's name, or the first or last; and never among another
+            // computer's agents, as it can't move there.
+            function landing(middle, from) {
+                let index = indexAt(width / 2, middle)
+                for (let d = 8; index < 0 && d <= 40; d += 8) {
+                    index = indexAt(width / 2, middle + d)
+                    if (index < 0)
+                        index = indexAt(width / 2, middle - d)
+                }
+                if (index < 0)
+                    index = middle < 0 ? 0 : backend.sessions.length - 1
+                const sessions = backend.sessions
+                const key = sessions[from].hostKey
+                let first = from, last = from
+                while (first > 0 && sessions[first - 1].hostKey === key)
+                    --first
+                while (last < sessions.length - 1 && sessions[last + 1].hostKey === key)
+                    ++last
+                return Math.max(first, Math.min(last, index))
+            }
+
+            section.property: "hostKey"
+            section.criteria: ViewSection.FullString
+            section.delegate: Item {
+                id: header
+                required property string section
+                readonly property var host: backend.hosts.length >= 0 ? backend.host(section) : null
+                width: list.width
+                height: sidebar.grouped ? 30 : 0
+                visible: sidebar.grouped && !!host
+
+                Rectangle {
+                    x: 18
+                    anchors.verticalCenter: label.verticalCenter
+                    width: 6; height: 6; radius: 3
+                    color: !header.host ? win.faint
+                        : header.host.connected ? theme.colors.green
+                        : header.host.status === "connecting" && !header.host.error.length ? win.faint
+                        : theme.colors.red
+                }
+                Text {
+                    id: label
+                    x: 30
+                    width: parent.width - 46
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 6
+                    text: header.host ? header.host.name : ""
+                    color: win.dim
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
             }
 
             // Scrolls while a dragged row is held near the top or bottom.
@@ -217,7 +267,7 @@ Rectangle {
                 }
 
                 onPulledChanged: if (dragged) {
-                    sidebar.dragTo = list.landing(y + pulled + height / 2)
+                    sidebar.dragTo = list.landing(y + pulled + height / 2, index)
                     const top = y + pulled - list.contentY
                     edgeScroll.step = top < 0 ? -6 : top + height > list.height ? 6 : 0
                 }
@@ -286,10 +336,10 @@ Rectangle {
                     Text {
                         width: parent.width
                         text: entry.session.error.length ? entry.session.error
-                            : !entry.session.started ? qsTr("Not started · %1").arg(backend.displayPath(entry.session.directory))
-                            : !entry.session.running ? qsTr("Exited · %1").arg(backend.displayPath(entry.session.directory))
+                            : !entry.session.started ? qsTr("Not started · %1").arg(entry.session.displayDirectory)
+                            : !entry.session.running ? qsTr("Exited · %1").arg(entry.session.displayDirectory)
                             : entry.session.title.length ? entry.session.title
-                            : backend.displayPath(entry.session.directory)
+                            : entry.session.displayDirectory
                         color: entry.session.error.length ? theme.colors.red : win.faint
                         font.pixelSize: 12
                         elide: Text.ElideRight
@@ -338,6 +388,46 @@ Rectangle {
                 color: win.faint
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
+            }
+        }
+
+        // Computers the window can't reach just now, and why.
+        Repeater {
+            model: backend.hosts
+            delegate: Item {
+                id: trouble
+                required property var modelData
+                readonly property var host: modelData
+                readonly property bool shown: host.status === "offline" || (!host.connected && host.error.length > 0)
+                objectName: "hostTrouble:" + host.key
+                Layout.fillWidth: true
+                Layout.preferredHeight: shown ? note.implicitHeight + 16 : 0
+                visible: shown
+
+                Rectangle { width: parent.width; height: 1; color: win.line }
+                Text {
+                    id: note
+                    x: 16
+                    y: 8
+                    width: parent.width - retry.width - 40
+                    text: qsTr("Can't reach %1. %2").arg(trouble.host.name).arg(trouble.host.error)
+                    color: theme.colors.red
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
+                    elide: Text.ElideRight
+                }
+                Text {
+                    id: retry
+                    anchors.right: parent.right
+                    anchors.rightMargin: 14
+                    y: 8
+                    text: qsTr("Try again")
+                    color: again.hovered ? win.ink : win.faint
+                    font.pixelSize: 12
+                    HoverHandler { id: again; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: trouble.host.retry() }
+                }
             }
         }
 

@@ -9,7 +9,7 @@ nearby code.
 
 - **Keep platform code in one place.** Put OS-specific code behind
   `#ifdef __APPLE__` / `Q_OS_MACOS` in the few files that need it (e.g. pty
-  setup in `session.cpp`), not spread across the app. Prefer Qt APIs
+  setup in `terminal.cpp`), not spread across the app. Prefer Qt APIs
   (`QStandardPaths`, `QProcess`, `QFileSystemWatcher`) over POSIX or Linux
   calls when Qt has one.
 - **No Linux-only APIs.** That means no `/proc`, inotify, epoll, `prctl`, or

@@ -13,9 +13,19 @@ listed down the left of one window. It looks like Daybook and follows the Omarch
 - **Real terminals.** Each agent runs on its own pseudo-terminal, drawn by
   libvterm, with color, scrollback, mouse selection, and bracketed paste.
   Agents keep running while another one is shown.
-- **Picks up where it left off.** Crew remembers its agents. A Claude Code
+- **Agents outlive the window.** The terminals belong to `crewd`, a small
+  background service the window starts when it isn't already running. Quit
+  Crew, or rebuild and restart it, and every agent keeps working; the next
+  window finds each one as it was, screen and scrollback included.
+- **Agents on other computers.** Add a computer in the New agent dialog
+  (an alias from `~/.ssh/config`, or `user@host`) and start agents there.
+  The window reaches that computer's `crewd` over ssh and lists its agents
+  under its name. When the connection drops, the agents carry on, and the
+  window reconnects by itself and catches up.
+- **Picks up where it left off.** When `crewd` itself stops (a reboot,
+  `crewd --stop`), it still remembers its agents. A Claude Code
   agent gets its own conversation id when it is created and resumes that
-  conversation the next time Crew starts it, even when several share a
+  conversation the next time `crewd` starts it, even when several share a
   folder. Codex picks its own id once something has been said; Crew finds
   it in Codex's session files and resumes it with `codex resume` from then
   on. Restored agents start the first time you show them.
@@ -35,7 +45,40 @@ bin/build
 cmake --install build --prefix ~/.local
 ```
 
-Crew is then in the app launcher. It needs `libvterm`.
+Crew is then in the app launcher, with `crewd` beside it in
+`~/.local/bin`. It needs `libvterm`.
+
+### On another computer
+
+A computer that runs agents for windows elsewhere only needs `crewd`, which
+needs Qt's core and network modules and `libvterm`, nothing graphical:
+
+```sh
+cmake -S . -B build -DCREW_DAEMON_ONLY=ON
+cmake --build build
+cmake --install build --prefix ~/.local
+```
+
+The window runs `ssh <computer> crewd --stdio` in a login shell, with
+`~/.local/bin` on the `PATH`, so ssh has to log in without asking for a
+password (a key, or the ssh agent). Install the agents there too, signed in.
+The window and `crewd` check they speak the same version of their protocol,
+and the window says so when they don't.
+
+### crewd
+
+```sh
+crewd --stop     # stop every agent, and crewd with them (to update crewd, say)
+crewd            # run it in the foreground, to watch what it does
+```
+
+`crewd` listens on `$XDG_RUNTIME_DIR/crew/crewd.sock`, keeps its agents in
+`~/.config/crew/sessions.json`, logs to `~/.config/crew/crewd.log` when the
+window started it, and quits by itself a minute after the last agent stops
+with no window open. The window keeps its own settings, and the computers
+you've added, in `~/.config/crew/window.json`. A rebuilt `crewd` takes over
+once the running one stops: `crewd --stop` stops the agents too, and Claude
+Code and Codex pick up their conversations when they start again.
 
 ## Keyboard
 
@@ -57,7 +100,7 @@ Every key not listed here goes to the agent.
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Larger, smaller, or default text |
 | `Ctrl+\` | Show or hide the sidebar |
 | `F1` | Every shortcut |
-| `Ctrl+Q` | Quit |
+| `Ctrl+Q` | Quit (the agents keep running) |
 
 Selecting with the mouse copies to the primary selection, and the middle
 button pastes it. Hold Shift to select when the agent has the mouse.
