@@ -540,7 +540,7 @@ Rectangle {
             const phase = session.phase
             if (phase === "blocked") ++c.blocked
             else if (phase === "working") ++c.working
-            else if (phase === "idle" || phase === "unread") ++c.idle
+            else if (phase === "idle" || phase === "unread" || phase === "notStarted") ++c.idle
             else if (phase === "offline") ++c.offline
             else ++c.stopped
         }
