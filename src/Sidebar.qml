@@ -454,13 +454,6 @@ Rectangle {
                 font.pixelSize: 12
                 elide: Text.ElideRight
             }
-            Text {
-                text: qsTr("Keys")
-                color: keys.hovered ? win.ink : win.faint
-                font.pixelSize: 12
-                HoverHandler { id: keys; cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: win.helpVisible = true }
-            }
         }
     }
 
