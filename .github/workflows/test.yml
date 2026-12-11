@@ -21,7 +21,7 @@ jobs:
       - name: Install git for the checkout
         run: pacman -Syu --noconfirm --needed git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install the dependencies
         # What CMakeLists.txt finds: Qt 6 (Quick, Controls, DBus, Test) and libvterm.
