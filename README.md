@@ -1,18 +1,18 @@
-![Crew in the Cosmos Latte theme, with a Claude Code agent at work and three more](screenshot.png)
-
 # Crew
 
-A harness of harnesses.
+**Your agents, everywhere.**
 
-Run Claude Code, Antigravity, and Codex in their own terminals in a single window with
-good keyboard shortcuts and organization.
+Run Claude Code, Antigravity, and Codex side by side on your computer or on a
+remote machine over SSH. Close Crew and your agents keep working. Open it
+again and pick up right where you left off.
 
-Terminals survive restarts of the Crew UI and support instant resume.
+Run your agents on an always-on server and they’ll keep working even when
+you close your laptop.
 
-You can also connect to agents on remote servers via SSH. Connecting to a remote server
-installs a small `crewd` process to support resumes.
+![Crew in the Cosmos Latte theme, with a Claude Code agent at work and three more](screenshot.png)
 
-_Coming soon_: shared state across machines and phones.
+_Coming soon_: shared state across computers and phones so you can check in
+and answer your agents from your iPhone.
 
 - **Every agent in the sidebar**: its name, its folder or the title the agent
   sets, and a dot for what it's doing. A pulsing accent dot means it's
