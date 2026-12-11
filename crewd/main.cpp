@@ -6,6 +6,9 @@
 //                        one in the background first if there isn't one;
 //                        this is what a window runs, locally or through ssh
 //   crewd --stop         stop every agent and the crewd running them
+//   crewd --hook STATE [KIND]
+//                        tell crewd what the agent in $CREW_SESSION is doing;
+//                        Claude Code's hooks run it
 //
 // --socket PATH and --state DIR (or $CREW_SOCKET and $CREW_STATE) choose
 // where it listens and where it keeps its agents.
@@ -308,7 +311,65 @@ int stop(const std::string &path) {
     return 1;
 }
 
-int serve(const std::string &path, const std::string &state) {
+// Waits up to `ms` for the descriptor to be ready; false when it isn't.
+bool waitFor(int fd, short events, int ms) {
+    pollfd p{fd, events, 0};
+    for (;;) {
+        const int ready = ::poll(&p, 1, ms);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        return ready > 0;
+    }
+}
+
+// `crewd --hook STATE [KIND]`: a Claude Code hook telling crewd what the
+// agent is doing. It sends crewd one message and goes, quickly and quietly
+// whatever happens: an agent mustn't wait on it or see it fail.
+int hook(const std::string &state, const std::string &kind) {
+    // Never longer than this, whatever hangs.
+    ::alarm(2);
+    // What Claude Code says on stdin isn't needed, but it's read so it
+    // never waits on a full pipe.
+    setNonblocking(0);
+    for (int64_t until = nowMs() + 1000; nowMs() < until;) {
+        if (!waitFor(0, POLLIN, int(until - nowMs())))
+            break;
+        char chunk[65536];
+        const ssize_t n = ::read(0, chunk, sizeof chunk);
+        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+            break;
+    }
+    const std::string id = env("CREW_SESSION"), path = env("CREW_SOCKET");
+    if (id.empty() || path.empty())
+        return 0;
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (path.size() >= sizeof address.sun_path)
+        return 0;
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    const int sock = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0)
+        return 0;
+#ifdef SO_NOSIGPIPE
+    const int on = 1;
+    ::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    setNonblocking(sock);
+    if (::connect(sock, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0
+        && !((errno == EINPROGRESS || errno == EAGAIN) && waitFor(sock, POLLOUT, 1000))) {
+        ::close(sock);
+        return 0;
+    }
+    std::string out = frame(Value::map({{"t", "hook"}, {"id", id}, {"state", state}, {"kind", kind}}));
+    for (int64_t until = nowMs() + 1000; !out.empty() && nowMs() < until;) {
+        if (!drain(sock, out, true) || (!out.empty() && !waitFor(sock, POLLOUT, int(until - nowMs()))))
+            break;
+    }
+    ::close(sock);
+    return 0;
+}
+
+int serve(const std::string &path, const std::string &state, const std::string &self) {
     // $CREW_PROGRAM_CLAUDE, _AGY or _CODEX, when set, is a shell script run
     // in place of that agent: the tests use it, and it helps when debugging.
     std::map<std::string, Strings> programs;
@@ -320,6 +381,7 @@ int serve(const std::string &path, const std::string &state) {
             programs[agent] = {"/bin/sh", "-c", script};
     }
     Daemon daemon(state, path, programs);
+    daemon.setHookProgram(self);
     std::string error;
     if (!daemon.listen(&error)) {
         std::fprintf(stderr, "crewd: %s\n", error.c_str());
@@ -349,9 +411,11 @@ int serve(const std::string &path, const std::string &state) {
 void usage(FILE *out) {
     std::fprintf(out,
                  "Usage: crewd [--stdio | --stop] [--socket PATH] [--state FOLDER]\n"
+                 "       crewd --hook STATE [KIND]\n"
                  "Keeps Crew's agents running.\n\n"
                  "  --stdio          Relay stdin and stdout to crewd, starting it if needed.\n"
                  "  --stop           Stop every agent and crewd.\n"
+                 "  --hook STATE     Tell crewd what the agent in $CREW_SESSION is doing.\n"
                  "  --socket PATH    Where crewd listens.\n"
                  "  --state FOLDER   Where crewd keeps its agents.\n"
                  "  --version        Show crewd's version.\n");
@@ -362,6 +426,10 @@ void usage(FILE *out) {
 int main(int argc, char *argv[]) {
     // A window or ssh that goes away mid-write shouldn't take crewd with it.
     ::signal(SIGPIPE, SIG_IGN);
+
+    // Before anything else: it has to be quick.
+    if (argc >= 3 && std::string(argv[1]) == "--hook")
+        return hook(argv[2], argc >= 4 ? argv[3] : "");
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
     bool stdio = false, stopping = false;
@@ -402,5 +470,5 @@ int main(int argc, char *argv[]) {
         return relay(executablePath(argv[0]), socket, state);
     if (stopping)
         return stop(socket);
-    return serve(socket, state);
+    return serve(socket, state, executablePath(argv[0]));
 }

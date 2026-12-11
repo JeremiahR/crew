@@ -38,9 +38,13 @@ constexpr auto echoWindow = std::chrono::milliseconds(400);
 // How long an agent has to be silent to count as done and waiting.
 constexpr int quietMs = 1500;
 
-// The environment an agent starts with: crewd's own, as a terminal's.
-std::vector<std::string> agentEnvironment() {
+// The environment an agent starts with: crewd's own, as a terminal's, and
+// what crewd adds for it.
+std::vector<std::string> agentEnvironment(const std::vector<std::string> &extra) {
     std::vector<std::string> entries;
+    std::vector<std::string> overridden = {"AGY_CLI_OSC7501"};
+    for (const std::string &entry : extra)
+        overridden.push_back(entry.substr(0, entry.find('=')));
     for (char **entry = environ; entry && *entry; ++entry) {
         const std::string text = *entry;
         const std::string name = text.substr(0, text.find('='));
@@ -48,14 +52,78 @@ std::vector<std::string> agentEnvironment() {
         // started from an agent; the agent would take them to mean it is
         // running nested inside another.
         if (name == "TERM" || name == "COLORTERM" || name == "TERM_PROGRAM" || name == "CLAUDECODE"
-            || name == "CLAUDE_CODE_ENTRYPOINT")
+            || name == "CLAUDE_CODE_ENTRYPOINT"
+            || std::find(overridden.begin(), overridden.end(), name) != overridden.end())
             continue;
         entries.push_back(text);
     }
     entries.push_back("TERM=xterm-256color");
     entries.push_back("COLORTERM=truecolor");
     entries.push_back("TERM_PROGRAM=crew");
+    // Antigravity reports what it's doing over OSC 7501 for sure with this.
+    entries.push_back("AGY_CLI_OSC7501=on");
+    entries.insert(entries.end(), extra.begin(), extra.end());
     return entries;
+}
+
+// The OSC an agent reports what it's doing with, and asks whether the
+// terminal understands it (Program Status Protocol).
+constexpr int statusOsc = 7501;
+// How much of what an agent says about its state is kept, in characters.
+constexpr size_t messageLimit = 200;
+
+std::string decodeBase64(const std::string &text) {
+    std::string out;
+    uint32_t bits = 0;
+    int count = 0;
+    for (const char c : text) {
+        int value;
+        if (c >= 'A' && c <= 'Z')
+            value = c - 'A';
+        else if (c >= 'a' && c <= 'z')
+            value = c - 'a' + 26;
+        else if (c >= '0' && c <= '9')
+            value = c - '0' + 52;
+        else if (c == '+' || c == '-')
+            value = 62;
+        else if (c == '/' || c == '_')
+            value = 63;
+        else
+            continue;
+        bits = bits << 6 | uint32_t(value);
+        count += 6;
+        if (count >= 8) {
+            count -= 8;
+            out += char((bits >> count) & 0xff);
+        }
+    }
+    return out;
+}
+
+// A message for one line: control characters become spaces, it's trimmed,
+// and at most messageLimit characters of it are kept, whole ones.
+std::string cleanMessage(const std::string &text) {
+    std::string clean;
+    for (const char c : text)
+        clean += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? ' ' : c;
+    clean = trimmed(clean);
+    size_t characters = 0;
+    for (size_t i = 0; i < clean.size(); ++i) {
+        if ((static_cast<unsigned char>(clean[i]) & 0xc0) == 0x80)
+            continue;
+        if (++characters > messageLimit) {
+            clean.resize(i);
+            return trimmed(clean) + "…";
+        }
+    }
+    return clean;
+}
+
+// Whether a title starts with a Braille character (U+2800 to U+28FF), the
+// spinner Codex shows there while it works.
+bool startsWithBraille(const std::string &title) {
+    return title.size() >= 3 && static_cast<unsigned char>(title[0]) == 0xe2
+        && (static_cast<unsigned char>(title[1]) & 0xfc) == 0xa0;
 }
 
 } // namespace
@@ -84,6 +152,14 @@ Terminal::Terminal(std::string id, std::string agent, std::string directory)
         return c;
     }();
     vterm_screen_set_callbacks(m_screen, &callbacks, this);
+    // libvterm leaves OSC 7501 to whoever hosts it.
+    static const VTermStateFallbacks fallbacks = [] {
+        VTermStateFallbacks f;
+        std::memset(&f, 0, sizeof f);
+        f.osc = &Terminal::onOsc;
+        return f;
+    }();
+    vterm_screen_set_unrecognised_fallbacks(m_screen, &fallbacks, this);
     vterm_screen_set_damage_merge(m_screen, VTERM_DAMAGE_SCROLL);
     vterm_screen_enable_altscreen(m_screen, 1);
     vterm_screen_enable_reflow(m_screen, true);
@@ -151,7 +227,7 @@ void Terminal::start() {
 
     // Everything the child needs is made before the fork: after it, only
     // async-signal-safe calls are allowed.
-    std::vector<std::string> environment = agentEnvironment();
+    std::vector<std::string> environment = agentEnvironment(m_environment);
     std::vector<char *> envp, argv;
     for (std::string &entry : environment)
         envp.push_back(entry.data());
@@ -186,6 +262,10 @@ void Terminal::start() {
 
     m_master = master;
     m_pid = pid;
+    // A new run may be another version of the agent: it says again how it
+    // reports, if it does.
+    m_signalled = m_reported = false;
+    m_oscBuffer.clear();
     m_started = true;
     m_problem = NoProblem;
     m_problemDetail.clear();
@@ -397,15 +477,97 @@ void Terminal::finish(int status) {
     m_master = -1;
     m_pending.clear();
     m_quiet.stop();
+    m_signalled = m_reported = false;
+    setActivity({});
     setBusy(false);
     fire(on.state);
 }
 
 void Terminal::noteOutput() {
+    // An agent that says what it's doing needn't be guessed at.
+    if (m_signalled)
+        return;
     if (std::chrono::steady_clock::now() - m_lastInput < echoWindow)
         return;
     setBusy(true);
     m_quiet.start();
+}
+
+void Terminal::setActivity(const std::string &activity, const std::string &kind, const std::string &message,
+                           bool failed) {
+    if (!activity.empty()) {
+        m_signalled = true;
+        m_quiet.stop();
+    }
+    const bool blocked = activity == "blocked";
+    const std::string newKind = blocked ? kind : std::string();
+    if (activity == m_activity && newKind == m_kind && message == m_message && failed == m_failed)
+        return;
+    const bool finished = activity == "done" && m_activity != "done";
+    m_activity = activity;
+    m_kind = newKind;
+    m_message = message;
+    m_failed = failed;
+    if (m_signalled || activity.empty())
+        m_busy = activity == "working";
+    if (finished && m_viewers == 0)
+        markForAttention();
+    fire(on.activity);
+}
+
+// One report: state=…[:kind=…][:app=…][:msg=<base64>], replacing the last.
+void Terminal::report(const std::string &payload) {
+    std::string state, kind, message;
+    size_t start = 0;
+    while (start <= payload.size()) {
+        size_t end = payload.find(':', start);
+        if (end == std::string::npos)
+            end = payload.size();
+        const std::string field = payload.substr(start, end - start);
+        const size_t equals = field.find('=');
+        const std::string key = field.substr(0, equals);
+        const std::string value = equals == std::string::npos ? std::string() : field.substr(equals + 1);
+        if (key == "state")
+            state = value;
+        else if (key == "kind")
+            kind = value;
+        else if (key == "msg")
+            message = cleanMessage(decodeBase64(value));
+        start = end + 1;
+    }
+    if (state.empty())
+        return;
+    m_reported = true;
+    m_signalled = true;
+    m_quiet.stop();
+    if (state == "error")
+        setActivity("done", kind, message, true);
+    else if (state == "working" || state == "blocked" || state == "done" || state == "idle")
+        setActivity(state, kind, message);
+    else if (state == "clear")
+        setActivity({});
+}
+
+void Terminal::hook(const std::string &state, const std::string &kind) {
+    if (m_reported || !running())
+        return;
+    if (state == "working" || state == "blocked" || state == "done" || state == "idle")
+        setActivity(state, kind);
+}
+
+// Codex says in its title when it's working or waiting for an answer; that
+// counts until it reports over OSC 7501.
+void Terminal::titleSignal() {
+    if (m_reported || m_agent != "codex")
+        return;
+    if (startsWith(m_title, "[ . ] Action Required") || startsWith(m_title, "[ ! ] Action Required"))
+        setActivity("blocked", "permission");
+    else if (startsWithBraille(m_title))
+        setActivity("working");
+    else if (m_activity == "working")
+        setActivity("done");
+    else if (m_activity == "blocked")
+        setActivity("idle");
 }
 
 void Terminal::setBusy(bool busy) {
@@ -439,6 +601,7 @@ int Terminal::onTermProp(VTermProp prop, VTermValue *value, void *user) {
         self->m_titleBuffer.append(value->string.str, value->string.len);
         if (value->string.final && self->m_titleBuffer != self->m_title) {
             self->m_title = self->m_titleBuffer;
+            self->titleSignal();
             fire(self->on.title);
         }
         return 1;
@@ -497,6 +660,29 @@ int Terminal::onClearScrollback(void *user) {
     auto *self = static_cast<Terminal *>(user);
     self->m_scrollback.clear();
     fire(self->on.cleared);
+    return 1;
+}
+
+int Terminal::onOsc(int command, VTermStringFragment frag, void *user) {
+    if (command != statusOsc)
+        return 0;
+    auto *self = static_cast<Terminal *>(user);
+    if (frag.initial)
+        self->m_oscBuffer.clear();
+    // Reports are short; anything longer isn't one.
+    if (self->m_oscBuffer.size() < 64 * 1024)
+        self->m_oscBuffer.append(frag.str, frag.len);
+    if (!frag.final)
+        return 1;
+    const std::string payload = std::move(self->m_oscBuffer);
+    self->m_oscBuffer.clear();
+    if (payload == "?") {
+        // Yes, this terminal understands it.
+        static const std::string answer = "\x1b]7501;?\x1b\\";
+        onOutput(answer.data(), answer.size(), self);
+    } else {
+        self->report(payload);
+    }
     return 1;
 }
 

@@ -317,9 +317,16 @@ Terminal *Daemon::byId(const std::string &id) const {
 }
 
 void Daemon::handle(Client *client, const Value &message) {
+    const std::string &type = message["t"].toString();
+    // `crewd --hook`, from a Claude Code hook: one message, no hello, and
+    // it may have hung up already.
+    if (type == "hook") {
+        if (Terminal *terminal = byId(message["id"].toString()))
+            terminal->hook(message["state"].toString(), message["kind"].toString());
+        return;
+    }
     if (client->gone)
         return;
-    const std::string &type = message["t"].toString();
     if (type == "hello") {
         if (message["v"].toInt() != protocolVersion) {
             send(client, Value::map({{"t", "incompatible"}, {"v", protocolVersion}}));
@@ -434,7 +441,11 @@ Value Daemon::meta(const Terminal *terminal) const {
                        {"problem", int(terminal->problem())},
                        {"detail", terminal->problemDetail()},
                        {"busy", terminal->busy()},
-                       {"attention", terminal->attention()}});
+                       {"attention", terminal->attention()},
+                       {"activity", terminal->activity()},
+                       {"kind", terminal->kind()},
+                       {"msg", terminal->message()},
+                       {"failed", terminal->failed()}});
 }
 
 Value Daemon::list() const {
@@ -584,6 +595,11 @@ Terminal *Daemon::add(const std::string &id, const std::string &agent, const std
     if (!trimmed(name).empty())
         terminal->setName(name);
     terminal->setCommand(commandFor(terminal));
+    // What `crewd --hook` needs to reach this crewd about this agent.
+    Strings environment = {"CREW_SESSION=" + id, "CREW_SOCKET=" + m_socketPath};
+    if (!m_hookProgram.empty())
+        environment.push_back("CREW_HOOK=" + m_hookProgram);
+    terminal->setEnvironment(environment);
 
     Terminal::Events &on = terminal->on;
     on.state = [this, terminal] { stateChanged(terminal); };
@@ -591,7 +607,7 @@ Terminal *Daemon::add(const std::string &id, const std::string &agent, const std
         broadcastMeta(terminal);
         saveLater();
     };
-    on.title = on.busy = on.attention = [this, terminal] { broadcastMeta(terminal); };
+    on.title = on.busy = on.attention = on.activity = [this, terminal] { broadcastMeta(terminal); };
     on.rows = [this, terminal](int from, int to) {
         touch(terminal, [from, to](Watch &watch) {
             for (int row = from; row < to; ++row)
@@ -639,6 +655,9 @@ Strings Daemon::commandFor(const Terminal *terminal) const {
                                                            : " --dangerously-skip-permissions";
     std::string script;
     if (terminal->agent() == "claude") {
+        // Its hooks tell crewd what it's doing, as a fallback for when it
+        // doesn't report that itself; they add to the user's own hooks.
+        const std::string settings = m_hookProgram.empty() ? "" : " --settings " + shellQuote(claudeHookSettings());
         // Every Claude Code agent has its own conversation id, so each one
         // picks up its own conversation when crewd starts it again, even when
         // several share a folder. The conversation only exists once something
@@ -651,7 +670,7 @@ Strings Daemon::commandFor(const Terminal *terminal) const {
                  "home=${home:-$HOME/.claude}\n"
                  "if ls \"$home\"/projects/*/\"$id\".jsonl >/dev/null 2>&1; then\n"
                  "  exec claude --resume \"$id\""
-               + flags + "\nfi\nexec claude --session-id \"$id\"" + flags + "\n";
+               + flags + settings + "\nfi\nexec claude --session-id \"$id\"" + flags + settings + "\n";
     } else if (terminal->agent() == "codex" && !terminal->conversation().empty()
                && codexConversationExists(terminal->conversation())) {
         script = "exec codex resume " + shellQuote(terminal->conversation()) + flags + "\n";
@@ -672,6 +691,23 @@ Strings Daemon::commandFor(const Terminal *terminal) const {
     if (endsWith(shell, "/fish"))
         return {shell, "-l", "-i", "-c", "exec sh -c " + shellQuote(script)};
     return {shell, "-l", "-i", "-c", script};
+}
+
+// Claude Code settings with a hook for each change in what it's doing, each
+// running `"$CREW_HOOK" --hook <state> [kind]` in the background. There are
+// no paths in it: the agent's environment says where crewd is.
+std::string Daemon::claudeHookSettings() {
+    const auto hook = [](const std::string &matcher, const std::string &args) {
+        return "{" + (matcher.empty() ? std::string() : "\"matcher\":\"" + matcher + "\",")
+             + "\"hooks\":[{\"type\":\"command\",\"command\":\"\\\"$CREW_HOOK\\\" --hook " + args
+             + "\",\"async\":true}]}";
+    };
+    return "{\"hooks\":{"
+           "\"Notification\":["
+         + hook("permission_prompt", "blocked permission") + "," + hook("elicitation_dialog", "blocked question")
+         + "],\"PermissionRequest\":[" + hook({}, "blocked permission") + "],\"UserPromptSubmit\":["
+         + hook({}, "working") + "],\"PostToolUse\":[" + hook({}, "working") + "],\"Stop\":[" + hook({}, "done")
+         + "],\"SessionEnd\":[" + hook({}, "idle") + "]}}";
 }
 
 bool Daemon::knownAgent(const std::string &agent) { return agent == "claude" || agent == "agy" || agent == "codex"; }
