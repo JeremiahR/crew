@@ -1,0 +1,15 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="Sidebar.qml">Sidebar.qml</file>
+        <file alias="TopBar.qml">TopBar.qml</file>
+        <file alias="FlatButton.qml">FlatButton.qml</file>
+        <file alias="Prompt.qml">Prompt.qml</file>
+        <file alias="NewSession.qml">NewSession.qml</file>
+        <file alias="HelpOverlay.qml">HelpOverlay.qml</file>
+        <file alias="StatusDot.qml">StatusDot.qml</file>
+        <file alias="crew.svg">../share/crew.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>

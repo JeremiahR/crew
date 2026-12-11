@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Crew
+Comment=Claude Code and Antigravity agents, each in its own terminal
+Comment[da]=Claude Code- og Antigravity-agenter, hver i sin egen terminal
+Exec=crew
+Icon=crew
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=crew

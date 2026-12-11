@@ -1,0 +1,348 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+import Crew
+
+ApplicationWindow {
+    id: win
+    width: 1280
+    height: 820
+    minimumWidth: 480
+    minimumHeight: 320
+    visible: true
+    title: session ? qsTr("%1 · Crew").arg(session.name) : "Crew"
+    color: bg
+
+    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.accent: theme.accent
+    Material.background: theme.background
+    Material.foreground: theme.foreground
+
+    // The window's few colors, after Daybook's, made from the Omarchy theme
+    // so they hold in light themes as well as dark.
+    readonly property color bg: theme.background
+    readonly property color panel: Qt.tint(bg, theme.light ? "#0a000000" : "#59000000")
+    readonly property color raised: Qt.tint(bg, Qt.alpha(theme.foreground, 0.06))
+    readonly property color line: Qt.tint(bg, Qt.alpha(theme.foreground, 0.13))
+    readonly property color ink: theme.foreground
+    readonly property color dim: Qt.tint(bg, Qt.alpha(theme.foreground, 0.7))
+    readonly property color faint: Qt.tint(bg, Qt.alpha(theme.foreground, 0.45))
+    readonly property color scrim: theme.light ? "#80000000" : "#c0000000"
+    readonly property int smallRadius: Math.min(4, theme.radius)
+
+    // The sixteen terminal colors, from the theme's own where it names them.
+    readonly property var ansi: {
+        const c = theme.colors
+        const pick = (keys, fallback) => {
+            for (const key of keys)
+                if (c[key] !== undefined)
+                    return c[key]
+            return fallback
+        }
+        const base = [pick(["color0"], c.muted), c.red, c.green, c.yellow, c.blue, c.magenta, c.cyan,
+                      pick(["color7"], theme.light ? c.muted : theme.foreground)]
+        const names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+        const bright = [pick(["color8"], c.muted)]
+        for (let i = 1; i < 7; ++i)
+            bright.push(pick(["color" + (i + 8), "bright_" + names[i]], base[i]))
+        bright.push(pick(["color15"], theme.light ? c.muted : theme.foreground))
+        return base.concat(bright)
+    }
+
+    readonly property var session: backend.currentSession
+    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+
+    property bool sidebarVisible: true
+    readonly property bool showSidebar: sidebarVisible && width >= 640
+    property bool helpVisible: false
+    property bool confirmQuit: false
+    property bool confirmClose: false
+    // Set once the decision to quit is made, so the close request that
+    // quitting sends to the window is let through.
+    property bool leaving: false
+    readonly property bool overlayOpen: helpVisible || newDialog.visible || confirmQuit || confirmClose
+
+    function toggleSidebar() { sidebarVisible = !showSidebar; focusTerminal() }
+
+    function focusTerminal() {
+        if (!overlayOpen && sidebar.renaming < 0)
+            terminal.forceActiveFocus()
+    }
+
+    function newSession(agent) { newDialog.open(agent || backend.lastAgent) }
+
+    function closeCurrent() {
+        if (!session)
+            return
+        if (session.running)
+            confirmClose = true
+        else
+            backend.close(backend.current)
+    }
+
+    // Agents still working are stopped on the way out; their conversations
+    // are kept, and Claude Code picks its up again next time.
+    function quit() {
+        if (backend.runningCount > 0)
+            confirmQuit = true
+        else
+            leave()
+    }
+
+    function leave() {
+        leaving = true
+        backend.stopAll()
+        Qt.quit()
+    }
+
+    function dismiss() {
+        if (helpVisible) helpVisible = false
+        else if (newDialog.visible) newDialog.close()
+        else if (confirmQuit) confirmQuit = false
+        else if (confirmClose) confirmClose = false
+        focusTerminal()
+    }
+
+    onClosing: (close) => {
+        if (leaving)
+            return
+        close.accepted = false
+        quit()
+    }
+    onOverlayOpenChanged: if (!overlayOpen) Qt.callLater(focusTerminal)
+    onActiveChanged: if (active) Qt.callLater(focusTerminal)
+    Component.onCompleted: Qt.callLater(focusTerminal)
+
+    Connections {
+        target: backend
+        function onCurrentChanged() { Qt.callLater(win.focusTerminal) }
+    }
+
+    // Only keys no agent needs: Ctrl+Shift chords, Ctrl+PgUp/PgDn, Alt and a
+    // digit, and function keys. Everything else is typed into the terminal.
+    Shortcut { sequence: "Ctrl+Q"; onActivated: win.quit() }
+    Shortcut { sequence: "F1"; onActivated: win.helpVisible = !win.helpVisible }
+    Shortcut { sequence: "Ctrl+?"; onActivated: win.helpVisible = !win.helpVisible }
+    Shortcut { sequence: "Escape"; enabled: win.overlayOpen; onActivated: win.dismiss() }
+    Shortcut { sequence: "Ctrl+Shift+N"; enabled: !win.overlayOpen; onActivated: win.newSession() }
+    Shortcut { sequence: "Ctrl+Shift+W"; enabled: !win.overlayOpen; onActivated: win.closeCurrent() }
+    Shortcut {
+        sequence: "Ctrl+Shift+R"; enabled: !win.overlayOpen && !!win.session
+        onActivated: backend.restart(backend.current)
+    }
+    Shortcut { sequence: "Ctrl+PgDown"; enabled: !win.overlayOpen; onActivated: backend.next() }
+    Shortcut { sequence: "Ctrl+PgUp"; enabled: !win.overlayOpen; onActivated: backend.previous() }
+    Shortcut {
+        sequence: "Ctrl+Shift+PgUp"; enabled: !win.overlayOpen
+        onActivated: backend.move(backend.current, backend.current - 1)
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+PgDown"; enabled: !win.overlayOpen
+        onActivated: backend.move(backend.current, backend.current + 1)
+    }
+    Shortcut { sequence: "Ctrl+Shift+F"; enabled: !win.overlayOpen; onActivated: sidebar.search() }
+    Shortcut { sequence: "F2"; enabled: !win.overlayOpen; onActivated: sidebar.rename(backend.current) }
+    Shortcut { sequence: "Ctrl+Shift+C"; onActivated: terminal.copy() }
+    Shortcut { sequence: "Ctrl+Shift+V"; enabled: !win.overlayOpen; onActivated: terminal.paste() }
+    Shortcut { sequence: "Ctrl+\\"; onActivated: win.toggleSidebar() }
+    Shortcut { sequences: ["Ctrl+=", "Ctrl++"]; onActivated: backend.fontSize = backend.fontSize + 1 }
+    Shortcut { sequence: "Ctrl+-"; onActivated: backend.fontSize = backend.fontSize - 1 }
+    Shortcut { sequence: "Ctrl+0"; onActivated: backend.fontSize = 14 }
+    Repeater {
+        model: 9
+        delegate: Item {
+            required property int index
+            Shortcut {
+                sequences: ["Alt+" + (index + 1)]
+                enabled: !win.overlayOpen && index < backend.sessions.length
+                onActivated: backend.current = index
+            }
+        }
+    }
+
+    // Right-to-left languages mirror the window; the Translator sets the
+    // application's layout direction. The terminal itself stays left to
+    // right, as the agents draw it.
+    Item {
+        anchors.fill: parent
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        RowLayout {
+            anchors.fill: parent
+            spacing: 0
+
+            Sidebar {
+                id: sidebar
+                visible: win.showSidebar
+                Layout.preferredWidth: 280
+                Layout.fillHeight: true
+                onFinished: win.focusTerminal()
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 0
+
+                TopBar {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 52
+                }
+
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+
+                    TerminalView {
+                        id: terminal
+                        objectName: "terminal"
+                        anchors.fill: parent
+                        anchors.margins: 16
+                        anchors.bottomMargin: exited.visible ? exited.height + 16 : 16
+                        LayoutMirroring.enabled: false
+                        visible: !!win.session
+                        session: win.session
+                        fontSize: backend.fontSize
+                        foreground: theme.foreground
+                        background: win.bg
+                        cursorColor: theme.accent
+                        selectionColor: Qt.alpha(theme.accent, 0.35)
+                        ansiColors: win.ansi
+
+                        // An agent that has stopped starts again on Enter.
+                        Keys.onPressed: (event) => {
+                            if (win.session && win.session.started && !win.session.running
+                                    && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+                                backend.restart(backend.current)
+                                event.accepted = true
+                            }
+                        }
+                    }
+
+                    // Shown under an agent that has stopped.
+                    Rectangle {
+                        id: exited
+                        objectName: "exitedBar"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 56
+                        visible: !!win.session && win.session.started && !win.session.running
+                        color: win.raised
+                        Rectangle { width: parent.width; height: 1; color: win.line }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 16
+                            anchors.rightMargin: 12
+                            spacing: 8
+                            Text {
+                                Layout.fillWidth: true
+                                text: !win.session ? ""
+                                    : win.session.error.length ? win.session.error
+                                    : win.session.exitCode === 0 ? qsTr("%1 has stopped.").arg(win.session.agentName)
+                                    : qsTr("%1 stopped with code %2.").arg(win.session.agentName).arg(win.session.exitCode)
+                                color: win.session && (win.session.error.length || win.session.exitCode !== 0) ? theme.colors.red : win.dim
+                                font.pixelSize: 13
+                                elide: Text.ElideRight
+                            }
+                            FlatButton {
+                                label: qsTr("Start again")
+                                primary: true
+                                onClicked: { backend.restart(backend.current); win.focusTerminal() }
+                            }
+                            FlatButton {
+                                label: qsTr("Close")
+                                onClicked: backend.close(backend.current)
+                            }
+                        }
+                    }
+
+                    // Before there are any agents.
+                    ColumnLayout {
+                        objectName: "emptyState"
+                        visible: !win.session
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.leftMargin: 48
+                        anchors.topMargin: 44
+                        width: Math.min(560, parent.width - 96)
+                        spacing: 10
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("No agents yet")
+                            color: win.ink
+                            font.pixelSize: 32
+                            font.weight: Font.Bold
+                            wrapMode: Text.Wrap
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("Start Claude Code or Antigravity in a folder. Each one gets its own terminal, listed on the left, and keeps working while you look at another.")
+                            color: win.dim
+                            font.pixelSize: 15
+                            wrapMode: Text.Wrap
+                            lineHeight: 1.3
+                        }
+                        RowLayout {
+                            Layout.topMargin: 14
+                            spacing: 8
+                            FlatButton {
+                                label: qsTr("New Claude")
+                                primary: true
+                                onClicked: win.newSession("claude")
+                            }
+                            FlatButton {
+                                label: qsTr("New Antigravity")
+                                onClicked: win.newSession("agy")
+                            }
+                            Text {
+                                Layout.leftMargin: 8
+                                text: "Ctrl+Shift+N"
+                                color: win.faint
+                                font.pixelSize: 12
+                                font.family: "monospace"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HelpOverlay {
+            anchors.fill: parent
+            visible: win.helpVisible
+        }
+
+        NewSession {
+            id: newDialog
+            visible: false
+            onDone: Qt.callLater(win.focusTerminal)
+        }
+
+        Prompt {
+            objectName: "confirmQuit"
+            visible: win.confirmQuit
+            heading: qsTr("Quit and stop %Ln agents?", "", backend.runningCount)
+            body: qsTr("Their conversations are kept. Claude Code picks up where it left off when Crew starts it again.")
+            actionLabel: qsTr("Quit")
+            dismissLabel: qsTr("Keep working")
+            onActed: win.leave()
+            onDismissed: win.dismiss()
+        }
+
+        Prompt {
+            objectName: "confirmClose"
+            visible: win.confirmClose
+            heading: win.session ? qsTr("Close %1?").arg(win.session.name) : ""
+            body: qsTr("The agent is stopped and taken off the list.")
+            actionLabel: qsTr("Close")
+            dismissLabel: qsTr("Keep it")
+            onActed: { win.confirmClose = false; backend.close(backend.current) }
+            onDismissed: win.dismiss()
+        }
+    }
+}
