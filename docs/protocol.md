@@ -1,0 +1,356 @@
+# The crewd protocol
+
+How a client (the Crew window, and soon the iPhone app) talks to `crewd`.
+This is protocol version **1**, as `crewd/protocol.h` defines it. The
+window's side is `src/host.cpp` and `src/session.cpp`; crewd's is
+`crewd/daemon.cpp`.
+
+## Transport
+
+A client runs `crewd --stdio` and talks to it over that process's stdin and
+stdout. `crewd --stdio` is a relay: it connects to the crewd daemon's Unix
+socket, starting the daemon first if it isn't running, and copies bytes both
+ways.
+
+- **This computer:** run `crewd --stdio` directly.
+- **Another computer:** run it over ssh, in a login shell, with
+  `~/.local/bin` on the `PATH`:
+
+  ```
+  ssh -T -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- HOST \
+      "sh -lc 'PATH=\"\$HOME/.local/bin:\$PATH\" exec crewd --stdio'"
+  ```
+
+  A client that speaks ssh itself (the iPhone app) opens a session channel
+  and executes the same command (`sh -lc '…'`) on it, without a pty.
+
+If crewd isn't installed, the command fails, and stderr says so (`crewd: not
+found`, `No such file or directory`). The window can then install it; see
+[Installing crewd](#installing-crewd).
+
+The stream ends when either side closes it. The agents don't notice: they
+keep running in the daemon, and the client reconnects and catches up.
+
+## Framing
+
+Each message is a **CBOR map** (RFC 8949), sent as a frame:
+
+```
++----------------------+---------------------------+
+| length: uint32, BE   | CBOR map, `length` bytes  |
++----------------------+---------------------------+
+```
+
+- A frame is at most 64 MiB. Anything larger isn't crewd's language: close
+  the stream.
+- Keys are text strings. Every message has `t`, its type, a text string.
+- Integers are CBOR integers. Booleans are CBOR `true`/`false`. Text is UTF-8
+  text strings. `raw` input is a byte string.
+- Unknown keys are ignored, by both sides. Unknown message types are ignored
+  too. That is how optional fields are added without a new version.
+
+## Handshake
+
+The client speaks first:
+
+```
+→ {t: "hello", v: 1}
+```
+
+A crewd of the same version answers with `welcome`, then the list of agents:
+
+```
+← {t: "welcome", v: 1, version: "0.3.0", host: "fulldna-devbox", home: "/home/dev", pid: 4242}
+← {t: "sessions", list: [...], recent: [...]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `v` | Protocol version. |
+| `version` | crewd's own version (0.3.0 on). Informational. |
+| `host` | The computer's hostname, to show. |
+| `home` | The user's home folder there, to show paths as `~/…`. |
+| `pid` | crewd's process id. Informational. |
+
+A crewd of another version answers `{t: "incompatible", v: N}` instead, and
+ignores everything else the client sends, except `shutdown`. The client
+should say so, and not retry.
+
+Nothing but `hello` (and `shutdown`) works before the welcome.
+
+## Agents
+
+### `sessions`: the whole list
+
+Sent after the welcome, and again whenever an agent is added, closed or
+moved. `list` is every agent, in the order the user put them in.
+
+```
+{t: "sessions", list: [Meta, ...], recent: ["/home/dev/src/api", ...]}
+```
+
+`recent` is the folders agents were last started in, newest first (up to
+8). The window offers them in the New agent dialog.
+
+### `meta`: one agent changed
+
+```
+{t: "meta", id: "…", agent: "claude", dir: "…", …}   // a Meta, plus t
+```
+
+Sent when an agent's name, title, state, busy or attention changes. Replace
+what you had for that `id`.
+
+### Meta
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | text | A UUID. Stable for the agent's life, across crewd restarts. |
+| `agent` | text | `claude` (Claude Code), `codex` (Codex) or `agy` (Antigravity). |
+| `dir` | text | The folder it runs in, absolute. Show with `~` for `home`. |
+| `name` | text | Its name. Defaults to the folder's name; the user can rename it. |
+| `title` | text | The title the agent last set (OSC 0/2). Often the task. |
+| `skip` | bool | It runs with permission prompts off. Show it as risky. |
+| `started` | bool | It has been started since crewd started. Agents start the first time someone attaches. |
+| `running` | bool | Its process is running. |
+| `exit` | int | Its exit code, once it stopped. |
+| `problem` | int | Why it isn't running, beyond its exit code: 0 none, 1 couldn't start (`detail` says why), 2 its folder is gone, 3 the agent isn't installed (`detail` is the program). |
+| `detail` | text | What `problem` is about. |
+| `busy` | bool | It's writing output that isn't the echo of what was just typed. It stops being busy after a quiet moment. |
+| `attention` | bool | It went quiet after working, or rang the bell, while nobody viewed it. Cleared when someone views it. |
+
+The window's status dot: pulsing accent while `busy`; solid accent when
+`attention`; green when running and quiet; hollow when not started or
+stopped; red when it stopped with an error or a `problem`.
+
+### Requests with replies
+
+Requests that need an answer carry `r`, an integer the client chooses; the
+reply carries the same `r`.
+
+```
+→ {t: "create", r: 7, agent: "claude", dir: "~/src/api", name: "", skip: false}
+← {t: "reply", r: 7, id: "…"}                                   // made it
+← {t: "reply", r: 7, problem: {code: "missing", arg: "~/src/api"}}  // didn't
+```
+
+`create`: `dir` may use `~`, and may be relative to home; empty is home.
+`problem.code` is `agent` (not one crewd knows), `missing` (no such folder)
+or `file` (it's a file). A new `sessions` follows a successful create. The
+agent doesn't start until someone attaches.
+
+```
+→ {t: "complete", r: 8, partial: "~/sr"}
+← {t: "reply", r: 8, list: ["~/src/", "~/srv/"]}
+```
+
+`complete`: the folders a partly typed path could go on to, for Tab.
+
+### Commands
+
+None of these has a reply; what they change comes back as `sessions` or
+`meta`. Each names the agent by `id`.
+
+| Message | Does |
+| --- | --- |
+| `{t: "close", id}` | Stops the agent and forgets it. |
+| `{t: "restart", id}` | Stops it if running, and starts it again. |
+| `{t: "rename", id, name}` | Renames it. |
+| `{t: "move", id, to}` | Moves it to position `to` in the list. |
+| `{t: "shutdown"}` | Stops every agent, then crewd itself. What `crewd --stop` sends. |
+
+## Watching a terminal
+
+crewd runs the terminal emulator (libvterm), so a client never parses
+escape sequences. It gets **cells**: characters with attributes and colors.
+
+### `attach` and `detach`
+
+```
+→ {t: "attach", id, rows: 40, cols: 120}
+← {t: "snapshot", id, ...}
+← {t: "update", id, ...}        // from then on, as it changes
+→ {t: "detach", id}
+```
+
+`attach` starts the agent if it hasn't started, and **resizes its terminal
+to `rows` × `cols`**. A terminal has one size, shared by everyone watching:
+the last `attach` or `resize` wins. The window resizes it back to its own
+size when the user types into it.
+
+> **Watching without resizing** (proposed, for the phone): `attach` without
+> `rows` and `cols` should watch at the terminal's current size, starting
+> an agent that hasn't started at 24 × 80. crewd 0.3.0 doesn't do this
+> yet: it would resize the terminal to its minimum. Until it does, a client
+> must send a size. See `docs/ios.md`.
+
+`{t: "resize", id, rows, cols}` changes the size later.
+
+### `snapshot`: the whole screen
+
+```
+{t: "snapshot", id, size: [rows, cols], sb: [Row, ...], rows: [Row, ...],
+ cur: [row, col, visible], alt: false, mouse: 0}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `size` | The terminal's size. |
+| `sb` | Scrollback, oldest line first. Up to 10,000 lines. |
+| `rows` | The screen, one Row per row, top first. |
+| `cur` | The cursor: row, column, whether it's shown. |
+| `alt` | The agent uses the alternate screen (a full-screen UI). |
+| `mouse` | The mouse mode the agent asked for: 0 none, 1 clicks, 2 drags, 3 all moves. |
+
+Replace everything you had.
+
+### `update`: what changed
+
+Sent at most every 16 ms per terminal, with whatever changed since the
+last one:
+
+```
+{t: "update", id, cur: [...], alt, mouse, sb: 1234,
+ size: [rows, cols],            // only when it changed
+ lines: [Row | -1 | 0, ...],    // only when the scrollback changed
+ rows: [[row, Row], ...]}       // only rows that changed
+```
+
+Apply in this order:
+
+1. `size`: resize your screen and blank it. Every row follows in `rows`.
+2. `lines`, in order: a Row is a line pushed onto the scrollback (drop the
+   oldest past 10,000); `-1` takes the newest line back off; `0` clears the
+   scrollback.
+3. `rows`: replace those rows of the screen.
+4. `cur`, `alt`, `mouse`.
+
+`sb` is how many lines of scrollback crewd now has. If yours differs, you
+missed something: `attach` again for a fresh snapshot.
+
+A client that reads slowly isn't sent every frame: crewd waits until it has
+caught up, then sends what changed meanwhile. When more than 1,000 lines
+scrolled by meanwhile, it sends a `snapshot` instead.
+
+### `bell`
+
+`{t: "bell", id}`: the agent rang the bell.
+
+### Row
+
+A row is a list of **runs**, each a list:
+
+```
+[attrs, fg, bg, width, text]          // one cell per character of text
+[attrs, fg, bg, width, text, true]    // one cell, holding all of text
+```
+
+- Cells in a run share `attrs`, `fg`, `bg` and `width`.
+- `width` is 1, or 2 for a wide character (CJK, most emoji), which takes
+  two columns. Give each wide character a second, empty cell after it.
+- `text` is one character per cell. A space is a blank cell.
+- With the sixth element, `true`, the run is a single cell whose `text` is
+  a character followed by its combining marks.
+- Blank cells at the end of a row aren't sent: pad with blanks to the
+  terminal's width.
+
+`attrs` is bits:
+
+| Bits | Attribute |
+| --- | --- |
+| 0 | bold |
+| 1–2 | underline: 0 none, 1 single, 2 double, 3 curly |
+| 3 | italic |
+| 4 | blink |
+| 5 | reverse (swap fg and bg) |
+| 6 | conceal |
+| 7 | strike |
+| 8–11 | font (alternative font number) |
+| 12 | double-width line |
+| 13–14 | double-height line: 0 no, 1 top half, 2 bottom half |
+| 15 | small |
+| 16–17 | baseline: 0 normal, 1 raised, 2 lowered |
+
+`fg` and `bg` are colors: a type in bits 24–31, and a value in bits 0–23.
+
+| Type bit | Meaning |
+| --- | --- |
+| `0x01` | Indexed: bits 0–7 are a palette index (0–255). Otherwise RGB: bits 16–23 red, 8–15 green, 0–7 blue. |
+| `0x02` | The default foreground: use your theme's text color. |
+| `0x04` | The default background: use your theme's background. |
+
+For indexed colors, use your theme's 16 colors for 0–15, and the standard
+xterm palette for 16–255 (a 6 × 6 × 6 color cube, then 24 grays).
+
+A blank cell: a space, no attributes, default foreground and background,
+width 1.
+
+## Input
+
+Every input message is `{t: "input", id, …}` with one of:
+
+| Key | Value | Sends |
+| --- | --- | --- |
+| `c` | `[codepoint, mods]` | A character, with modifiers. Ctrl+C is `[0x63, 4]`. |
+| `k` | `[key, mods]` | A special key (below). |
+| `paste` | text | Pasted text, as a bracketed paste when the agent asked for one. Line breaks become `\r`. |
+| `raw` | bytes | Bytes straight to the agent's terminal. |
+| `mm` | `[row, col, mods]` | The mouse moved (when `mouse` asks for it). |
+| `mb` | `[button, pressed, mods]` | A mouse button: 1 left, 2 middle, 3 right, 4/5 wheel up/down. |
+
+Input to an agent that isn't running is dropped.
+
+`mods` is bits: 1 Shift, 2 Alt, 4 Ctrl.
+
+`key`, as libvterm numbers them:
+
+| Key | Number |
+| --- | --- |
+| Enter | 1 |
+| Tab | 2 |
+| Backspace | 3 |
+| Escape | 4 |
+| Up, Down, Left, Right | 5, 6, 7, 8 |
+| Insert, Delete | 9, 10 |
+| Home, End | 11, 12 |
+| Page Up, Page Down | 13, 14 |
+| F1 … F12 | 257 … 268 (256 + n) |
+
+To send a message to an agent the way a person types one, send `paste`
+with the text, then `k` Enter: `{k: [1, 0]}`.
+
+### `view` and `unview`
+
+```
+→ {t: "view", id}       // the user is looking at this agent now
+→ {t: "unview", id}     // not any more
+```
+
+A client views at most one agent at a time; viewing another unviews the
+last. Viewing clears the agent's `attention`. An agent that goes quiet, or rings
+the bell, while no client views it gets `attention`. This is separate from `attach`: a client
+can watch several terminals but look at one.
+
+## Installing crewd
+
+When `crewd` isn't on a computer, the window installs its own there, over
+ssh, without root. It sends its bundle (crewd binaries for Linux and macOS,
+and crewd's source) as the command's stdin:
+
+```
+sh -c 'd=$(mktemp -d "${TMPDIR:-/tmp}/crewd.XXXXXX") && cd "$d" && tar xzf - && exec sh crewd/install.sh'
+```
+
+`crewd/install.sh` copies the binary for that system to `~/.local/bin`, or
+builds it there. It reports progress on stdout as `crew: building`, `crew:
+installing`, `crew: done`, or `crew: no-compiler <system> <machine>`; errors
+go to stderr. With the argument `replace`, it then stops the crewd of
+another version that's running, which stops its agents.
+
+## Changing the protocol
+
+- Adding an optional field or a message type: no new version. Old clients
+  and crewds ignore it.
+- Changing what an existing field means, or requiring a new one: bump
+  `protocolVersion` in `crewd/protocol.h`. Windows then offer to update
+  crewd on the computers that run the old one.

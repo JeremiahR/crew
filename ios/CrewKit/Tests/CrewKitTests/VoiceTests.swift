@@ -1,0 +1,581 @@
+@testable import CrewKit
+import Foundation
+import XCTest
+
+/// The repository's share/voice, which the desktop app tests against too.
+private let shareVoice = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent()
+    .appendingPathComponent("share/voice")
+
+final class VoiceCasesTests: XCTestCase {
+    private func cases() throws -> JSON {
+        try JSON.parse(Data(contentsOf: shareVoice.appendingPathComponent("cases.json")))
+    }
+
+    func testNamesMatchAsCasesSay() throws {
+        let cases = try cases()
+        let candidates = cases["agents"].array.map {
+            NameMatcher.Candidate(id: $0["id"].string!, name: $0["name"].string!, folder: $0["folder"].string!,
+                                  computer: $0["computer"].string!)
+        }
+        XCTAssertFalse(cases["match"].array.isEmpty)
+        for test in cases["match"].array {
+            let spoken = test[0].string!
+            let got = NameMatcher.match(spoken, in: candidates)
+            switch test[1] {
+            case .null: XCTAssertEqual(got, .none, spoken)
+            case .string("ambiguous"):
+                guard case .ambiguous = got else { return XCTFail("\(spoken): \(got)") }
+            case .string(let id): XCTAssertEqual(got, .agent(id), spoken)
+            default: XCTFail("bad case \(test)")
+            }
+        }
+    }
+
+    func testDestructiveAsCasesSay() throws {
+        let cases = try cases()
+        XCTAssertFalse(cases["destructive"].array.isEmpty)
+        for test in cases["destructive"].array {
+            XCTAssertEqual(Destructive.isDestructive(test[0].string!), test[1].bool!, test[0].string!)
+        }
+    }
+
+    func testMoreDestructive() {
+        for text in ["git push origin main --force-with-lease", "rm -R node_modules", "rm build -rf", "delete the logs folder",
+                     "Bash(terraform destroy -auto-approve)", "cargo publish", "twine upload dist/*", "DROP DATABASE prod",
+                     "TRUNCATE TABLE users", "git clean -f", "git branch -d merged"] {
+            XCTAssertTrue(Destructive.isDestructive(text), text)
+        }
+        for text in ["git branch feature", "rmdir_safe", "permission to read", "Bash(npm test)", "git push"] {
+            XCTAssertFalse(Destructive.isDestructive(text), text)
+        }
+    }
+
+    func testDeclarationsAreSpecsVerbatim() throws {
+        let spec = try String(contentsOf: shareVoice.appendingPathComponent("SPEC.md"), encoding: .utf8)
+        guard let start = spec.range(of: "Declarations, given to the model verbatim"),
+              let open = spec.range(of: "```json\n", range: start.upperBound..<spec.endIndex),
+              let close = spec.range(of: "```", range: open.upperBound..<spec.endIndex) else {
+            return XCTFail("SPEC.md has no declarations block")
+        }
+        let block = try JSON.parse(String(spec[open.upperBound..<close.lowerBound]))
+        XCTAssertEqual(GeminiLive.toolDeclarations, block)
+        XCTAssertEqual(GeminiLive.declarations(fromSpec: spec), block)
+        XCTAssertNil(GeminiLive.declarations(fromSpec: "no block"))
+        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus"])
+        for tool in block.array { XCTAssertEqual(tool["behavior"], "NON_BLOCKING") }
+    }
+
+    func testPromptIsThere() throws {
+        let prompt = try String(contentsOf: shareVoice.appendingPathComponent("prompt.md"), encoding: .utf8)
+        XCTAssertTrue(prompt.contains("[crew]"))
+    }
+}
+
+final class GeminiLiveTests: XCTestCase {
+    func testJSONRoundTrips() throws {
+        let value: JSON = ["a": [1, 2.5, "x\"\n\u{1}é🚀", true, false, nil], "b": [:], "c": []]
+        XCTAssertEqual(try JSON.parse(value.text), value)
+        XCTAssertEqual(try JSON.parse(#"{"s": "é🚀\/", "n": -1.5e2, "t": true}"#),
+                       ["s": "é🚀/", "n": -150, "t": true])
+        XCTAssertThrowsError(try JSON.parse("{\"a\": }"))
+        XCTAssertThrowsError(try JSON.parse("[1, 2"))
+        XCTAssertEqual(JSON(true).text, "true")
+        XCTAssertEqual(JSON(1).text, "1")
+    }
+
+    func testSetupMessage() {
+        let setup = GeminiLive.setup(instruction: "prompt\n\nAgents right now: none.", voice: "Kore",
+                                     vocabulary: ["crew", "auneme"], handle: nil)["setup"]
+        XCTAssertEqual(setup["model"], "models/gemini-4-live")
+        XCTAssertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
+        XCTAssertEqual(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore")
+        XCTAssertEqual(setup["systemInstruction"]["parts"][0]["text"], "prompt\n\nAgents right now: none.")
+        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 5)
+        XCTAssertEqual(setup["inputAudioTranscription"]["customVocabulary"], ["crew", "auneme"])
+        XCTAssertEqual(setup["outputAudioTranscription"], [:])
+        XCTAssertEqual(setup["sessionResumption"], [:])
+        XCTAssertEqual(setup["contextWindowCompression"], ["slidingWindow": [:]])
+        let resumed = GeminiLive.setup(instruction: "", voice: "", vocabulary: [], handle: "h1")["setup"]
+        XCTAssertEqual(resumed["sessionResumption"], ["handle": "h1"])
+        XCTAssertEqual(resumed["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck")
+    }
+
+    func testClientMessages() {
+        XCTAssertEqual(GeminiLive.audio(Data([1, 2, 3])),
+                       ["realtimeInput": ["audio": ["mimeType": "audio/pcm;rate=16000", "data": "AQID"]]])
+        XCTAssertEqual(GeminiLive.audioStreamEnd.text, #"{"realtimeInput":{"audioStreamEnd":true}}"#)
+        XCTAssertEqual(GeminiLive.text("[crew] x").text,
+                       #"{"clientContent":{"turnComplete":true,"turns":[{"parts":[{"text":"[crew] x"}],"role":"user"}]}}"#)
+        XCTAssertEqual(GeminiLive.toolResponse(id: "c1", name: "read", response: ["ok": true]).text,
+                       #"{"toolResponse":{"functionResponses":[{"id":"c1","name":"read","response":{"ok":true},"scheduling":"WHEN_IDLE"}]}}"#)
+    }
+
+    func testServerMessages() throws {
+        func events(_ text: String) throws -> [GeminiLive.Event] { try GeminiLive.events(Data(text.utf8)) }
+        XCTAssertEqual(try events(#"{"setupComplete": {}}"#), [.setupComplete])
+        XCTAssertEqual(try events("{}"), [])
+        XCTAssertEqual(try events(#"{"serverContent": {}}"#), [])
+        XCTAssertEqual(try events(#"""
+            {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAEC"}}],
+             "role": "model"}, "outputTranscription": {"text": "The crew is "}}}
+            """#), [.audio(Data([0, 1, 2])), .outputTranscription("The crew is ")])
+        XCTAssertEqual(try events(#"{"serverContent": {"inputTranscription": {"text": "approve it"}}}"#),
+                       [.inputTranscription("approve it")])
+        XCTAssertEqual(try events(#"{"serverContent": {"interrupted": true}}"#), [.interrupted])
+        XCTAssertEqual(try events(#"{"serverContent": {"generationComplete": true}}"#), [.generationComplete])
+        XCTAssertEqual(try events(#"{"serverContent": {"turnComplete": true}, "usageMetadata": {"totalTokenCount": 147}}"#),
+                       [.turnComplete])
+        XCTAssertEqual(try events(#"{"toolCall": {"functionCalls": [{"name": "list_agents", "args": {}, "id": "call_1"}]}}"#),
+                       [.toolCall([.init(id: "call_1", name: "list_agents", args: [:])])])
+        XCTAssertEqual(try events(#"{"toolCallCancellation": {"ids": ["call_1"]}}"#), [.toolCallCancellation(["call_1"])])
+        XCTAssertEqual(try events(#"{"sessionResumptionUpdate": {"newHandle": "b97d", "resumable": true}}"#),
+                       [.resumptionHandle("b97d")])
+        XCTAssertEqual(try events(#"{"sessionResumptionUpdate": {"resumable": false}}"#), [])
+        XCTAssertEqual(try events(#"{"goAway": {"timeLeft": "10s"}}"#), [.goAway])
+    }
+}
+
+// MARK: Fakes
+
+final class FakeSocket: VoiceSocket {
+    var sent: [JSON] = []
+    var closed = false
+    private var onMessage: ((Data) -> Void)?
+    private var onClose: ((Int?, String?) -> Void)?
+
+    func open(onMessage: @escaping (Data) -> Void, onClose: @escaping (Int?, String?) -> Void) {
+        self.onMessage = onMessage
+        self.onClose = onClose
+    }
+
+    func send(_ text: String) { sent.append(try! JSON.parse(text)) }
+    func close() { closed = true }
+
+    /// The server says something; binary or text, it's JSON either way.
+    func server(_ text: String) { onMessage?(Data(text.utf8)) }
+    func serverCloses(_ code: Int?, _ reason: String?) { onClose?(code, reason) }
+
+    func sent(_ key: String) -> [JSON] { sent.filter { $0.contains(key) } }
+}
+
+class FakeAgents: VoiceAgentSource {
+    var voiceAgents: [VoiceAgent] = []
+    var focusedAgent: String?
+    var screens: [String: [String]] = [:]
+    var typed: [(String, String)] = []
+    var pressed: [(String, AnswerInput)] = []
+    var focused: [String] = []
+
+    func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) { completion(screens[id]) }
+    func type(_ id: String, _ text: String) { typed.append((id, text)) }
+    func press(_ id: String, _ input: AnswerInput) { pressed.append((id, input)) }
+    func focus(_ id: String) {
+        focused.append(id)
+        focusedAgent = id
+    }
+
+    func set(_ id: String, _ state: VoiceAgent.State, question: String = "") {
+        let index = voiceAgents.firstIndex { $0.id == id }!
+        voiceAgents[index].state = state
+        voiceAgents[index].question = question
+    }
+
+    static func standard() -> FakeAgents {
+        let agents = FakeAgents()
+        agents.voiceAgents = [
+            VoiceAgent(id: "o/1", name: "crew", agent: "Claude Code", folder: "~/Work/crew", computer: "omarchy", state: .working),
+            VoiceAgent(id: "o/2", name: "auneme", agent: "Codex", folder: "~/Work/auneme", computer: "omarchy", state: .idle),
+            VoiceAgent(id: "o/3", name: "monorepo", agent: "Claude Code", folder: "~/src/monorepo", computer: "omarchy", state: .idle),
+            VoiceAgent(id: "d/1", name: "monorepo", agent: "Codex", folder: "~/src/monorepo", computer: "devbox", state: .idle),
+            VoiceAgent(id: "d/2", name: "fulldna", agent: "agy", folder: "~/Work/fulldna", computer: "devbox", state: .notStarted),
+        ]
+        return agents
+    }
+}
+
+final class Clock {
+    var time = Date(timeIntervalSince1970: 1_000_000)
+    var scheduled: [(at: Date, block: () -> Void)] = []
+
+    func advance(_ seconds: TimeInterval) {
+        time += seconds
+        let due = scheduled.filter { $0.at <= time }
+        scheduled.removeAll { $0.at <= time }
+        for item in due { item.block() }
+    }
+}
+
+// MARK: Tools
+
+final class VoiceToolsTests: XCTestCase {
+    private var agents: FakeAgents!
+    private var clock: Clock!
+    private var tools: VoiceTools!
+
+    override func setUp() {
+        agents = FakeAgents.standard()
+        clock = Clock()
+        tools = VoiceTools(source: agents, now: { [unowned self] in self.clock.time })
+    }
+
+    private func run(_ name: String, _ args: JSON = [:]) -> JSON {
+        var result: JSON?
+        tools.run(name, args) { result = $0 }
+        return result ?? ["error": "no reply"]
+    }
+
+    func testListAgents() {
+        agents.set("o/2", .needsYou, question: "Allow Bash(rm -rf build)?")
+        agents.focusedAgent = "o/1"
+        let list = run("list_agents")["agents"].array
+        XCTAssertEqual(list.count, 5)
+        XCTAssertEqual(list[0], ["name": "crew", "agent": "Claude Code", "folder": "~/Work/crew", "computer": "omarchy",
+                                 "state": "working", "focused": true])
+        XCTAssertEqual(list[1]["question"], "Allow Bash(rm -rf build)?")
+        XCTAssertEqual(list[1]["state"], "needs you")
+        XCTAssertEqual(list[4]["state"], "not started")
+        XCTAssertEqual(tools.roster(), "Agents right now: crew (Claude Code, ~/Work/crew, on omarchy): working (on screen); "
+            + "auneme (Codex, ~/Work/auneme, on omarchy): needs you: \"Allow Bash(rm -rf build)?\"; "
+            + "monorepo (Claude Code, ~/src/monorepo, on omarchy): idle; monorepo (Codex, ~/src/monorepo, on devbox): idle; "
+            + "fulldna (agy, ~/Work/fulldna, on devbox): not started")
+        XCTAssertEqual(tools.vocabulary(), ["crew", "omarchy", "auneme", "monorepo", "devbox", "fulldna"])
+        agents.voiceAgents = []
+        XCTAssertEqual(tools.roster(), "There are no agents right now.")
+        XCTAssertEqual(tools.vocabulary(), ["crew"])
+        XCTAssertEqual(VoiceTools.readback("auneme", "Allow Edit(src/a.cpp)?"), "auneme wants to edit src/a.cpp")
+        XCTAssertEqual(VoiceTools.readback("auneme", "Overwrite src/a.cpp?"), "auneme wants to Overwrite src/a.cpp?")
+    }
+
+    func testNamesThatDontMatch() {
+        XCTAssertEqual(run("read", ["agent": "kubernetes"])["error"], "no agent called kubernetes")
+        XCTAssertEqual(run("read", ["agent": "monorepo"]),
+                       ["error": "which one?", "candidates": ["monorepo on omarchy", "monorepo on devbox"]])
+        XCTAssertEqual(run("focus", ["agent": "the monorepo agent on devbox"]), ["ok": true])
+        XCTAssertEqual(agents.focused, ["d/1"])
+    }
+
+    func testRead() {
+        agents.screens["o/1"] = ["first", "", "  second  ", "   ", "third"] + Array(repeating: "", count: 5)
+        XCTAssertEqual(run("read", ["agent": "crew"]), ["name": "crew", "state": "working", "screen": "first\n  second\nthird"])
+        XCTAssertEqual(run("read", ["agent": "crew", "lines": 2])["screen"], "  second\nthird")
+        XCTAssertEqual(run("read", ["agent": "full DNA"]), ["name": "fulldna", "state": "not started", "screen": ""])
+        XCTAssertEqual(run("read", ["agent": "auneme"])["error"], "couldn't read auneme's screen")
+        agents.focusedAgent = "o/1"
+        XCTAssertEqual(run("read", ["agent": "it"])["name"], "crew")
+    }
+
+    func testSayAsksBeforeDestructive() {
+        XCTAssertEqual(run("say", ["agent": "crew", "text": "run the tests and fix whatever fails"]), ["ok": true])
+        XCTAssertEqual(agents.typed.last?.0, "o/1")
+        XCTAssertEqual(agents.typed.last?.1, "run the tests and fix whatever fails")
+
+        let refused = run("say", ["agent": "auneme", "text": "git push --force origin main"])
+        XCTAssertEqual(refused, ["needs_confirmation": true, "readback": "Tell auneme: git push --force origin main"])
+        XCTAssertEqual(agents.typed.count, 1)
+        XCTAssertEqual(run("say", ["agent": "auneme", "text": "git push --force origin main", "confirmed": true]), ["ok": true])
+        XCTAssertEqual(agents.typed.count, 2)
+
+        XCTAssertEqual(run("say", ["agent": "fulldna", "text": "hi"])["error"], "fulldna isn't running")
+    }
+
+    func testAnswer() {
+        XCTAssertEqual(run("answer", ["choice": "yes"]), ["error": "nothing is waiting for an answer"])
+        _ = tools.update()
+        agents.set("o/2", .needsYou, question: "Allow Bash(cargo test)?")
+        _ = tools.update()
+        XCTAssertEqual(tools.lastAsked, "o/2")
+        // A numbered menu: yes is the first option.
+        agents.screens["o/2"] = ["Allow Bash(cargo test)?", "❯ 1. Yes", "  2. No"]
+        XCTAssertEqual(run("answer", ["choice": "yes"]), ["ok": true])
+        XCTAssertEqual(agents.pressed.last?.1, .characters("1"))
+        XCTAssertEqual(run("answer", ["choice": "2"]), ["ok": true])
+        XCTAssertEqual(agents.pressed.last?.1, .characters("2"))
+        XCTAssertEqual(run("answer", ["choice": "no"]), ["ok": true])
+        XCTAssertEqual(agents.pressed.last?.1, .escape)
+        // A y/n prompt.
+        agents.screens["o/2"] = ["Continue? (y/n)"]
+        XCTAssertEqual(run("answer", ["choice": "yes"]), ["ok": true])
+        XCTAssertEqual(agents.pressed.last?.1, .characters("y"))
+        XCTAssertEqual(run("answer", ["choice": "no"]), ["ok": true])
+        XCTAssertEqual(agents.pressed.last?.1, .characters("n"))
+        XCTAssertEqual(run("answer", ["choice": "enter"]), ["ok": true])
+        XCTAssertEqual(agents.pressed.last?.1, .enter)
+        XCTAssertEqual(run("answer", ["choice": "maybe"])["error"], "choice must be 1-9, yes, no, enter or esc")
+        // Named, but not waiting.
+        XCTAssertEqual(run("answer", ["agent": "crew", "choice": "yes"]), ["error": "nothing is waiting for an answer"])
+    }
+
+    func testAnswerAsksBeforeDestructive() {
+        _ = tools.update()
+        agents.set("o/2", .needsYou, question: "Allow Bash(rm -rf build)?")
+        _ = tools.update()
+        let pressedBefore = agents.pressed.count
+        XCTAssertEqual(run("answer", ["choice": "yes"]),
+                       ["needs_confirmation": true, "readback": "auneme wants to run rm -rf build"])
+        XCTAssertEqual(run("answer", ["choice": "no"]), ["ok": true], "saying no needs no read-back")
+        XCTAssertEqual(run("answer", ["choice": "yes", "confirmed": true]), ["ok": true])
+        XCTAssertEqual(agents.pressed.count, pressedBefore + 2)
+
+        // The question doesn't say it, but the screen does (Claude Code's hooks).
+        agents.set("o/3", .needsYou)
+        agents.screens["o/3"] = ["Bash command", "  git reset --hard origin/main", "Do you want to proceed?", "❯ 1. Yes"]
+        XCTAssertEqual(run("answer", ["agent": "monorepo on omarchy", "choice": "1"])["needs_confirmation"], true)
+    }
+
+    func testFocus() {
+        XCTAssertEqual(run("focus", ["agent": "monorepo@devbox"]), ["ok": true])
+        XCTAssertEqual(agents.focused, ["d/1"])
+        XCTAssertEqual(run("say", ["agent": "it", "text": "carry on"]), ["ok": true])
+        XCTAssertEqual(agents.typed.last?.0, "d/1")
+    }
+
+    func testAnnouncements() {
+        XCTAssertEqual(tools.update(), [], "the first look only learns")
+        agents.set("o/2", .needsYou, question: "Allow Bash(rm -rf build)?")
+        agents.set("o/1", .done)
+        let announced = tools.update()
+        XCTAssertEqual(announced.map(\.text), ["crew is done", "auneme needs you: Allow Bash(rm -rf build)?"])
+        XCTAssertEqual(tools.update(), [], "nothing new")
+
+        var queue = AnnouncementQueue()
+        announced.forEach { queue.add($0) }
+        XCTAssertEqual(queue.take(stillTrue: tools.stillTrue),
+                       "[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done")
+
+        // Their own instruction just caused it: no announcement.
+        agents.set("o/1", .working)
+        _ = tools.update()
+        XCTAssertEqual(run("say", ["agent": "auneme", "text": "yes go on"]), ["ok": true])
+        agents.set("o/2", .working)
+        _ = tools.update()
+        clock.time += 1
+        agents.set("o/2", .needsYou, question: "Allow Bash(ls)?")
+        XCTAssertEqual(tools.update(), [])
+        clock.time += 5
+        agents.set("o/1", .done)
+        XCTAssertEqual(tools.update().map(\.text), ["crew is done"])
+
+        // Names shared across computers get the computer.
+        agents.set("d/1", .working)
+        _ = tools.update()
+        agents.set("d/1", .needsYou)
+        XCTAssertEqual(tools.update().map(\.text), ["monorepo on devbox needs you"])
+    }
+
+    func testQueueCollapsesAndDropsStale() {
+        var queue = AnnouncementQueue()
+        queue.add(Announcement(id: "o/1", reason: .done, text: "crew is done."))
+        queue.add(Announcement(id: "o/1", reason: .needsYou, text: "crew needs you."))
+        XCTAssertEqual(queue.items.count, 1)
+        agents.set("o/1", .working)
+        XCTAssertNil(queue.take(stillTrue: tools.stillTrue))
+    }
+}
+
+// MARK: The session, against a fake server
+
+final class VoiceSessionTests: XCTestCase {
+    private var agents: FakeAgents!
+    private var clock: Clock!
+    private var sockets: [FakeSocket] = []
+    private var session: VoiceSession!
+    private var played: [Data] = []
+    private var interruptions = 0
+    private var states: [VoiceState] = []
+
+    private var socket: FakeSocket { sockets.last! }
+    private let configuration = VoiceSession.Configuration(apiKey: "k", voice: "Puck", prompt: "You are Crew's voice supervisor.")
+
+    override func setUp() {
+        agents = FakeAgents.standard()
+        clock = Clock()
+        sockets = []
+        let tools = VoiceTools(source: agents, now: { [unowned self] in self.clock.time })
+        session = VoiceSession(tools: tools, queue: nil, now: { [unowned self] in self.clock.time },
+                               after: { [unowned self] delay, block in self.clock.scheduled.append((self.clock.time + delay, block)) },
+                               makeSocket: { [unowned self] key in
+                                   XCTAssertEqual(key, "k")
+                                   let socket = FakeSocket()
+                                   self.sockets.append(socket)
+                                   return socket
+                               })
+        session.onAudio = { [unowned self] in self.played.append($0) }
+        session.onInterrupted = { [unowned self] in self.interruptions += 1 }
+        session.onState = { [unowned self] in self.states.append($0) }
+    }
+
+    func testNoKey() {
+        session.start(.init(apiKey: " ", voice: "", prompt: ""))
+        XCTAssertEqual(session.state, .error("Add your Gemini API key in Settings."))
+        XCTAssertTrue(sockets.isEmpty)
+    }
+
+    func testTheWholeLoop() throws {
+        session.start(configuration)
+        XCTAssertEqual(session.state, .connecting)
+        let setup = socket.sent[0]["setup"]
+        XCTAssertTrue(setup["systemInstruction"]["parts"][0]["text"].string!
+            .hasPrefix("You are Crew's voice supervisor.\n\nAgents right now: crew (Claude Code"))
+        XCTAssertEqual(setup["sessionResumption"], [:])
+        XCTAssertTrue(setup["inputAudioTranscription"]["customVocabulary"].array.contains("auneme"))
+
+        // No audio before setupComplete.
+        session.sendAudio(Data([1, 2]))
+        XCTAssertEqual(socket.sent.count, 1)
+        socket.server(#"{"setupComplete": {}}"#)
+        XCTAssertEqual(session.state, .listening)
+        session.sendAudio(Data([1, 2]))
+        XCTAssertEqual(socket.sent.last, GeminiLive.audio(Data([1, 2])))
+
+        // The person asks; the model calls a tool.
+        socket.server(#"{"serverContent": {"inputTranscription": {"text": "What's everyone"}}}"#)
+        socket.server(#"{"serverContent": {"inputTranscription": {"text": " doing?"}}}"#)
+        socket.server(#"{"sessionResumptionUpdate": {"newHandle": "h1", "resumable": true}}"#)
+        socket.server(#"{"toolCall": {"functionCalls": [{"name": "list_agents", "args": {}, "id": "call_1"}]}}"#)
+        let response = socket.sent("toolResponse").last!["toolResponse"]["functionResponses"][0]
+        XCTAssertEqual(response["id"], "call_1")
+        XCTAssertEqual(response["name"], "list_agents")
+        XCTAssertEqual(response["scheduling"], "WHEN_IDLE")
+        XCTAssertEqual(response["response"]["agents"].array.count, 5)
+        XCTAssertEqual(session.state, .thinking, "waiting for the reply")
+        // The turn that held the call ends before the reply comes.
+        socket.server(#"{"serverContent": {"generationComplete": true}}"#)
+        socket.server(#"{"serverContent": {"turnComplete": true}}"#)
+        XCTAssertEqual(session.state, .thinking)
+
+        // The reply: audio, played in order.
+        socket.server(#"{"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAEC"}}]}, "outputTranscription": {"text": "Crew is "}}}"#)
+        socket.server(#"{"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AwQ="}}]}, "outputTranscription": {"text": "working."}}}"#)
+        XCTAssertEqual(played, [Data([0, 1, 2]), Data([3, 4])])
+        session.playbackChanged(playing: true)
+        XCTAssertEqual(session.state, .speaking)
+
+        // The person talks over it.
+        socket.server(#"{"serverContent": {"interrupted": true}}"#)
+        XCTAssertEqual(interruptions, 1)
+        session.playbackChanged(playing: false)
+        XCTAssertEqual(session.state, .listening)
+
+        XCTAssertEqual(session.transcript.map(\.role), [.you, .action, .supervisor])
+        XCTAssertEqual(session.transcript.map(\.text), ["What's everyone doing?", "Looked at the agents", "Crew is working."])
+
+        // goAway: a new connection, resuming.
+        let first = socket
+        socket.server(#"{"goAway": {"timeLeft": "5s"}}"#)
+        XCTAssertTrue(first.closed)
+        XCTAssertEqual(sockets.count, 2)
+        XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], ["handle": "h1"])
+        XCTAssertEqual(session.state, .connecting)
+        first.server(#"{"setupComplete": {}}"#)
+        XCTAssertEqual(session.state, .connecting, "the old connection no longer counts")
+        socket.server(#"{"setupComplete": {}}"#)
+        XCTAssertEqual(session.state, .listening)
+
+        // An unexpected close: back off 1 s, and resume.
+        socket.serverCloses(1011, "Internal error")
+        XCTAssertEqual(sockets.count, 2)
+        clock.advance(0.9)
+        XCTAssertEqual(sockets.count, 2)
+        clock.advance(0.2)
+        XCTAssertEqual(sockets.count, 3)
+        XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], ["handle": "h1"])
+        // A close with no reason: back off 2 s, still resuming.
+        socket.serverCloses(nil, nil)
+        clock.advance(1.5)
+        XCTAssertEqual(sockets.count, 3)
+        clock.advance(1)
+        XCTAssertEqual(sockets.count, 4)
+        XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], ["handle": "h1"])
+        // It won't resume (1008 before setup): once more, afresh, at once.
+        socket.serverCloses(1008, "Session handle expired")
+        XCTAssertEqual(sockets.count, 5)
+        XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], [:])
+        socket.server(#"{"setupComplete": {}}"#)
+        XCTAssertEqual(session.state, .listening)
+        // 1008 once set up is just a lost connection.
+        socket.serverCloses(1008, "Policy")
+        clock.advance(1.1)
+        XCTAssertEqual(sockets.count, 6)
+
+        // A bad key is final.
+        socket.serverCloses(1008, "API key not valid. Please pass a valid API key.")
+        XCTAssertEqual(session.state, .error("Gemini didn't accept the API key. Check it in Settings."))
+        clock.advance(60)
+        XCTAssertEqual(sockets.count, 6)
+        XCTAssertFalse(session.isOn)
+    }
+
+    func testDeclarationsFromTheBundledSpec() {
+        session.start(.init(apiKey: "k", voice: "", prompt: "p", declarations: [["name": "only"]]))
+        XCTAssertEqual(socket.sent[0]["setup"]["tools"][0]["functionDeclarations"], [["name": "only"]])
+    }
+
+    func testCancelledCallsGetNoResponse() {
+        final class Slow: FakeAgents {
+            var pending: (([String]?) -> Void)?
+            override func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) { pending = completion }
+        }
+        let slow = Slow()
+        slow.voiceAgents = FakeAgents.standard().voiceAgents
+        session.tools.source = slow
+        session.start(configuration)
+        socket.server(#"{"setupComplete": {}}"#)
+        socket.server(#"{"toolCall": {"functionCalls": [{"name": "read", "args": {"agent": "crew"}, "id": "c1"}]}}"#)
+        XCTAssertEqual(session.state, .thinking)
+        socket.server(#"{"toolCallCancellation": {"ids": ["c1"]}}"#)
+        slow.pending?(["x"])
+        XCTAssertTrue(socket.sent("toolResponse").isEmpty)
+        XCTAssertEqual(session.state, .listening)
+    }
+
+    func testMuteAndPause() {
+        session.start(configuration)
+        socket.server(#"{"setupComplete": {}}"#)
+        session.setMuted(true)
+        XCTAssertEqual(socket.sent.last, GeminiLive.audioStreamEnd)
+        let count = socket.sent.count
+        session.sendAudio(Data([1]))
+        XCTAssertEqual(socket.sent.count, count, "muted: nothing goes")
+        session.setMuted(false)
+        session.sendAudio(Data([1]))
+        XCTAssertEqual(socket.sent.count, count + 1)
+        session.setPaused(true)
+        XCTAssertEqual(socket.sent.last, GeminiLive.audioStreamEnd)
+        XCTAssertEqual(interruptions, 1, "playback stops for the call")
+        session.sendAudio(Data([1]))
+        XCTAssertEqual(socket.sent.count, count + 2)
+    }
+
+    func testAnnouncementsWaitForQuiet() {
+        session.start(configuration)
+        socket.server(#"{"setupComplete": {}}"#)
+        socket.server(#"{"serverContent": {"inputTranscription": {"text": "hello"}}}"#)
+        agents.set("o/1", .done)
+        agents.set("o/2", .needsYou, question: "Allow Bash(rm -rf build)?")
+        session.agentsChanged()
+        XCTAssertTrue(socket.sent("clientContent").isEmpty, "the person just spoke")
+        clock.advance(1)
+        session.tick()
+        XCTAssertTrue(socket.sent("clientContent").isEmpty)
+        // The supervisor is speaking.
+        session.playbackChanged(playing: true)
+        clock.advance(1)
+        session.tick()
+        XCTAssertTrue(socket.sent("clientContent").isEmpty)
+        session.playbackChanged(playing: false)
+        session.tick()
+        XCTAssertTrue(socket.sent("clientContent").isEmpty, "the supervisor only just stopped")
+        clock.advance(0.6)
+        session.tick()
+        let sent = socket.sent("clientContent")
+        XCTAssertEqual(sent, [GeminiLive.text("[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done")])
+        XCTAssertEqual(session.state, .thinking)
+        XCTAssertEqual(session.pendingAnnouncements, 0)
+        // No reply ever comes: stop showing thinking.
+        clock.advance(VoiceSession.replyTimeout + 1)
+        session.tick()
+        XCTAssertEqual(session.state, .listening)
+    }
+}

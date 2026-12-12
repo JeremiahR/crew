@@ -4,16 +4,15 @@ Where Crew is going, roughly in order. Nothing here is promised.
 
 ## 1. iPhone app
 
-Watch your agents and answer them from your phone. It's on the
-[`ios`](https://github.com/mhudack/crew/tree/ios) branch: design in
-[`docs/ios.md`](https://github.com/mhudack/crew/blob/ios/docs/ios.md), protocol in
-[`docs/protocol.md`](https://github.com/mhudack/crew/blob/ios/docs/protocol.md).
+Watch your agents and answer them from your phone. It's in
+[`ios/`](ios): design in [`docs/ios.md`](docs/ios.md), protocol in
+[`docs/protocol.md`](docs/protocol.md).
 
 - [x] CrewKit: the protocol in Swift, tested against a real crewd and sshd
 - [x] First version of the app: agents, the terminal, quick keys, the
       message box, new agent, computers and the phone's key
 - [x] Builds in Xcode; on TestFlight (as Crew Harness) from GitHub Actions,
-      on every push to `ios` that touches the app
+      on every push to `master` that touches the app
 - [x] App icon
 - [ ] Peek: watch a terminal without resizing it
 - [ ] Select and copy text from a terminal
@@ -42,9 +41,9 @@ Steps, each useful on its own:
       supervisor: Gemini 4 Live, given a vocabulary of your agents' and
       computers' names. On a test recording made outdoors on AirPods it got
       30 of 32 names and terms right; without the vocabulary, about half.
-      Results and the test in [`research/voice`](https://github.com/mhudack/crew/tree/voice/research/voice),
+      Results and the test in [`research/voice`](research/voice),
       the design both apps follow in
-      [`share/voice/SPEC.md`](https://github.com/mhudack/crew/blob/voice/share/voice/SPEC.md).
+      [`share/voice/SPEC.md`](share/voice/SPEC.md).
 - [ ] **Read the prompts off the screen.** The agents' status reports say
       that one is waiting, and what it asks, but not the numbered choices
       of a permission prompt or a question. crewd reads them off the

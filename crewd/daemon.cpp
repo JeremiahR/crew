@@ -29,6 +29,9 @@ constexpr size_t backlogLimit = 1024 * 1024;
 // by one; past this it gets the whole screen again instead.
 constexpr size_t linesLimit = 1000;
 
+// The most often updates go out while a terminal keeps changing: a frame.
+constexpr long long frameMs = 16;
+
 #ifdef MSG_NOSIGNAL
 constexpr int sendFlags = MSG_NOSIGNAL;
 #else
@@ -84,7 +87,7 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
 
     // What changed is sent at most once a frame.
     m_frame.setSingleShot(true);
-    m_frame.setInterval(16);
+    m_frame.setInterval(frameMs);
     m_frame.setCallback([this] { flush(); });
 
     m_idle.setSingleShot(true);
@@ -495,8 +498,12 @@ void Daemon::touch(Terminal *terminal, const std::function<void(Watch &)> &chang
         change(it->second);
         any = true;
     }
-    if (any && !m_frame.active())
-        m_frame.start();
+    if (!any || m_frame.active())
+        return;
+    // A key's echo after a quiet spell goes out straight away; while output
+    // keeps coming, updates go at most once a frame.
+    const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(Loop::Clock::now() - m_flushed).count();
+    m_frame.start(since >= frameMs ? 0 : int(frameMs - since));
 }
 
 // Scrollback goes as a list of what happened to it, in order: a line pushed,
@@ -515,6 +522,7 @@ void Daemon::line(Terminal *terminal, const Value &what) {
 }
 
 void Daemon::flush() {
+    m_flushed = Loop::Clock::now();
     bool behind = false;
     for (const auto &c : m_clients) {
         Client *client = c.get();
@@ -562,8 +570,6 @@ void Daemon::flush() {
     }
     if (behind)
         m_frame.start(50);
-    else
-        m_frame.setInterval(16);
 }
 
 Terminal *Daemon::create(const std::string &agent, const std::string &directory, const std::string &name,

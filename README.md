@@ -1,18 +1,23 @@
-![Crew in the Cosmos Latte theme, with a Claude Code agent at work and three more](screenshot.png)
-
 # Crew
 
-A harness of harnesses. Run Claude Code, Antigravity and Codex in real terminals in a
-single window with persistence across sessions, support for remote computers over SSH, 
-good keyboard shortcuts and organization. Watch and answer your agents from
-your iPhone, too.
+**Your agents, everywhere.**
 
-_Coming soon_: shared state across machines and phones.
+Run Claude Code, Antigravity, and Codex side by side on your computer or on a
+remote machine over SSH. Close Crew and your agents keep working. Open it
+again and pick up right where you left off.
+
+Run your agents on an always-on server and they’ll keep working even when
+you close your laptop. Watch and answer them from your iPhone, too, or just
+talk to them.
+
+![Crew in the Cosmos Latte theme, with a Claude Code agent at work and three more](screenshot.png)
+
+_Coming soon_: shared state across computers and phones so you can check in
+and answer your agents from your iPhone.
 
 **iPhone app (beta).** It's on TestFlight: to be added as a tester,
-[get in touch](https://github.com/mhudack). Or build it yourself from the
-[`ios` branch](https://github.com/mhudack/crew/tree/ios/ios), whose
-[README](https://github.com/mhudack/crew/blob/ios/ios/README.md) has the steps.
+[get in touch](https://github.com/mhudack). Or build it yourself from
+[`ios/`](ios), whose [README](ios/README.md) has the steps.
 
 - **Every agent in the sidebar**: its name, its folder or the title the agent
   sets, and a dot for what it's doing. Amber, with a ring spreading from it,

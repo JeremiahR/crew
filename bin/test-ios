@@ -1,0 +1,32 @@
+#!/bin/sh
+# Builds CrewKit (ios/CrewKit) and runs its tests on Linux, in a Swift
+# container: against a real crewd, and over ssh to an sshd with crewd
+# installed in ~/.local/bin, as the window installs it. The iOS app itself
+# needs Xcode; see ios/README.md.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+engine=${CONTAINER_ENGINE:-podman}
+image=localhost/crew-swift
+
+if ! $engine image exists "$image" 2>/dev/null; then
+    printf 'FROM docker.io/library/swift:6.1-noble\nRUN apt-get update && apt-get install -y --no-install-recommends openssh-server && rm -rf /var/lib/apt/lists/*\n' |
+        $engine build -t "$image" -f - "$root/ios"
+fi
+
+[ -x "$root/dist/crewd-linux-x86_64" ] || "$root/bin/build-crewd"
+
+exec $engine run --rm -i \
+    -v "$root":/src:Z -v crew-swift-build:/build \
+    -w /src/ios/CrewKit "$image" sh -c '
+set -eu
+crewd=/src/dist/crewd-linux-$(uname -m)
+useradd -m -s /bin/sh crew
+install -D -m 755 "$crewd" /home/crew/.local/bin/crewd
+mkdir -p /home/crew/.ssh /run/sshd
+touch /home/crew/.ssh/authorized_keys
+chown -R crew:crew /home/crew
+ssh-keygen -A >/dev/null
+/usr/sbin/sshd -p 2222 -o StrictModes=no -o PasswordAuthentication=no -o ListenAddress=127.0.0.1
+export CREWD=$crewd CREW_SSH_TEST=crew@127.0.0.1:2222 CREW_SSH_AUTHORIZED_KEYS=/home/crew/.ssh/authorized_keys
+swift test --scratch-path /build "$@"
+' sh "$@"

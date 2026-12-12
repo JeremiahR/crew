@@ -1,0 +1,68 @@
+# The Xcode project, for XcodeGen: `xcodegen` here writes Crew.xcodeproj,
+# which is kept in git for Xcode Cloud. See README.md.
+name: Crew
+options:
+  bundleIdPrefix: com.hudack
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  CrewKit:
+    path: CrewKit
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    # Mike Hudack's personal team, which App Store Connect has Crew Harness
+    # (com.hudack.crew) under.
+    DEVELOPMENT_TEAM: WH58B733LW
+targets:
+  Crew:
+    type: application
+    platform: iOS
+    # A shared scheme, so xcodebuild can archive it (see
+    # .github/workflows/testflight.yml).
+    scheme: {}
+    sources:
+      - path: Crew
+      # The voice supervisor's system prompt, and the spec its tool
+      # declarations are read from, shared with the desktop app.
+      - path: ../share/voice/prompt.md
+        buildPhase: resources
+      - path: ../share/voice/SPEC.md
+        buildPhase: resources
+    # Keys the generated Info.plist can't take; merged with the
+    # INFOPLIST_KEY_ settings below.
+    info:
+      path: Crew/Info.plist
+      properties:
+        # From the build settings, so CI's build number counts (XcodeGen
+        # would otherwise write 1.0 and 1 here).
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # The voice supervisor keeps talking with the phone locked.
+        UIBackgroundModes: [audio]
+    dependencies:
+      - package: CrewKit
+        product: CrewKit
+      - package: CrewKit
+        product: CrewSSH
+    settings:
+      base:
+        # Change to a bundle id of yours before running on a phone.
+        PRODUCT_BUNDLE_IDENTIFIER: com.hudack.crew
+        PRODUCT_NAME: Crew
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Crew
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Crew listens while you talk to your agents by voice, and sends what you say to Gemini with your own API key."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Crew connects to your computers over ssh to show their agents."
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_PREVIEWS: YES
