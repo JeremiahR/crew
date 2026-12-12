@@ -1,0 +1,530 @@
+#include "voicetools.h"
+
+#include <QFile>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QTimer>
+
+#include <algorithm>
+#include <memory>
+
+#include "backend.h"
+#include "session.h"
+
+namespace voice {
+
+namespace {
+
+QString basename(const QString &folder) {
+    const QStringList parts = folder.split('/', Qt::SkipEmptyParts);
+    return parts.isEmpty() ? folder : parts.last();
+}
+
+QString withoutS(const QString &text) { return text.endsWith('s') ? text.chopped(1) : text; }
+
+int distance(const QString &a, const QString &b) {
+    QVector<int> previous(b.size() + 1), row(b.size() + 1);
+    for (int j = 0; j <= b.size(); ++j)
+        previous[j] = j;
+    for (int i = 1; i <= a.size(); ++i) {
+        row[0] = i;
+        for (int j = 1; j <= b.size(); ++j)
+            row[j] = std::min({previous[j] + 1, row[j - 1] + 1, previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
+        std::swap(previous, row);
+    }
+    return previous[b.size()];
+}
+
+// Steps 3 to 5 of SPEC.md's matching, among some of the agents.
+QList<int> byName(const QString &spoken, const QList<Agent> &agents, const QList<int> &among) {
+    const QString wanted = normalize(spoken);
+    if (wanted.isEmpty())
+        return {};
+    const auto names = [&](int i) { return QStringList{normalize(agents[i].name), normalize(basename(agents[i].folder))}; };
+    const QList<std::function<bool(const QString &)>> steps{
+        [&](const QString &name) { return name == wanted; },
+        [&](const QString &name) { return withoutS(name) == withoutS(wanted); },
+        [&](const QString &name) { return distance(name, wanted) <= (wanted.size() >= 5 ? 2 : 1); },
+    };
+    for (const auto &step : steps) {
+        QList<int> hits;
+        for (int i : among) {
+            const QStringList candidates = names(i);
+            if (std::any_of(candidates.begin(), candidates.end(), step))
+                hits << i;
+        }
+        if (!hits.isEmpty())
+            return hits;
+    }
+    return {};
+}
+
+} // namespace
+
+QString normalize(const QString &spoken) {
+    QString text = spoken.trimmed().toLower();
+    if (text.startsWith(QLatin1String("the ")))
+        text = text.mid(4);
+    if (text.endsWith(QLatin1String(" agent")))
+        text.chop(6);
+    static const QRegularExpression separators(QStringLiteral("[\\s\\-_.]"));
+    return text.remove(separators);
+}
+
+QList<int> match(const QString &spoken, const QList<Agent> &agents) {
+    QList<int> all;
+    for (int i = 0; i < agents.size(); ++i)
+        all << i;
+
+    QList<int> hits;
+    for (int i : all)
+        if (agents[i].id == spoken.trimmed())
+            hits << i;
+    if (!hits.isEmpty())
+        return hits;
+
+    static const QRegularExpression onComputer(QStringLiteral("^(.+?)(?:@|\\s+on\\s+)(.+)$"),
+                                               QRegularExpression::CaseInsensitiveOption);
+    if (const auto parts = onComputer.match(spoken.trimmed()); parts.hasMatch()) {
+        const QString computer = normalize(parts.captured(2));
+        QList<int> there;
+        for (int i : all)
+            if (normalize(agents[i].computer) == computer)
+                there << i;
+        hits = byName(parts.captured(1), agents, there);
+        if (!hits.isEmpty())
+            return hits;
+    }
+    return byName(spoken, agents, all);
+}
+
+bool destructive(const QString &text) {
+    static const QList<QRegularExpression> patterns = [] {
+        QList<QRegularExpression> list;
+        for (const char *pattern : {
+                 R"(\brm\s+(?:\S+\s+)*?--?[a-z]*[rf])",
+                 R"(\bpush\b.*?\s(?:--force|-f\b))",
+                 R"(\breset\s+(?:\S+\s+)*?--hard)",
+                 R"(\bclean\s+(?:\S+\s+)*?-[a-z]*f)",
+                 R"(\bbranch\s+(?:\S+\s+)*?-D\b)",
+                 R"(\bdrop\s+(?:table|database|schema)\b)",
+                 R"(\b(?:kubectl|terraform|tofu|helm|pulumi)\b.*\b(?:delete|destroy)\b)",
+                 R"(\bdelete\s+from\b)",
+                 R"(\btruncate\s+(?:table\s+)?\w)",
+                 R"(^\W*(?:\w+\(\s*)?(?:delete|destroy|truncate)\b)",
+                 R"(\boverwrit)",
+                 R"(\b(?:npm|cargo|yarn|pnpm)\s+publish\b)",
+                 R"(\btwine\s+upload\b)",
+             })
+            list << QRegularExpression(QString::fromLatin1(pattern), QRegularExpression::CaseInsensitiveOption);
+        return list;
+    }();
+    return std::any_of(patterns.begin(), patterns.end(),
+                       [&](const QRegularExpression &pattern) { return pattern.match(text).hasMatch(); });
+}
+
+QJsonArray declarations() {
+    // SPEC.md is the one place they're written; the iPhone app reads the same.
+    QFile spec(QStringLiteral(":/voice/SPEC.md"));
+    if (!spec.open(QIODevice::ReadOnly))
+        return {};
+    static const QRegularExpression block(QStringLiteral("Declarations, given.*?```json\\n(.*?)```"),
+                                          QRegularExpression::DotMatchesEverythingOption);
+    const auto found = block.match(QString::fromUtf8(spec.readAll()));
+    return QJsonDocument::fromJson(found.captured(1).toUtf8()).array();
+}
+
+QString instruction(const QList<Agent> &agents) {
+    QFile file(QStringLiteral(":/voice/prompt.md"));
+    QString prompt = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).trimmed() : QString();
+    QStringList roster;
+    for (const Agent &agent : agents) {
+        QString line = QStringLiteral("%1 (%2, %3, on %4): %5")
+                           .arg(agent.name, agent.agent, agent.folder, agent.computer, agent.state);
+        if (!agent.question.isEmpty())
+            line += QStringLiteral(": \"%1\"").arg(agent.question);
+        if (agent.focused)
+            line += QStringLiteral(" (on screen)");
+        roster << line;
+    }
+    return prompt + "\n\n"
+        + (roster.isEmpty() ? QStringLiteral("There are no agents right now.")
+                            : QStringLiteral("Agents right now: ") + roster.join(QStringLiteral("; ")));
+}
+
+QStringList vocabulary(const QList<Agent> &agents) {
+    QStringList words{QStringLiteral("crew")};
+    for (const Agent &agent : agents)
+        for (const QString &word : {agent.name, basename(agent.folder), agent.computer})
+            if (!word.isEmpty() && !words.contains(word, Qt::CaseInsensitive))
+                words << word;
+    return words.mid(0, 100);
+}
+
+QString stateOf(const Session *session) {
+    if (!session->reachable())
+        return QStringLiteral("unreachable");
+    if (!session->started())
+        return QStringLiteral("not started");
+    if (!session->running())
+        return QStringLiteral("exited");
+    const QString phase = session->phase(), activity = session->activity();
+    if (phase == "blocked" || activity == "blocked")
+        return QStringLiteral("needs you");
+    if (phase == "working" || activity == "working")
+        return QStringLiteral("working");
+    if (phase == "unread" || activity == "done")
+        return QStringLiteral("done");
+    return QStringLiteral("idle");
+}
+
+} // namespace voice
+
+// The window's agents.
+
+BackendAgents::BackendAgents(Backend *backend, QObject *parent) : VoiceAgents(parent), m_backend(backend) {
+    connect(backend, &Backend::sessionsChanged, this, &BackendAgents::watch);
+    connect(backend, &Backend::sessionsChanged, this, &VoiceAgents::changed);
+    connect(backend, &Backend::currentChanged, this, &VoiceAgents::changed);
+    connect(backend, &Backend::blocked, this, [this](QObject *object) {
+        if (auto *session = qobject_cast<Session *>(object))
+            m_asked[session->id()] = ++m_askCount;
+    });
+    watch();
+}
+
+void BackendAgents::watch() {
+    for (QObject *object : m_backend->sessions()) {
+        auto *session = static_cast<Session *>(object);
+        connect(session, &Session::phaseChanged, this, &VoiceAgents::changed, Qt::UniqueConnection);
+        connect(session, &Session::activityChanged, this, &VoiceAgents::changed, Qt::UniqueConnection);
+        connect(session, &Session::nameChanged, this, &VoiceAgents::changed, Qt::UniqueConnection);
+        connect(session, &Session::metaChanged, this, &VoiceAgents::changed, Qt::UniqueConnection);
+    }
+}
+
+QList<voice::Agent> BackendAgents::agents() const {
+    QList<voice::Agent> list;
+    const QList<QObject *> sessions = m_backend->sessions();
+    for (int i = 0; i < sessions.size(); ++i) {
+        const auto *session = static_cast<Session *>(sessions[i]);
+        voice::Agent agent;
+        agent.id = session->id();
+        agent.name = session->name();
+        agent.agent = session->agentName();
+        agent.folder = session->displayDirectory();
+        agent.computer = session->host() ? session->host()->name() : QString();
+        agent.state = voice::stateOf(session);
+        if (agent.state == "needs you") {
+            agent.question = session->message();
+            if (agent.question.isEmpty())
+                agent.question = session->kind() == "permission" ? QStringLiteral("permission to go on")
+                    : session->kind() == "auth"                  ? QStringLiteral("signing in")
+                                                                 : QStringLiteral("an answer");
+        }
+        agent.focused = i == m_backend->current();
+        list << agent;
+    }
+    return list;
+}
+
+Session *BackendAgents::find(const QString &id) const {
+    for (QObject *object : m_backend->sessions())
+        if (auto *session = static_cast<Session *>(object); session->id() == id)
+            return session;
+    return nullptr;
+}
+
+void BackendAgents::screen(const QString &id, std::function<void(const QStringList &)> done) {
+    Session *session = find(id);
+    if (!session) {
+        done({});
+        return;
+    }
+    const auto rows = [guard = QPointer<Session>(session)] {
+        QStringList lines;
+        if (!guard || !guard->hasScreen())
+            return lines;
+        const int top = guard->scrollbackLines();
+        for (int row = 0; row < guard->rows(); ++row)
+            lines << guard->text(top + row, 0, top + row, guard->cols() - 1);
+        return lines;
+    };
+    // An agent the window hasn't shown has no copy of its screen yet: watch
+    // it, at the size the window shows agents, as showing it would. One that
+    // hasn't started stays that way.
+    if (session->hasScreen() || !session->started() || !session->running() || !session->reachable()) {
+        done(rows());
+        return;
+    }
+    auto *shown = qobject_cast<Session *>(m_backend->currentSession());
+    const bool sized = shown && shown->hasScreen();
+    session->attach(sized ? shown->rows() : 40, sized ? shown->cols() : 120);
+    auto *waiting = new QObject(this);
+    auto finish = [waiting, rows, done] {
+        done(rows());
+        waiting->deleteLater();
+    };
+    auto fired = std::make_shared<bool>(false);
+    const auto once = [fired, finish] {
+        if (!*fired) {
+            *fired = true;
+            finish();
+        }
+    };
+    connect(session, &Session::damaged, waiting, once);
+    QTimer::singleShot(2000, waiting, once);
+}
+
+void BackendAgents::say(const QString &id, const QString &text) {
+    Session *session = find(id);
+    if (!session)
+        return;
+    session->paste(text);
+    // Enter on its own, a moment later, so the agent sees the paste end
+    // before it's submitted.
+    QTimer::singleShot(100, session, [session] { session->key(VTERM_KEY_ENTER, VTERM_MOD_NONE); });
+}
+
+void BackendAgents::press(const QString &id, const QByteArray &keys) {
+    if (Session *session = find(id))
+        session->writeRaw(keys);
+}
+
+void BackendAgents::focus(const QString &id) {
+    if (Session *session = find(id))
+        m_backend->setCurrent(int(m_backend->sessions().indexOf(session)));
+}
+
+QString BackendAgents::lastAsked() const {
+    QString best;
+    qint64 latest = -1;
+    for (const voice::Agent &agent : agents())
+        if (agent.state == "needs you" && m_asked.value(agent.id, 0) > latest) {
+            latest = m_asked.value(agent.id, 0);
+            best = agent.id;
+        }
+    return best;
+}
+
+// The tools.
+
+VoiceTools::VoiceTools(VoiceAgents *agents, QObject *parent) : QObject(parent), m_agents(agents) {}
+
+int VoiceTools::resolve(const QString &spoken, const QList<voice::Agent> &agents, QJsonObject *problem) const {
+    const QList<int> hits = voice::match(spoken, agents);
+    if (hits.size() == 1)
+        return hits.first();
+    if (hits.isEmpty()) {
+        QJsonArray names;
+        for (const voice::Agent &agent : agents)
+            names.append(agent.name);
+        *problem = {{"error", QStringLiteral("no agent called %1").arg(spoken)}, {"agents", names}};
+    } else {
+        QJsonArray candidates;
+        for (int i : hits)
+            candidates.append(QStringLiteral("%1 on %2").arg(agents[i].name, agents[i].computer));
+        *problem = {{"error", QStringLiteral("which one?")}, {"candidates", candidates}};
+    }
+    return -1;
+}
+
+void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &done) {
+    if (name == "list_agents") {
+        QJsonArray list;
+        for (const voice::Agent &agent : m_agents->agents()) {
+            QJsonObject entry{{"name", agent.name},         {"agent", agent.agent}, {"folder", agent.folder},
+                              {"computer", agent.computer}, {"state", agent.state}, {"focused", agent.focused}};
+            if (!agent.question.isEmpty())
+                entry.insert("question", agent.question);
+            list.append(entry);
+        }
+        done({{"agents", list}}, tr("listed the agents"));
+    } else if (name == "read") {
+        read(args, done);
+    } else if (name == "say") {
+        say(args, done);
+    } else if (name == "answer") {
+        answer(args, done);
+    } else if (name == "focus") {
+        const QList<voice::Agent> agents = m_agents->agents();
+        QJsonObject problem;
+        const int index = resolve(args.value("agent").toString(), agents, &problem);
+        if (index < 0) {
+            done(problem, {});
+            return;
+        }
+        m_agents->focus(agents[index].id);
+        done({{"ok", true}}, tr("showed %1").arg(agents[index].name));
+    } else {
+        done({{"error", QStringLiteral("no tool called %1").arg(name)}}, {});
+    }
+}
+
+void VoiceTools::read(const QJsonObject &args, const Done &done) {
+    const QList<voice::Agent> agents = m_agents->agents();
+    QJsonObject problem;
+    const int index = resolve(args.value("agent").toString(), agents, &problem);
+    if (index < 0) {
+        done(problem, {});
+        return;
+    }
+    const voice::Agent agent = agents[index];
+    const int lines = qBound(1, args.value("lines").toInt(40), 120);
+    m_agents->screen(agent.id, [agent, lines, done](const QStringList &rows) {
+        QStringList kept;
+        for (const QString &row : rows) {
+            QString line = row;
+            while (!line.isEmpty() && line.back().isSpace())
+                line.chop(1);
+            if (!line.trimmed().isEmpty())
+                kept << line;
+        }
+        QJsonObject response{{"name", agent.name}, {"state", agent.state},
+                             {"screen", kept.mid(qMax(0, int(kept.size()) - lines)).join('\n')}};
+        if (!agent.question.isEmpty())
+            response.insert("question", agent.question);
+        done(response, tr("read %1").arg(agent.name));
+    });
+}
+
+void VoiceTools::say(const QJsonObject &args, const Done &done) {
+    const QList<voice::Agent> agents = m_agents->agents();
+    QJsonObject problem;
+    const int index = resolve(args.value("agent").toString(), agents, &problem);
+    if (index < 0) {
+        done(problem, {});
+        return;
+    }
+    const voice::Agent &agent = agents[index];
+    const QString text = args.value("text").toString().trimmed();
+    if (text.isEmpty()) {
+        done({{"error", QStringLiteral("nothing to say")}}, {});
+        return;
+    }
+    if (voice::destructive(text) && !args.value("confirmed").toBool()) {
+        const QString readback = QStringLiteral("Tell %1: %2").arg(agent.name, text);
+        done({{"needs_confirmation", true}, {"readback", readback}}, tr("asked to confirm: %1").arg(readback));
+        return;
+    }
+    m_agents->say(agent.id, text);
+    m_actedOn = agent.id;
+    emit acted(agent.id);
+    done({{"ok", true}}, tr("sent %1: %2").arg(agent.name, text));
+}
+
+void VoiceTools::answer(const QJsonObject &args, const Done &done) {
+    const QList<voice::Agent> agents = m_agents->agents();
+    int index = -1;
+    if (const QString spoken = args.value("agent").toString(); !spoken.trimmed().isEmpty()) {
+        QJsonObject problem;
+        index = resolve(spoken, agents, &problem);
+        if (index < 0) {
+            done(problem, {});
+            return;
+        }
+    } else {
+        QString id = m_agents->lastAsked();
+        for (int i = 0; i < agents.size() && index < 0; ++i)
+            if (id.isEmpty() ? agents[i].state == "needs you" : agents[i].id == id)
+                index = i;
+    }
+    if (index < 0 || agents[index].state != "needs you") {
+        done({{"error", QStringLiteral("nothing is waiting for an answer")}}, {});
+        return;
+    }
+    const voice::Agent agent = agents[index];
+    const QString choice = args.value("choice").toString().trimmed().toLower();
+    const bool confirmed = args.value("confirmed").toBool();
+    QPointer<VoiceTools> guard(this);
+    m_agents->screen(agent.id, [this, guard, agent, choice, confirmed, done](const QStringList &rows) {
+        if (!guard)
+            return;
+        QStringList bottom;
+        for (const QString &row : rows)
+            if (!row.trimmed().isEmpty())
+                bottom << row;
+        bottom = bottom.mid(qMax(0, int(bottom.size()) - 12));
+        // What's asked: the agent's own words, or the end of its screen.
+        const QString asked = agent.question + '\n' + bottom.join('\n');
+        static const QRegularExpression yesNo(QStringLiteral(R"([(\[]\s*y(?:es)?\s*/\s*n(?:o)?\s*[)\]]|\by/n\b)"),
+                                              QRegularExpression::CaseInsensitiveOption);
+        const bool isYesNo = yesNo.match(asked).hasMatch();
+
+        QByteArray keys;
+        if (choice.size() == 1 && choice[0] >= '1' && choice[0] <= '9')
+            keys = choice.toLatin1();
+        else if (choice == "yes" || choice == "y")
+            keys = isYesNo ? "y" : "1";
+        else if (choice == "no" || choice == "n")
+            keys = isYesNo ? "n" : "\x1b";
+        else if (choice == "enter")
+            keys = "\r";
+        else if (choice == "esc" || choice == "escape")
+            keys = "\x1b";
+        if (keys.isEmpty()) {
+            done({{"error", QStringLiteral("choice is 1-9, yes, no, enter or esc")}}, {});
+            return;
+        }
+        // Saying no or backing out is never the dangerous part.
+        const bool declining = keys == "n" || keys == "\x1b";
+        if (!declining && !confirmed && voice::destructive(agent.question.isEmpty() ? bottom.join('\n') : agent.question)) {
+            QString what = agent.question.isEmpty() ? bottom.value(bottom.size() - 1) : agent.question;
+            static const QRegularExpression allowBash(QStringLiteral(R"(^Allow\s+Bash\((.*)\)\??$)"));
+            if (const auto bash = allowBash.match(what); bash.hasMatch())
+                what = QStringLiteral("run ") + bash.captured(1);
+            else if (what.startsWith(QLatin1String("Allow ")))
+                what = what.mid(6);
+            const QString readback = QStringLiteral("%1 wants to %2").arg(agent.name, what);
+            done({{"needs_confirmation", true}, {"readback", readback}}, tr("asked to confirm: %1").arg(readback));
+            return;
+        }
+        m_agents->press(agent.id, keys);
+        m_actedOn = agent.id;
+        emit acted(agent.id);
+        done({{"ok", true}}, tr("answered %1: %2").arg(agent.name, choice));
+    });
+}
+
+// Announcements.
+
+void VoiceAnnouncer::update(const QList<voice::Agent> &agents, qint64 now) {
+    for (const voice::Agent &agent : agents) {
+        const QString was = m_states.value(agent.id);
+        m_states.insert(agent.id, agent.state);
+        // Answered on screen before the supervisor got to say it.
+        if (agent.state != "needs you")
+            m_queue.removeIf([&](const Line &line) { return line.id == agent.id && line.needsYou; });
+        if (!m_seen || was == agent.state)
+            continue;
+        const bool needsYou = agent.state == "needs you";
+        const bool done = was == "working" && agent.state == "done";
+        if (!needsYou && !done)
+            continue;
+        // The person knows: their own instruction to it just did this.
+        if (agent.id == m_actedId && now - m_actedAt < 3000)
+            continue;
+        m_queue.removeIf([&](const Line &line) { return line.id == agent.id; });
+        const QString text = needsYou ? (agent.question.isEmpty()
+                                             ? QStringLiteral("[crew] %1 needs you").arg(agent.name)
+                                             : QStringLiteral("[crew] %1 needs you: %2").arg(agent.name, agent.question))
+                                      : QStringLiteral("[crew] %1 is done").arg(agent.name);
+        m_queue << Line{agent.id, text, needsYou};
+    }
+    m_seen = true;
+}
+
+void VoiceAnnouncer::acted(const QString &id, qint64 now) {
+    m_actedId = id;
+    m_actedAt = now;
+}
+
+QString VoiceAnnouncer::take() {
+    std::stable_sort(m_queue.begin(), m_queue.end(),
+                     [](const Line &a, const Line &b) { return a.needsYou && !b.needsYou; });
+    QStringList lines;
+    for (const Line &line : std::as_const(m_queue))
+        lines << line.text;
+    m_queue.clear();
+    return lines.join('\n');
+}

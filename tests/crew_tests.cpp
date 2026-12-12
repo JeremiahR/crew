@@ -26,6 +26,7 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+#include "voicetools.h"
 
 namespace {
 
@@ -237,6 +238,30 @@ QString fakeSsh(const QString &folder, const QString &body = {}) {
 void stopCrewd(const QString &socket) {
     QProcess::execute(CREWD_PROGRAM, {"--stop", "--socket", socket});
 }
+
+// Agents for the voice supervisor's tools, which note what's done to them.
+struct FakeAgents : VoiceAgents {
+    QList<voice::Agent> list;
+    QHash<QString, QStringList> screens;
+    QString asked;
+    QStringList log;
+    // Screens that come a moment later, as an agent not yet shown has.
+    bool later = false;
+
+    QList<voice::Agent> agents() const override { return list; }
+    void screen(const QString &id, std::function<void(const QStringList &)> done) override {
+        if (later)
+            QTimer::singleShot(20, this, [this, id, done] { done(screens.value(id)); });
+        else
+            done(screens.value(id));
+    }
+    void say(const QString &id, const QString &text) override { log << "say " + id + " " + text; }
+    void press(const QString &id, const QByteArray &keys) override {
+        log << "press " + id + " " + QString::fromLatin1(keys).replace("\x1b", "<esc>").replace("\r", "<cr>");
+    }
+    void focus(const QString &id) override { log << "focus " + id; }
+    QString lastAsked() const override { return asked; }
+};
 
 } // namespace
 
@@ -1281,6 +1306,229 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
+    // The voice supervisor. share/voice/cases.json is shared with the
+    // iPhone app: both must pass every case.
+    void voiceMatchesNamesAndSpotsDangerAsTheSharedCasesSay() {
+        QFile file(CREW_SOURCE_DIR "/share/voice/cases.json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QJsonObject cases = QJsonDocument::fromJson(file.readAll()).object();
+        QList<voice::Agent> agents;
+        for (const QJsonValue &value : cases.value("agents").toArray()) {
+            const QJsonObject a = value.toObject();
+            voice::Agent agent;
+            agent.id = a.value("id").toString();
+            agent.name = a.value("name").toString();
+            agent.folder = a.value("folder").toString();
+            agent.computer = a.value("computer").toString();
+            agents << agent;
+        }
+        QVERIFY(!agents.isEmpty());
+        QStringList problems;
+        for (const QJsonValue &value : cases.value("match").toArray()) {
+            const QJsonArray pair = value.toArray();
+            const QString spoken = pair.at(0).toString();
+            const QList<int> hits = voice::match(spoken, agents);
+            const QString got = hits.isEmpty() ? QStringLiteral("null")
+                : hits.size() > 1             ? QStringLiteral("ambiguous")
+                                              : agents[hits.first()].id;
+            const QString want = pair.at(1).isNull() ? QStringLiteral("null") : pair.at(1).toString();
+            if (got != want)
+                problems << QStringLiteral("match \"%1\": %2, not %3").arg(spoken, got, want);
+        }
+        const QJsonArray destructive = cases.value("destructive").toArray();
+        QVERIFY(!destructive.isEmpty());
+        for (const QJsonValue &value : destructive) {
+            const QJsonArray pair = value.toArray();
+            if (voice::destructive(pair.at(0).toString()) != pair.at(1).toBool())
+                problems << QStringLiteral("destructive \"%1\": should be %2")
+                                .arg(pair.at(0).toString(), pair.at(1).toBool() ? "true" : "false");
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void voiceSetupComesFromTheSharedFiles() {
+        const QJsonArray declarations = voice::declarations();
+        QStringList names;
+        for (const QJsonValue &value : declarations) {
+            names << value.toObject().value("name").toString();
+            QCOMPARE(value.toObject().value("behavior").toString(), QString("NON_BLOCKING"));
+        }
+        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus"}));
+
+        voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true};
+        voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "needs you", "Allow Bash(rm -rf build)?", false};
+        const QString instruction = voice::instruction({crew, auneme});
+        QVERIFY(instruction.startsWith("You are Crew's voice supervisor."));
+        QVERIFY(instruction.contains("Agents right now: crew (Claude Code, ~/Work/crew, on omarchy): working"));
+        QVERIFY(instruction.contains("auneme (Codex, ~/Work/auneme, on omarchy): needs you: \"Allow Bash(rm -rf build)?\""));
+        QCOMPARE(voice::vocabulary({crew, auneme}), QStringList({"crew", "omarchy", "auneme"}));
+    }
+
+    void voiceToolsActOnTheAgents() {
+        FakeAgents agents;
+        agents.list = {{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true},
+                       {"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "needs you", "Allow Bash(rm -rf build)?", false},
+                       {"a3", "dotfiles", "Claude Code", "~/dotfiles", "omarchy", "needs you", "Edit .zshrc?", false},
+                       {"a5", "monorepo", "Codex", "~/src/monorepo", "omarchy", "idle", {}, false},
+                       {"a6", "monorepo", "Codex", "~/src/monorepo", "devbox", "idle", {}, false}};
+        agents.screens["a1"] = QStringList{"one", "", "two   ", "   ", "three"};
+        agents.screens["a3"] = QStringList{"Do you want to make this edit?", "❯ 1. Yes", "  2. No"};
+        agents.asked = "a3";
+        VoiceTools tools(&agents);
+        QJsonObject response;
+        QString action;
+        const auto call = [&](const QString &name, const QJsonObject &args) {
+            response = {};
+            action.clear();
+            tools.call(name, args, [&](const QJsonObject &r, const QString &a) {
+                response = r;
+                action = a;
+            });
+            return response;
+        };
+
+        const QJsonArray list = call("list_agents", {}).value("agents").toArray();
+        QCOMPARE(list.size(), 5);
+        QCOMPARE(list[1].toObject().value("question").toString(), QString("Allow Bash(rm -rf build)?"));
+        QVERIFY(list[0].toObject().value("focused").toBool());
+        QVERIFY(!list[0].toObject().contains("question"));
+
+        QCOMPARE(call("read", {{"agent", "Crew"}, {"lines", 2}}).value("screen").toString(), QString("two\nthree"));
+        QCOMPARE(response.value("state").toString(), QString("working"));
+        QCOMPARE(action, QString("read crew"));
+        QCOMPARE(call("read", {{"agent", "crew"}}).value("screen").toString(), QString("one\ntwo\nthree"));
+
+        // Who, when it can't tell.
+        QCOMPARE(call("focus", {{"agent", "kubernetes"}}).value("error").toString(), QString("no agent called kubernetes"));
+        QCOMPARE(response.value("agents").toArray().size(), 5);
+        QCOMPARE(call("focus", {{"agent", "monorepo"}}).value("error").toString(), QString("which one?"));
+        QCOMPARE(response.value("candidates").toArray(), QJsonArray({"monorepo on omarchy", "monorepo on devbox"}));
+        QVERIFY(agents.log.isEmpty());
+        QVERIFY(call("focus", {{"agent", "monorepo on devbox"}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("focus a6"));
+
+        // Instructions go as typed; destructive ones need a yes first.
+        QVERIFY(call("say", {{"agent", "the crew agent"}, {"text", "run the tests"}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("say a1 run the tests"));
+        QCOMPARE(action, QString("sent crew: run the tests"));
+        QCOMPARE(tools.lastActedOn(), QString("a1"));
+        QVERIFY(call("say", {{"agent", "crew"}, {"text", "git push --force"}}).value("needs_confirmation").toBool());
+        QVERIFY(response.value("readback").toString().contains("git push --force"));
+        QVERIFY(agents.log.isEmpty());
+        QVERIFY(call("say", {{"agent", "crew"}, {"text", "git push --force"}, {"confirmed", true}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("say a1 git push --force"));
+
+        // An answer goes to the one that asked last, as a menu's number.
+        QVERIFY(call("answer", {{"choice", "yes"}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("press a3 1"));
+        QCOMPARE(action, QString("answered dotfiles: yes"));
+        QVERIFY(call("answer", {{"choice", "no"}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("press a3 <esc>"));
+        QVERIFY(call("answer", {{"choice", "2"}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("press a3 2"));
+        // A yes/no prompt gets y or n.
+        agents.screens["a3"] = QStringList{"Overwrite? (y/n)"};
+        agents.list[2].question.clear();
+        QVERIFY(call("answer", {{"choice", "no"}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("press a3 n"));
+        // ... but that one overwrites, so yes is read back first.
+        QVERIFY(call("answer", {{"choice", "yes"}}).value("needs_confirmation").toBool());
+        QVERIFY(agents.log.isEmpty());
+        QVERIFY(call("answer", {{"choice", "y"}, {"confirmed", true}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("press a3 y"));
+
+        // A dangerous permission, read back as what it'll do.
+        QVERIFY(call("answer", {{"agent", "auneme"}, {"choice", "1"}}).value("needs_confirmation").toBool());
+        QCOMPARE(response.value("readback").toString(), QString("auneme wants to run rm -rf build"));
+        QVERIFY(agents.log.isEmpty());
+        QVERIFY(call("answer", {{"agent", "auneme"}, {"choice", "1"}, {"confirmed", true}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("press a2 1"));
+        QVERIFY(call("answer", {{"agent", "auneme"}, {"choice", "enter"}, {"confirmed", true}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("press a2 <cr>"));
+
+        // Nothing waiting.
+        QCOMPARE(call("answer", {{"agent", "crew"}, {"choice", "yes"}}).value("error").toString(),
+                 QString("nothing is waiting for an answer"));
+        agents.asked.clear();
+        agents.list[1].state = agents.list[2].state = "working";
+        QCOMPARE(call("answer", {{"choice", "yes"}}).value("error").toString(), QString("nothing is waiting for an answer"));
+        QVERIFY(agents.log.isEmpty());
+    }
+
+    void voiceAnnouncesWhoNeedsYouFirst() {
+        VoiceAnnouncer announcer;
+        voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, false};
+        voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "needs you", "Allow it?", false};
+        // What's already so when it starts isn't news.
+        announcer.update({crew, auneme}, 0);
+        QVERIFY(!announcer.pending());
+
+        crew.state = "done";
+        auneme.state = "working";
+        announcer.update({crew, auneme}, 100);
+        auneme.state = "needs you";
+        auneme.question = "Allow Bash(rm -rf build)?";
+        announcer.update({crew, auneme}, 200);
+        // Repeats collapse.
+        auneme.state = "working";
+        announcer.update({crew, auneme}, 300);
+        auneme.state = "needs you";
+        announcer.update({crew, auneme}, 400);
+        QCOMPARE(announcer.take(), QString("[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done"));
+        QVERIFY(!announcer.pending());
+
+        // Answered on screen before it was said: dropped.
+        auneme.state = "working";
+        announcer.update({crew, auneme}, 500);
+        auneme.state = "needs you";
+        announcer.update({crew, auneme}, 600);
+        auneme.state = "working";
+        announcer.update({crew, auneme}, 700);
+        QVERIFY(!announcer.pending());
+
+        // What the person's own instruction just caused, they know.
+        crew.state = "working";
+        announcer.update({crew, auneme}, 800);
+        announcer.acted("a1", 1000);
+        crew.state = "done";
+        announcer.update({crew, auneme}, 2500);
+        QVERIFY(!announcer.pending());
+        crew.state = "working";
+        announcer.update({crew, auneme}, 3000);
+        crew.state = "done";
+        announcer.update({crew, auneme}, 5000);
+        QCOMPARE(announcer.take(), QString("[crew] crew is done"));
+    }
+
+    void voiceToolsReachRealAgents() {
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'ready\\n'; cat"}}});
+        QTemporaryDir dir;
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(*rig.backend, "local", "claude", dir.path(), "echoer"), QString());
+        QTRY_COMPARE(rig.backend->sessions().size(), 1);
+        Session *session = rig.backend->session(0);
+        BackendAgents agents(rig.backend.get());
+        QCOMPARE(agents.agents().first().name, QString("echoer"));
+        QCOMPARE(agents.agents().first().state, QString("not started"));
+        // It isn't started for a read.
+        QStringList rows{"unset"};
+        agents.screen(session->id(), [&](const QStringList &r) { rows = r; });
+        QVERIFY(rows.isEmpty());
+        QVERIFY(!session->started());
+
+        session->attach(10, 40);
+        QTRY_VERIFY(session->running());
+        QTRY_VERIFY(screen(session).contains("ready"));
+        agents.say(session->id(), "hello there");
+        // cat echoes what the terminal echoed: twice, once Enter has gone.
+        QTRY_COMPARE(screen(session).count("hello there"), 2);
+        rows.clear();
+        agents.screen(session->id(), [&](const QStringList &r) { rows = r; });
+        QTRY_VERIFY(rows.contains("hello there"));
+        agents.press(session->id(), "x\r");
+        QTRY_VERIFY(screen(session).contains("\nx\nx"));
+    }
+
     void windowStartsAnAgentAndShowsIt() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
@@ -1291,7 +1539,6 @@ private slots:
                  {"agy", {"/bin/sh", "-c", "printf 'agy here\\n'; cat"}}});
         Backend &backend = *rig.backend;
         QTRY_VERIFY(rig.local()->connected());
-
         QQmlApplicationEngine engine;
         QStringList warnings;
         connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {

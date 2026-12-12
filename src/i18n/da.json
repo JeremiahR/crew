@@ -111,8 +111,14 @@
   "Update crewd": "Opdater crewd",
   "Waiting for you": "Venter på dig",
   "Waits for you: a permission, a question, or signing in": "Venter på dig: en tilladelse, et spørgsmål eller et login",
+  "answered %1: %2": "svarede %1: %2",
+  "asked to confirm: %1": "bad om bekræftelse: %1",
   "crewd answered with something Crew can't read.": "crewd svarede med noget, Crew ikke kan læse.",
   "crewd isn't installed on %1.": "crewd er ikke installeret på %1.",
   "crewd stopped.": "crewd stoppede.",
-  "crewd there is a different version from this window's. Updating it stops the agents running there.": "crewd der er en anden version end dette vindues. Når den opdateres, stopper de agenter, der kører der."
+  "crewd there is a different version from this window's. Updating it stops the agents running there.": "crewd der er en anden version end dette vindues. Når den opdateres, stopper de agenter, der kører der.",
+  "listed the agents": "så listen over agenter",
+  "read %1": "læste %1",
+  "sent %1: %2": "sendte til %1: %2",
+  "showed %1": "viste %1"
 }

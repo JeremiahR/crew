@@ -111,8 +111,14 @@
   "Update crewd": "Update crewd",
   "Waiting for you": "Waiting for you",
   "Waits for you: a permission, a question, or signing in": "Waits for you: a permission, a question, or signing in",
+  "answered %1: %2": "answered %1: %2",
+  "asked to confirm: %1": "asked to confirm: %1",
   "crewd answered with something Crew can't read.": "crewd answered with something Crew can't read.",
   "crewd isn't installed on %1.": "crewd isn't installed on %1.",
   "crewd stopped.": "crewd stopped.",
-  "crewd there is a different version from this window's. Updating it stops the agents running there.": "crewd there is a different version from this window's. Updating it stops the agents running there."
+  "crewd there is a different version from this window's. Updating it stops the agents running there.": "crewd there is a different version from this window's. Updating it stops the agents running there.",
+  "listed the agents": "listed the agents",
+  "read %1": "read %1",
+  "sent %1: %2": "sent %1: %2",
+  "showed %1": "showed %1"
 }
