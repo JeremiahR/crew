@@ -69,6 +69,9 @@ ApplicationWindow {
     readonly property bool showSidebar: sidebarVisible && width >= 640
     property bool helpVisible: false
     property bool confirmClose: false
+    // The voice transcript beside the terminal: it opens when voice comes on.
+    property bool transcriptOpen: false
+    readonly property bool showTranscript: transcriptOpen && width >= 900
     // Set once the decision to quit is made, so the close request that
     // quitting sends to the window is let through.
     property bool leaving: false
@@ -133,6 +136,17 @@ ApplicationWindow {
         function onBlocked() { if (!win.active) win.alert(0) }
     }
 
+    Connections {
+        target: voice
+        // Opens when voice comes on, or can't, not each time it reconnects.
+        property bool wasOn: false
+        function onStateChanged() {
+            if ((voice.on && !wasOn) || voice.state === "error")
+                win.transcriptOpen = true
+            wasOn = voice.on
+        }
+    }
+
     // Only keys no agent needs: Ctrl+Shift chords, Ctrl+PgUp/PgDn, Alt and a
     // digit, and function keys. Everything else is typed into the terminal.
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.quit() }
@@ -169,6 +183,8 @@ ApplicationWindow {
         onActivated: terminal.paste()
     }
     Shortcut { sequence: "Ctrl+\\"; onActivated: win.toggleSidebar() }
+    // Cmd+Shift+Space on macOS, where Qt's Ctrl is Cmd.
+    Shortcut { sequence: "Ctrl+Shift+Space"; onActivated: voice.toggle() }
     Shortcut { sequences: ["Ctrl+=", "Ctrl++"]; onActivated: backend.fontSize = backend.fontSize + 1 }
     Shortcut { sequence: "Ctrl+-"; onActivated: backend.fontSize = backend.fontSize - 1 }
     Shortcut { sequence: "Ctrl+0"; onActivated: backend.fontSize = 14 }
@@ -382,6 +398,13 @@ ApplicationWindow {
                         }
                     }
                 }
+            }
+
+            Transcript {
+                visible: win.showTranscript
+                Layout.preferredWidth: 300
+                Layout.fillHeight: true
+                onClosed: { win.transcriptOpen = false; win.focusTerminal() }
             }
         }
 

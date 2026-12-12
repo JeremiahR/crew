@@ -109,6 +109,16 @@ Rectangle {
             label: qsTr("Close")
             onClicked: win.closeCurrent()
         }
+        // The transcript, put away while voice is on.
+        FlatButton {
+            objectName: "showTranscript"
+            implicitWidth: 34
+            visible: voice.on && !win.transcriptOpen
+            label: "‹"
+            description: qsTr("Show the transcript")
+            onClicked: win.transcriptOpen = true
+        }
+        VoiceButton {}
         FlatButton {
             implicitWidth: 34
             label: "?"

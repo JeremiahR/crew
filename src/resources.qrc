@@ -11,6 +11,8 @@
         <file alias="crew.svg">../share/crew.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="VoiceButton.qml">VoiceButton.qml</file>
+        <file alias="Transcript.qml">Transcript.qml</file>
         <file alias="voice/prompt.md">../share/voice/prompt.md</file>
         <file alias="voice/SPEC.md">../share/voice/SPEC.md</file>
     </qresource>

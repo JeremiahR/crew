@@ -1770,6 +1770,15 @@ private slots:
                  {"agy", {"/bin/sh", "-c", "printf 'agy here\\n'; cat"}}});
         Backend &backend = *rig.backend;
         QTRY_VERIFY(rig.local()->connected());
+        // Voice with no key: it says where one goes.
+        const QByteArray savedKey = qgetenv("GEMINI_API_KEY");
+        qunsetenv("GEMINI_API_KEY");
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.keyFile = dir.path() + "/gemini.env";
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+
         QQmlApplicationEngine engine;
         QStringList warnings;
         connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
@@ -1779,6 +1788,7 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("voice", &voice);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -1947,6 +1957,17 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY(session->running());
         QTRY_VERIFY(!exited->isVisible());
+
+        // Ctrl+Shift+Space turns voice on; without a key, the transcript
+        // panel says where to put one.
+        auto *transcript = item(window->contentItem(), "transcript");
+        QVERIFY(transcript && !transcript->isVisible());
+        QTest::keyClick(window, Qt::Key_Space, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(voice.state(), QString("error"));
+        QTRY_VERIFY(transcript->isVisible());
+        QVERIFY(item(window->contentItem(), "voiceProblem")->isVisible());
+        if (!savedKey.isEmpty())
+            qputenv("GEMINI_API_KEY", savedKey);
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
