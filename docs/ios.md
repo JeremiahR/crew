@@ -163,12 +163,14 @@ No terminal emulator in the app: crewd sends cells.
   bg, width), a scrollback ring of up to 10,000 lines, the cursor, alt, mouse
   mode. It applies `snapshot` and `update` exactly as `src/session.cpp` does,
   and checks `sb` to know when to reattach.
-- **View:** a UIKit scroll view as tall as all the lines, with a canvas
-  over the part in view that draws only those lines, with Core Text. Each
-  line is laid out once, every glyph put on its cell, and kept until it
-  changes, so an update redraws a screenful of cached lines however much
-  scrollback there is. (A first version made each line a SwiftUI `Text`, and
-  rebuilt them on every update; typing lagged badly.)
+- **View:** a UIKit scroll view as tall as all the lines, with one small
+  view per line in view, placed where its line is and drawn with Core Text,
+  every glyph on its cell. Scrolling moves them, recycling the ones that
+  leave; a line that changes redraws just its own view, whole. (A first
+  version made each line a SwiftUI `Text`, rebuilt on every update, and
+  typing lagged badly; a second drew one canvas over the view with partial
+  redraws, and iOS doesn't keep a view's old pixels for that reliably, so
+  lines got drawn over.)
 - **Font:** SF Mono (Menlo before it), at a size you set; 13 pt gives about
   45 columns on a 6.1" phone.
 - **Colors:** the theme's 16 colors and default fg/bg, the xterm palette for

@@ -184,8 +184,9 @@ private struct TerminalSurfaceView: UIViewRepresentable {
     }
 }
 
-/// Scrolls through the terminal's lines and takes the keyboard. Only the
-/// lines in view are drawn, by a canvas that stays put over the visible part.
+/// Scrolls through the terminal's lines and takes the keyboard. Each line in
+/// view is a view of its own, placed where the line is: scrolling only moves
+/// them, and a line that changes redraws just itself.
 final class TerminalSurface: UIScrollView, UIKeyInput {
     var onGrid: ((Int, Int) -> Void)?
     var onKey: ((Key, Modifiers) -> Void)?
@@ -198,7 +199,12 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     var onTyping: ((Bool) -> Void)?
     var onMessage: (() -> Void)?
 
-    private let canvas = TerminalCanvas()
+    private var screen: Screen?
+    private var theme = TerminalTheme.latte
+    private var font = TerminalFont(size: 13)
+    /// The views of the lines in view, by line, and ones not in use.
+    private var lineViews: [Int: LineView] = [:]
+    private var spare: [LineView] = []
     private lazy var strip = KeyStrip(surface: self)
     private var grid: (rows: Int, columns: Int)?
     private var following = true
@@ -217,8 +223,6 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
         alwaysBounceVertical = true
         showsHorizontalScrollIndicator = false
         keyboardDismissMode = .interactive
-        canvas.isUserInteractionEnabled = false
-        addSubview(canvas)
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
         isAccessibilityElement = true
@@ -229,12 +233,14 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     func configure(theme: TerminalTheme, fontSize: CGFloat) {
-        guard !styled || canvas.theme != theme || canvas.font.size != fontSize else { return }
+        guard !styled || self.theme != theme || font.size != fontSize else { return }
         styled = true
-        canvas.theme = theme
-        if canvas.font.size != fontSize { canvas.font = TerminalFont(size: fontSize) }
-        canvas.forget()
-        canvas.setNeedsDisplay()
+        self.theme = theme
+        if font.size != fontSize { font = TerminalFont(size: fontSize) }
+        // Every line is laid out again.
+        for view in lineViews.values {
+            view.painted = nil
+        }
         backgroundColor = theme.background
         indicatorStyle = theme == .mocha ? .white : .black
         setNeedsLayout()
@@ -243,8 +249,8 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
 
     /// The screen changed: catch up with it.
     func screenChanged() {
-        canvas.screen = screenOf()
-        if !loaded, canvas.screen?.hasContent == true {
+        screen = screenOf()
+        if !loaded, screen?.hasContent == true {
             loaded = true
             onLoaded?()
         }
@@ -254,8 +260,8 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     /// The screen changed: size the content to its lines, keep to the
     /// bottom if that's where it was, and draw.
     private func refresh() {
-        let count = canvas.screen?.lineCount ?? 0
-        let height = CGFloat(count) * canvas.font.lineHeight
+        let count = screen?.lineCount ?? 0
+        let height = CGFloat(count) * font.lineHeight
         if count != lineCount || contentSize.height != height || contentSize.width != bounds.width {
             lineCount = count
             contentSize = CGSize(width: bounds.width, height: height)
@@ -263,8 +269,55 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
             contentInset.top = max(0, bounds.height - height)
         }
         if following { scrollToBottom(animated: false) }
-        // Only the lines that changed are drawn again.
-        canvas.redrawChanged()
+        placeLines()
+    }
+
+    /// Puts a view at each line in view, and has the ones whose line
+    /// changed draw it again.
+    private func placeLines() {
+        let height = font.lineHeight
+        var range: ClosedRange<Int>?
+        if let screen, screen.lineCount > 0, bounds.height > 0 {
+            let first = max(0, Int(floor(contentOffset.y / height)))
+            let last = min(screen.lineCount - 1, Int(floor((contentOffset.y + bounds.height) / height)))
+            if first <= last { range = first...last }
+        }
+        for (index, view) in lineViews where range?.contains(index) != true {
+            view.isHidden = true
+            view.painted = nil
+            view.checked = nil
+            spare.append(view)
+            lineViews[index] = nil
+        }
+        guard let screen, let range else { return }
+        let cursorLine = screen.scrollback.count + screen.cursorRow
+        for index in range {
+            let view: LineView
+            if let existing = lineViews[index] {
+                view = existing
+            } else {
+                view = spare.popLast() ?? {
+                    let made = LineView()
+                    // Under the scroll indicators.
+                    insertSubview(made, at: 0)
+                    return made
+                }()
+                view.isHidden = false
+                lineViews[index] = view
+            }
+            let frame = CGRect(x: 0, y: CGFloat(index) * height, width: bounds.width, height: height)
+            if view.frame != frame { view.frame = frame }
+            if view.backgroundColor != theme.background { view.backgroundColor = theme.background }
+            view.font = font
+            // Scrolling alone doesn't change a line.
+            let seen = (ObjectIdentifier(screen), screen.version)
+            if view.painted != nil, let checked = view.checked, checked == seen { continue }
+            view.checked = seen
+            let cells = screen.line(index)
+            let cursor = screen.cursorVisible && index == cursorLine ? screen.cursorColumn : nil
+            if let painted = view.painted, painted.cells == cells, painted.cursor == cursor { continue }
+            view.painted = PaintedLine(cells: cells, cursor: cursor, theme: theme, font: font)
+        }
     }
 
     func scrollToBottom(animated: Bool) {
@@ -278,15 +331,8 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // The canvas covers what's in view, wherever that is.
-        let frame = CGRect(origin: contentOffset, size: bounds.size)
-        if canvas.frame != frame {
-            canvas.frame = frame
-            canvas.setNeedsDisplay()
-        }
-
         if bounds.width > 0, bounds.height > 0 {
-            let fits = canvas.font.grid(for: bounds.size)
+            let fits = font.grid(for: bounds.size)
             if grid == nil || grid! != fits {
                 grid = fits
                 onGrid?(fits.rows, fits.columns)
@@ -295,9 +341,10 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
                 refresh()
             }
         }
+        placeLines()
 
         let bottom = max(-contentInset.top, contentSize.height - bounds.height)
-        let atBottom = contentOffset.y >= bottom - canvas.font.lineHeight / 2
+        let atBottom = contentOffset.y >= bottom - font.lineHeight / 2
         // Only scrolling by hand lets go of the bottom.
         if atBottom != following, isTracking || isDecelerating || atBottom {
             following = atBottom
@@ -314,7 +361,7 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     }
 
     override var accessibilityValue: String? {
-        get { canvas.screen?.screenText }
+        get { screen?.screenText }
         set {}
     }
 
@@ -405,78 +452,29 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     }
 }
 
-/// Draws the lines in view. Each line is laid out once, with every glyph
-/// put on the grid, and kept until it changes.
-final class TerminalCanvas: UIView {
-    var screen: Screen?
-    var theme = TerminalTheme.latte
+/// One line of the terminal, drawn whole whenever it changes.
+private final class LineView: UIView {
     var font = TerminalFont(size: 13)
-
-    private var painted: [Int: PaintedLine] = [:]
+    /// The screen, and its version, this line was last checked against.
+    var checked: (ObjectIdentifier, Int)?
+    var painted: PaintedLine? {
+        didSet { setNeedsDisplay() }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = true
+        isUserInteractionEnabled = false
         contentMode = .redraw
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    /// The theme or the font changed: lay every line out again.
-    func forget() { painted = [:] }
-
-    /// The lines in view, by index.
-    private var visible: ClosedRange<Int>? {
-        guard let screen, screen.lineCount > 0 else { return nil }
-        let height = font.lineHeight
-        let first = max(0, Int(floor(frame.minY / height)))
-        let last = min(screen.lineCount - 1, Int(floor((frame.minY + bounds.height) / height)))
-        return first <= last ? first...last : nil
-    }
-
-    private func cursor(on index: Int, of screen: Screen) -> Int? {
-        screen.cursorVisible && index == screen.scrollback.count + screen.cursorRow ? screen.cursorColumn : nil
-    }
-
-    /// Marks for drawing just the lines in view that aren't as last drawn.
-    func redrawChanged() {
-        guard let screen, let visible else { return setNeedsDisplay() }
-        for index in visible {
-            if let line = painted[index], line.cells == screen.line(index), line.cursor == cursor(on: index, of: screen) {
-                continue
-            }
-            setNeedsDisplay(rect(of: index))
-        }
-    }
-
-    private func rect(of index: Int) -> CGRect {
-        CGRect(x: 0, y: CGFloat(index) * font.lineHeight - frame.minY, width: bounds.width, height: font.lineHeight)
-    }
-
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        context.setFillColor(theme.background.cgColor)
-        context.fill(rect)
-        guard let screen, let visible else {
-            painted = [:]
-            return
-        }
-        for index in visible {
-            let area = self.rect(of: index)
-            guard area.intersects(rect) else { continue }
-            let cells = screen.line(index)
-            let cursor = self.cursor(on: index, of: screen)
-            var line = painted[index]
-            if line == nil || line!.cells != cells || line!.cursor != cursor {
-                line = PaintedLine(cells: cells, cursor: cursor, theme: theme, font: font)
-                painted[index] = line
-            }
-            line!.draw(in: context, x: TerminalView.margin, y: area.minY, font: font)
-        }
-        // Lines out of view are laid out again if they come back.
-        if painted.count > visible.count * 2 {
-            painted = painted.filter { visible.contains($0.key) }
-        }
+        context.setFillColor((backgroundColor ?? .black).cgColor)
+        context.fill(bounds)
+        painted?.draw(in: context, x: TerminalView.margin, y: 0, font: font)
     }
 }
 
