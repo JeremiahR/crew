@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QLocale>
 #include <QJsonDocument>
 #include <QLoggingCategory>
 #include <QNetworkRequest>
@@ -300,17 +301,27 @@ void Voice::sendSetup() {
     QJsonObject resumption;
     if (!m_handle.isEmpty())
         resumption.insert("handle", m_handle);
+    // Say the language outright: left to guess from a quiet microphone,
+    // Gemini has answered in Korean.
+    const QLocale locale = QLocale::system();
+    QString language = locale.name().replace('_', '-');
+    if (locale.language() == QLocale::C || !language.contains('-'))
+        language = QStringLiteral("en-US");
+    const QString speak = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
+                              .arg(QLocale::languageToString(QLocale(language).language()), language);
     const QJsonObject setup{
         {"model", m_options.model},
         {"generationConfig",
          QJsonObject{{"responseModalities", QJsonArray{"AUDIO"}},
                      {"speechConfig",
-                      QJsonObject{{"voiceConfig",
+                      QJsonObject{{"languageCode", language},
+                                  {"voiceConfig",
                                    QJsonObject{{"prebuiltVoiceConfig",
                                                 QJsonObject{{"voiceName", m_options.voiceName}}}}}}}}},
-        {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents)}}}}}},
+        {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents) + speak}}}}}},
         {"tools", QJsonArray{QJsonObject{{"functionDeclarations", declarations}}}},
-        {"inputAudioTranscription", QJsonObject{{"customVocabulary", vocabulary}}},
+        {"inputAudioTranscription",
+         QJsonObject{{"customVocabulary", vocabulary}, {"languageCodes", QJsonArray{language}}}},
         {"outputAudioTranscription", QJsonObject{}},
         {"sessionResumption", resumption},
         {"contextWindowCompression", QJsonObject{{"slidingWindow", QJsonObject{}}}},
