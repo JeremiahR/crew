@@ -19,6 +19,9 @@ final class HostModel {
     var drafts: [String: String] = [:]
 
     @ObservationIgnored let connection: Connection
+    /// The terminal on screen, told straight away when its screen changes,
+    /// without going through SwiftUI.
+    @ObservationIgnored private var screenWatchers: [String: () -> Void] = [:]
     @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var wantConnected = false
@@ -48,7 +51,11 @@ final class HostModel {
             MainActor.assumeIsolated { self?.changed() }
         }
         connection.onScreen = { [weak self] id in
-            MainActor.assumeIsolated { self?.screenVersions[id, default: 0] += 1 }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.screenVersions[id, default: 0] += 1
+                self.screenWatchers[id]?()
+            }
         }
     }
 
@@ -57,6 +64,9 @@ final class HostModel {
     func agent(_ id: String) -> Agent? { agents.first { $0.id == id } }
 
     func screen(_ id: String) -> Screen? { connection.screens[id] }
+
+    /// Calls `watcher` whenever agent `id`'s screen changes; nil stops.
+    func watchScreen(_ id: String, _ watcher: (() -> Void)?) { screenWatchers[id] = watcher }
 
     func displayPath(_ path: String) -> String { connection.displayPath(path) }
 

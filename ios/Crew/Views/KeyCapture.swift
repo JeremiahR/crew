@@ -29,7 +29,7 @@ final class KeyStrip: UIInputView, UIInputViewAudioFeedback {
         let keys = UIStackView()
         keys.axis = .horizontal
         keys.spacing = 5
-        keys.distribution = .fillEqually
+        keys.distribution = .fill
         keys.translatesAutoresizingMaskIntoConstraints = false
         addSubview(keys)
         NSLayoutConstraint.activate([
@@ -43,13 +43,14 @@ final class KeyStrip: UIInputView, UIInputViewAudioFeedback {
         style(control, armed: false)
         control.configuration?.title = "ctrl"
         control.accessibilityLabel = "Control"
+        fitToTitle(control)
         control.addAction(UIAction { [weak self] _ in
             UIDevice.current.playInputClick()
             self?.surface?.controlArmed.toggle()
         }, for: .touchUpInside)
         keys.addArrangedSubview(control)
-        keys.addArrangedSubview(key(title: "tab", label: "Tab") { $0.send(.tab) })
-        keys.addArrangedSubview(key(title: "⇧tab", label: "Shift Tab") { $0.send(.tab, .shift) })
+        keys.addArrangedSubview(key(symbol: "arrow.right.to.line", label: "Tab") { $0.send(.tab) })
+        keys.addArrangedSubview(key(symbol: "arrow.left.to.line", label: "Shift Tab") { $0.send(.tab, .shift) })
         keys.addArrangedSubview(key(symbol: "arrow.left", label: "Left", repeats: true) { $0.send(.left) })
         keys.addArrangedSubview(key(symbol: "arrow.up", label: "Up", repeats: true) { $0.send(.up) })
         keys.addArrangedSubview(key(symbol: "arrow.down", label: "Down", repeats: true) { $0.send(.down) })
@@ -58,6 +59,20 @@ final class KeyStrip: UIInputView, UIInputViewAudioFeedback {
         keys.addArrangedSubview(key(symbol: "keyboard.chevron.compact.down", label: "Hide keyboard") {
             $0.resignFirstResponder()
         })
+
+        // The keys with icons share what the words leave, equally.
+        let icons = keys.arrangedSubviews.filter { ($0 as? UIButton)?.configuration?.image != nil }
+        for icon in icons.dropFirst() {
+            icon.widthAnchor.constraint(equalTo: icons[0].widthAnchor).isActive = true
+        }
+    }
+
+    /// A key with a word on it is as wide as the word, which never wraps.
+    private func fitToTitle(_ button: UIButton) {
+        button.configuration?.titleLineBreakMode = .byClipping
+        button.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -68,8 +83,13 @@ final class KeyStrip: UIInputView, UIInputViewAudioFeedback {
                      action: @escaping (TerminalSurface) -> Void) -> UIButton {
         let button = UIButton(configuration: .gray())
         style(button, armed: false)
-        if let title { button.configuration?.title = title }
+        if let title {
+            button.configuration?.title = title
+            fitToTitle(button)
+        }
         if let symbol {
+            button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             button.configuration?.image = UIImage(systemName: symbol,
                                                   withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium))
         }
@@ -100,11 +120,18 @@ final class KeyStrip: UIInputView, UIInputViewAudioFeedback {
         return button
     }
 
+    /// The keyboard's own keys: white in light mode, gray in dark.
+    private static let keyColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(white: 0.42, alpha: 1) : .white
+    }
+
     private func style(_ button: UIButton, armed: Bool) {
         var configuration = button.configuration ?? .gray()
         configuration.cornerStyle = .medium
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2)
-        configuration.baseBackgroundColor = armed ? .tintColor : .systemBackground
+        if configuration.title == nil {
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2)
+        }
+        configuration.baseBackgroundColor = armed ? .tintColor : Self.keyColor
         configuration.baseForegroundColor = armed ? .white : .label
         configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var outgoing = incoming

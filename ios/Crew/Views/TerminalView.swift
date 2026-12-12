@@ -64,15 +64,15 @@ struct TerminalView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var following = true
     @State private var jump = 0
+    @State private var loaded = false
 
     var body: some View {
-        // Reading the version redraws the terminal when its screen changes.
-        let version = host.screenVersions[id, default: 0]
-        let screen = host.screen(id)
+        // Screen changes go straight to the terminal, not through here.
         TerminalSurfaceView(
-            host: host, id: id, screen: screen, version: version, theme: .of(colorScheme), fontSize: fontSize,
+            host: host, id: id, theme: .of(colorScheme), fontSize: fontSize,
             jump: jump, typeRequest: typeRequest,
             onFollowing: { following = $0 },
+            onLoaded: { loaded = true },
             onZoom: { scale in fontSize = min(22, max(8, (fontSize * scale).rounded())) },
             onTyping: onTyping, onMessage: onMessage)
             .overlay(alignment: .bottomTrailing) {
@@ -90,7 +90,7 @@ struct TerminalView: View {
                 }
             }
             .overlay {
-                if screen?.hasContent != true {
+                if !loaded {
                     ProgressView()
                 }
             }
@@ -103,18 +103,19 @@ struct TerminalView: View {
 private struct TerminalSurfaceView: UIViewRepresentable {
     let host: HostModel
     let id: String
-    let screen: Screen?
-    let version: Int
     let theme: TerminalTheme
     let fontSize: Double
     let jump: Int
     let typeRequest: Int
     let onFollowing: (Bool) -> Void
+    let onLoaded: () -> Void
     let onZoom: (CGFloat) -> Void
     let onTyping: (Bool) -> Void
     let onMessage: () -> Void
 
     final class Coordinator {
+        var host: HostModel?
+        var id = ""
         var jump = 0
         var typeRequest = 0
         var resize: Task<Void, Never>?
@@ -125,8 +126,14 @@ private struct TerminalSurfaceView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> TerminalSurface {
         let surface = TerminalSurface()
-        context.coordinator.jump = jump
-        context.coordinator.typeRequest = typeRequest
+        let coordinator = context.coordinator
+        coordinator.host = host
+        coordinator.id = id
+        coordinator.jump = jump
+        coordinator.typeRequest = typeRequest
+        let host = host, id = id
+        surface.screenOf = { host.screen(id) }
+        host.watchScreen(id) { [weak surface] in surface?.screenChanged() }
         return surface
     }
 
@@ -155,9 +162,11 @@ private struct TerminalSurfaceView: UIViewRepresentable {
         let onFollowing = onFollowing, onTyping = onTyping
         surface.onFollowing = { value in DispatchQueue.main.async { onFollowing(value) } }
         surface.onTyping = { value in DispatchQueue.main.async { onTyping(value) } }
+        let onLoaded = onLoaded
+        surface.onLoaded = { DispatchQueue.main.async { onLoaded() } }
         surface.onZoom = onZoom
         surface.onMessage = onMessage
-        surface.configure(screen: screen, theme: theme, fontSize: CGFloat(fontSize))
+        surface.configure(theme: theme, fontSize: CGFloat(fontSize))
         if jump != coordinator.jump {
             coordinator.jump = jump
             surface.scrollToBottom(animated: true)
@@ -170,6 +179,7 @@ private struct TerminalSurfaceView: UIViewRepresentable {
 
     static func dismantleUIView(_ surface: TerminalSurface, coordinator: Coordinator) {
         coordinator.resize?.cancel()
+        coordinator.host?.watchScreen(coordinator.id, nil)
         surface.resignFirstResponder()
     }
 }
@@ -181,6 +191,9 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     var onKey: ((Key, Modifiers) -> Void)?
     var onCharacter: ((Unicode.Scalar, Modifiers) -> Void)?
     var onFollowing: ((Bool) -> Void)?
+    var onLoaded: (() -> Void)?
+    /// Where the screen is: the connection may make a new one.
+    var screenOf: () -> Screen? = { nil }
     var onZoom: ((CGFloat) -> Void)?
     var onTyping: ((Bool) -> Void)?
     var onMessage: (() -> Void)?
@@ -191,6 +204,7 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     private var following = true
     private var lineCount = 0
     private var styled = false
+    private var loaded = false
 
     /// Ctrl from the strip: the next key typed goes with it.
     var controlArmed = false {
@@ -214,17 +228,25 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func configure(screen: Screen?, theme: TerminalTheme, fontSize: CGFloat) {
-        let restyled = !styled || canvas.theme != theme || canvas.font.size != fontSize
-        canvas.screen = screen
-        if restyled {
-            styled = true
-            canvas.theme = theme
-            if canvas.font.size != fontSize { canvas.font = TerminalFont(size: fontSize) }
-            canvas.forget()
-            backgroundColor = theme.background
-            indicatorStyle = theme == .mocha ? .white : .black
-            setNeedsLayout()
+    func configure(theme: TerminalTheme, fontSize: CGFloat) {
+        guard !styled || canvas.theme != theme || canvas.font.size != fontSize else { return }
+        styled = true
+        canvas.theme = theme
+        if canvas.font.size != fontSize { canvas.font = TerminalFont(size: fontSize) }
+        canvas.forget()
+        canvas.setNeedsDisplay()
+        backgroundColor = theme.background
+        indicatorStyle = theme == .mocha ? .white : .black
+        setNeedsLayout()
+        screenChanged()
+    }
+
+    /// The screen changed: catch up with it.
+    func screenChanged() {
+        canvas.screen = screenOf()
+        if !loaded, canvas.screen?.hasContent == true {
+            loaded = true
+            onLoaded?()
         }
         refresh()
     }
@@ -241,7 +263,8 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
             contentInset.top = max(0, bounds.height - height)
         }
         if following { scrollToBottom(animated: false) }
-        canvas.setNeedsDisplay()
+        // Only the lines that changed are drawn again.
+        canvas.redrawChanged()
     }
 
     func scrollToBottom(animated: Bool) {
@@ -256,8 +279,11 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     override func layoutSubviews() {
         super.layoutSubviews()
         // The canvas covers what's in view, wherever that is.
-        canvas.frame = CGRect(origin: contentOffset, size: bounds.size)
-        canvas.setNeedsDisplay()
+        let frame = CGRect(origin: contentOffset, size: bounds.size)
+        if canvas.frame != frame {
+            canvas.frame = frame
+            canvas.setNeedsDisplay()
+        }
 
         if bounds.width > 0, bounds.height > 0 {
             let fits = canvas.font.grid(for: bounds.size)
@@ -399,32 +425,58 @@ final class TerminalCanvas: UIView {
     /// The theme or the font changed: lay every line out again.
     func forget() { painted = [:] }
 
+    /// The lines in view, by index.
+    private var visible: ClosedRange<Int>? {
+        guard let screen, screen.lineCount > 0 else { return nil }
+        let height = font.lineHeight
+        let first = max(0, Int(floor(frame.minY / height)))
+        let last = min(screen.lineCount - 1, Int(floor((frame.minY + bounds.height) / height)))
+        return first <= last ? first...last : nil
+    }
+
+    private func cursor(on index: Int, of screen: Screen) -> Int? {
+        screen.cursorVisible && index == screen.scrollback.count + screen.cursorRow ? screen.cursorColumn : nil
+    }
+
+    /// Marks for drawing just the lines in view that aren't as last drawn.
+    func redrawChanged() {
+        guard let screen, let visible else { return setNeedsDisplay() }
+        for index in visible {
+            if let line = painted[index], line.cells == screen.line(index), line.cursor == cursor(on: index, of: screen) {
+                continue
+            }
+            setNeedsDisplay(rect(of: index))
+        }
+    }
+
+    private func rect(of index: Int) -> CGRect {
+        CGRect(x: 0, y: CGFloat(index) * font.lineHeight - frame.minY, width: bounds.width, height: font.lineHeight)
+    }
+
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         context.setFillColor(theme.background.cgColor)
-        context.fill(bounds)
-        guard let screen, screen.lineCount > 0 else { return }
-
-        // The canvas sits where the scroll view's content is in view.
-        let top = frame.minY
-        let height = font.lineHeight
-        let first = max(0, Int(floor(top / height)))
-        let last = min(screen.lineCount - 1, Int(floor((top + bounds.height) / height)))
-        guard first <= last else { return }
-
-        let cursorLine = screen.scrollback.count + screen.cursorRow
-        var kept: [Int: PaintedLine] = [:]
-        for index in first...last {
+        context.fill(rect)
+        guard let screen, let visible else {
+            painted = [:]
+            return
+        }
+        for index in visible {
+            let area = self.rect(of: index)
+            guard area.intersects(rect) else { continue }
             let cells = screen.line(index)
-            let cursor = screen.cursorVisible && index == cursorLine ? screen.cursorColumn : nil
+            let cursor = self.cursor(on: index, of: screen)
             var line = painted[index]
             if line == nil || line!.cells != cells || line!.cursor != cursor {
                 line = PaintedLine(cells: cells, cursor: cursor, theme: theme, font: font)
+                painted[index] = line
             }
-            kept[index] = line
-            line!.draw(in: context, x: TerminalView.margin, y: CGFloat(index) * height - top, font: font)
+            line!.draw(in: context, x: TerminalView.margin, y: area.minY, font: font)
         }
-        painted = kept
+        // Lines out of view are laid out again if they come back.
+        if painted.count > visible.count * 2 {
+            painted = painted.filter { visible.contains($0.key) }
+        }
     }
 }
 
