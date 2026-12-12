@@ -1,0 +1,649 @@
+SEND {"setup": {"model": "models/gemini-4-live", "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {"voice_config": {"prebuilt_voice_config": {"voice_name": "Puck"}}}}, "systemInstruction": {"parts": [{"text": "You supervise coding agents. Use list_agents to answer questions about them."}], "role": "user"}, "tools": [{"functionDeclarations": [{"description": "List agents and their states", "name": "list_agents", "parameters": {"properties": {}, "type": "OBJECT"}, "behavior": "NON_BLOCKING"}]}], "inputAudioTranscription": {"custom_vocabulary": ["auneme"]}, "outputAudioTranscription": {}}}
+RECV {
+  "setupComplete": {}
+}
+
+SEND {"realtime_input": {"text": "What's everyone doing?"}}
+RECV {
+  "sessionResumptionUpdate": {
+    "newHandle": "b97da648-0ba7-4642-9bc5-032529ae0a4b",
+    "resumable": true
+  }
+}
+
+RECV {}
+
+RECV {
+  "serverContent": {}
+}
+
+RECV {}
+
+RECV {
+  "toolCall": {
+    "functionCalls": [
+      {
+        "name": "list_agents",
+        "args": {},
+        "id": "call_5465621655996442643"
+      }
+    ]
+  }
+}
+
+SEND {"tool_response": {"functionResponses": [{"scheduling": "WHEN_IDLE", "id": "call_5465621655996442643", "name": "list_agents", "response": {"agents": [{"name": "crew", "state": "working"}, {"name": "auneme", "state": "needs you", "question": "Allow rm -rf build?"}]}}]}}
+RECV {
+  "serverContent": {
+    "generationComplete": true
+  }
+}
+
+RECV {
+  "serverContent": {
+    "turnComplete": true
+  },
+  "usageMetadata": {
+    "promptTokenCount": 109,
+    "responseTokenCount": 6,
+    "totalTokenCount": 147,
+    "promptTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 70
+      }
+    ],
+    "thoughtsTokenCount": 32
+  }
+}
+
+RECV {}
+
+RECV {
+  "serverContent": {}
+}
+
+RECV {}
+
+RECV {}
+
+RECV {}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "AAA="
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": "The crew is "
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV {}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": "currently working,"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": " while auneme"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": " needs your input"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": " and is asking if it's"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": " okay to run"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": " a remove command on the"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    "outputTranscription": {
+      "text": " build directory."
+    }
+  }
+}
+
+RECV {}
+
+RECV (audio chunk, repeated) {
+  "serverContent": {
+    "modelTurn": {
+      "parts": [
+        {
+          "inlineData": {
+            "mimeType": "audio/pcm;rate=24000",
+            "data": "<base64…>"
+          }
+        }
+      ],
+      "role": "model"
+    }
+  }
+}
+
+RECV {
+  "serverContent": {
+    "generationComplete": true
+  }
+}
+
+RECV {
+  "serverContent": {
+    "turnComplete": true
+  },
+  "usageMetadata": {
+    "promptTokenCount": 165,
+    "responseTokenCount": 186,
+    "totalTokenCount": 417,
+    "promptTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 94
+      }
+    ],
+    "responseTokensDetails": [
+      {
+        "modality": "AUDIO",
+        "tokenCount": 186
+      }
+    ],
+    "thoughtsTokenCount": 66
+  }
+}

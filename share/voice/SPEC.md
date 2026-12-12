@@ -1,0 +1,188 @@
+# Voice supervisor: shared spec
+
+One spoken conversation that supervises every agent Crew can see, on every
+computer. The same behaviour is built twice: in the desktop window (C++/Qt,
+`src/`) and in the iPhone app (Swift, `ios/`). This file, `prompt.md` and
+`cases.json` are the contract between them; change all three together.
+
+Decision (2026-12-12): design A, a single Gemini Live session that hears,
+decides, calls Crew's tools and speaks. Evaluation in `research/voice/`. The setup, tool declarations, announcement
+and confirmed-answer flow below were checked against the live model
+(`research/voice/raw.py`).
+
+## Where it runs
+
+In the apps, not in crewd. Each computer's crewd only knows its own agents;
+the window and the phone already hold connections to every computer. crewd is
+unchanged: the tools use what the apps already receive (screen, meta,
+activity/kind/msg) and already send (input bytes).
+
+## Connection
+
+- `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=<KEY>`
+  (or header `x-goog-api-key: <KEY>`). Send JSON as text frames; the server
+  replies with JSON in **binary** frames, so accept both.
+- Model `models/gemini-4-live`. Voice configurable, default `Puck`.
+- The key is the person's own (opt-in). Desktop: `GEMINI_API_KEY` in the
+  environment, else `GEMINI_API_KEY=` line in `~/.config/crew/gemini.env`
+  (use `QStandardPaths::GenericConfigLocation` + `crew/gemini.env`). iPhone:
+  pasted into Settings, stored in the Keychain. Never log it.
+
+### Setup (first message)
+
+```json
+{"setup": {
+  "model": "models/gemini-4-live",
+  "generationConfig": {"responseModalities": ["AUDIO"],
+    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}}}},
+  "systemInstruction": {"parts": [{"text": "<prompt.md>\n\n<agent roster, see below>"}]},
+  "tools": [{"functionDeclarations": [ …the five tools below, each with "behavior": "NON_BLOCKING"… ]}],
+  "inputAudioTranscription": {"customVocabulary": ["crew", "auneme", …]},
+  "outputAudioTranscription": {},
+  "sessionResumption": {},
+  "contextWindowCompression": {"slidingWindow": {}}
+}}
+```
+
+Wait for `{"setupComplete": {}}` before sending audio.
+
+Roster appended to the system instruction, refreshed on reconnect:
+`Agents right now: crew (Claude Code, ~/Work/crew, on omarchy): working; auneme (Codex, …): needs you: "Allow Bash(rm -rf build)?"`.
+
+Vocabulary (`customVocabulary`, keep ≤100): every agent name, folder
+basename and computer name. Tested: names are what speech recognition gets
+wrong without it ("Aonim", "Morris", "socks").
+
+### Audio in
+
+16 kHz, mono, signed 16-bit little-endian PCM, chunks of 20–100 ms:
+
+```json
+{"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": "<base64>"}}}
+```
+
+Automatic voice activity detection stays on (the default): the person just
+talks. On mute or pause send `{"realtimeInput": {"audioStreamEnd": true}}`.
+
+### Server messages
+
+- `serverContent.modelTurn.parts[].inlineData` with `mimeType`
+  `audio/pcm;rate=24000`: play it (24 kHz mono s16le), queued in order.
+- `serverContent.outputTranscription.text`: what the supervisor is saying.
+  Append to the transcript.
+- `serverContent.inputTranscription.text`: what the person said. Append.
+- `serverContent.interrupted: true`: the person talked over it. Stop
+  playback at once and drop queued audio.
+- `serverContent.turnComplete` / `generationComplete`: turn ended.
+- `toolCall.functionCalls[]` `{id, name, args}`: run the tool, reply with
+  `{"toolResponse": {"functionResponses": [{"id", "name", "response": {…}, "scheduling": "WHEN_IDLE"}]}}`.
+- `toolCallCancellation.ids[]`: drop those calls if not yet done.
+- `sessionResumptionUpdate.newHandle` (when `resumable`): keep the latest.
+- `goAway`: the server will close soon. Reconnect with
+  `"sessionResumption": {"handle": "<latest>"}` in setup, then carry on
+  streaming. Do the same on any unexpected close (back off 1, 2, 4… s, max 30).
+- Empty `{}` messages happen; ignore them.
+
+The reply to a tool call arrives as a new turn after the `toolResponse`; don't
+treat the `turnComplete` before it as the end of the exchange.
+
+## Tools
+
+All take agent references as spoken: resolve them with the matching rules
+below. On no match return `{"error": "no agent called X", "agents": [names]}`;
+on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "monorepo on devbox"]}`.
+
+1. `list_agents()` → `{"agents": [{"name", "agent" ("Claude Code"|"Codex"|"agy"), "folder", "computer", "state", "question"?, "focused": bool}]}`.
+   `state` is one of `needs you`, `working`, `done`, `idle`, `not started`,
+   `exited`, `unreachable`, from the session's phase/activity. `question` is
+   the activity message when it needs you.
+2. `read(agent, lines?)` → `{"name", "state", "question"?, "screen": "<last N non-blank lines of the visible screen, default 40, max 120, right-trimmed>"}`.
+3. `say(agent, text)` → types `text` into the agent as a bracketed paste
+   (`ESC[200~ … ESC[201~` when the terminal has bracketed paste on, else
+   plain), then Enter (`\r`) as a separate write. Refuses with
+   `{"needs_confirmation": true, "readback": "…"}` if `text` is destructive
+   (below) and `confirmed` isn't true. Returns `{"ok": true}`.
+4. `answer(agent?, choice, confirmed?)` → answers a pending prompt. `agent`
+   defaults to the agent that most recently entered `needs you`. `choice` is
+   what the person picked: `"1"`…`"9"` (sends the digit), `"yes"`/`"y"`
+   (sends `y` for yes/no prompts, otherwise `1`), `"no"`/`"n"` (sends `n`
+   or Esc), `"enter"`, `"esc"`. If the pending question is destructive and
+   `confirmed` isn't true, send nothing and return
+   `{"needs_confirmation": true, "readback": "<agent> wants to <question>"}`.
+   No pending question: `{"error": "nothing is waiting for an answer"}`.
+5. `focus(agent)` → shows that agent (desktop: makes it current; iPhone:
+   navigates to it). Returns `{"ok": true}`.
+
+Declarations, given to the model verbatim (both apps):
+
+```json
+[
+ {"name": "list_agents", "behavior": "NON_BLOCKING", "description": "List every agent Crew can see, on every computer, with its state and any question it's waiting on.", "parameters": {"type": "OBJECT", "properties": {}}},
+ {"name": "read", "behavior": "NON_BLOCKING", "description": "Read the end of an agent's terminal screen, to see what it is doing or asking.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "The agent, as the person said it."}, "lines": {"type": "INTEGER", "description": "How many lines from the bottom, default 40."}}, "required": ["agent"]}},
+ {"name": "say", "behavior": "NON_BLOCKING", "description": "Send an instruction or message to an agent, as if typed and submitted.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "text": {"type": "STRING", "description": "What to send, in the person's words."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive instruction."}}, "required": ["agent", "text"]}},
+ {"name": "answer", "behavior": "NON_BLOCKING", "description": "Answer the question or permission prompt an agent is waiting on.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "Omit for the agent that asked most recently."}, "choice": {"type": "STRING", "description": "1-9 for a numbered option, yes, no, enter or esc."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive action."}}, "required": ["choice"]}},
+ {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}}
+]
+```
+
+### Matching spoken names
+
+Normalise: lowercase, drop a leading "the" and trailing " agent", remove
+spaces, hyphens, underscores and dots. Then, in order:
+1. exact id;
+2. `name@computer` or `name on computer`: match both parts;
+3. normalised equality with the agent's name or folder basename;
+4. the same after dropping a trailing `s` on either side;
+5. edit distance ≤ 2 on normalised names of length ≥ 5 (≤ 1 if shorter).
+At the first step with any hit: one hit → it; several → ambiguous. `cases.json`
+`match` must pass.
+
+### Destructive
+
+Case-insensitive, on the command or question text: `rm ` with `-r`, `-f` or
+`-rf`/`-fr`; `push` with `--force`, `-f` or `--force-with-lease`;
+`reset --hard`; `clean -f…`; `branch -D`; `drop (table|database|schema)`;
+`delete` / `destroy` / `truncate` as a word in kubectl/terraform/SQL or alone
+at the start; `overwrite`; `npm publish` / `cargo publish` / `twine upload`.
+`cases.json` `destructive` must pass. False positives are fine (one extra
+read-back); false negatives aren't.
+
+## Announcements
+
+Watch every session's state. When one enters `needs you`, or goes from
+`working` to `done`, queue an announcement. Deliver it when the supervisor is
+not speaking and the person hasn't spoken for 1.5 s:
+
+```json
+{"clientContent": {"turns": [{"role": "user", "parts": [{"text": "[crew] auneme needs you: Allow Bash(rm -rf build)?"}]}], "turnComplete": true}}
+```
+
+`needs you` goes before `done`. Collapse repeats for the same agent. Don't
+announce the agent the person is talking to right then about a change their
+own instruction just caused within 3 s (they know).
+
+## States the UI shows
+
+`off` → `connecting` → `listening` ⇄ `speaking` (supervisor audio playing) /
+`thinking` (tool running or waiting for a reply), plus `error: <reason>`
+(no key, bad key, no mic permission, network). Mute keeps the session but
+stops sending audio.
+
+## Audio routes
+
+- **iPhone:** `AVAudioSession` category `.playAndRecord`, mode `.voiceChat`
+  (echo cancellation), options `.allowBluetoothHFP`, `.allowBluetoothA2DP`,
+  `.defaultToSpeaker`; `UIBackgroundModes: audio` so it keeps going when
+  locked. Resample to 16 kHz with `AVAudioConverter`. Handle route changes and
+  interruptions (calls): pause, then resume.
+- **Desktop:** Qt Multimedia `QAudioSource` (16 kHz mono Int16, or convert)
+  and `QAudioSink` (24 kHz). No echo cancellation in Qt: while the supervisor
+  is speaking, don't send mic audio unless "barge-in" is on (default off on
+  speakers; headphones users turn it on). Qt WebSockets for the connection.
+
+## Testing without a microphone
+
+Both apps accept a WAV file in place of the mic (desktop: env
+`CREW_VOICE_INPUT=/path/file.wav`; iPhone: a debug-only launch argument),
+streamed in real time, so the whole loop can be exercised against the real
+model with a recording. Unit tests use a fake server, not the network.
