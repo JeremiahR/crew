@@ -146,12 +146,14 @@ public final class VoiceTools {
     /// The roster appended to the system instruction.
     public func roster() -> String {
         let all = agents
-        guard !all.isEmpty else { return "Agents right now: none." }
+        guard !all.isEmpty else { return "There are no agents right now." }
+        let focused = source?.focusedAgent
         let parts = all.map { agent -> String in
             var part = "\(agent.name) (\(agent.agent), \(agent.folder), on \(agent.computer)): \(agent.state.rawValue)"
             if agent.state == .needsYou, !agent.questionText.isEmpty {
                 part += ": \"\(agent.questionText)\""
             }
+            if agent.id == focused { part += " (on screen)" }
             return part
         }
         return "Agents right now: " + parts.joined(separator: "; ")
@@ -192,14 +194,14 @@ public final class VoiceTools {
                         let name = spokenName(agent, among: all)
                         announcements.append(Announcement(
                             id: agent.id, reason: .needsYou,
-                            text: question.isEmpty ? "\(name) needs you." : "\(name) needs you: \(question)"))
+                            text: question.isEmpty ? "\(name) needs you" : "\(name) needs you: \(question)"))
                     }
                 }
             } else if before.state == .working && agent.state == .done && !caused {
                 let name = spokenName(agent, among: all)
                 announcements.append(Announcement(
                     id: agent.id, reason: .done,
-                    text: agent.failed ? "\(name) finished, with an error." : "\(name) is done."))
+                    text: "\(name) is done"))
             }
         }
         states = next
@@ -333,8 +335,22 @@ public final class VoiceTools {
         return ["ok": true]
     }
 
-    private static let yesNo = try! NSRegularExpression(pattern: #"[\(\[]\s*y(?:es)?\s*/\s*n(?:o)?\s*[\)\]]"#,
+    /// (y/n), [Y/n], (yes/no), or a bare y/n.
+    private static let yesNo = try! NSRegularExpression(pattern: #"[\(\[]\s*y(?:es)?\s*/\s*n(?:o)?\s*[\)\]]|\by/n\b"#,
                                                         options: [.caseInsensitive])
+
+    /// How a risky prompt is read back: "Allow Bash(rm -rf build)?" as
+    /// "auneme wants to run rm -rf build".
+    static func readback(_ name: String, _ prompt: String) -> String {
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allow = try! NSRegularExpression(pattern: #"^(?:allow\s+)?([A-Za-z]+)\((.*)\)\s*\??$"#, options: [.caseInsensitive])
+        if let match = allow.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let tool = Range(match.range(at: 1), in: text), let what = Range(match.range(at: 2), in: text) {
+            let verb = text[tool].lowercased() == "bash" ? "run" : text[tool].lowercased()
+            return "\(name) wants to \(verb) \(text[what])"
+        }
+        return "\(name) wants to \(text)"
+    }
 
     private func answer(_ args: JSON, completion: @escaping (JSON) -> Void) {
         let all = agents
@@ -347,11 +363,9 @@ public final class VoiceTools {
         } else if let id = lastAsked, let found = all.first(where: { $0.id == id && $0.state == .needsYou }) {
             agent = found
         } else {
-            let waiting = all.filter { $0.state == .needsYou }
-            if waiting.count == 1 {
-                agent = waiting[0]
-            } else if waiting.count > 1 {
-                return completion(["error": "which one?", "candidates": JSON(waiting.map { "\($0.name) on \($0.computer)" })])
+            // The first that needs you, in list order.
+            if let first = all.first(where: { $0.state == .needsYou }) {
+                agent = first
             } else if let focused = source?.focusedAgent, let found = all.first(where: { $0.id == focused }), !found.tellsWaiting {
                 agent = found
             } else {
@@ -368,7 +382,7 @@ public final class VoiceTools {
 
         let finish: ([String]?) -> Void = { [weak self] screen in
             guard let self else { return }
-            let bottom = (screen ?? []).suffix(20).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let bottom = (screen ?? []).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.suffix(12).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             let prompt = ([agent.question] + bottom).joined(separator: "\n")
             let range = NSRange(prompt.startIndex..., in: prompt)
             let isYesNo = VoiceTools.yesNo.firstMatch(in: prompt, range: range) != nil
@@ -393,7 +407,7 @@ public final class VoiceTools {
                 if let risky {
                     self.onAction?("Asked before answering \(agent.name)")
                     return completion(["needs_confirmation": true,
-                                       "readback": .string("\(self.spokenName(agent)) wants to \(risky)")])
+                                       "readback": .string(VoiceTools.readback(self.spokenName(agent), risky))])
                 }
             }
             self.acted[agent.id] = self.now()

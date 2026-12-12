@@ -144,14 +144,14 @@ public enum Destructive {
         #"\bshred\b"#,
     ].map { try! NSRegularExpression(pattern: $0, options: [.caseInsensitive, .anchorsMatchLines]) }
 
-    // -D is force-delete; -d is the safe one. (--delete --force too.)
-    private static let sensitive: [NSRegularExpression] = [
-        #"\bbranch\s+(?:[^;&|\n]*\s)?-[a-zA-Z]*D\b"#,
-        #"\bbranch\s+[^;&|\n]*--delete\s+--force\b"#,
-    ].map { try! NSRegularExpression(pattern: $0, options: [.anchorsMatchLines]) }
+    // Case-insensitive like the rest, so the safe `branch -d` counts too
+    // (as on the desktop): one extra read-back.
+    private static let branchDelete: [NSRegularExpression] = [
+        #"\bbranch\s+(?:[^;&|\n]*\s)?(?:-[a-z]*d\b|--delete\b)"#,
+    ].map { try! NSRegularExpression(pattern: $0, options: [.caseInsensitive, .anchorsMatchLines]) }
 
     public static func isDestructive(_ text: String) -> Bool {
         let range = NSRange(text.startIndex..., in: text)
-        return (insensitive + sensitive).contains { $0.firstMatch(in: text, range: range) != nil }
+        return (insensitive + branchDelete).contains { $0.firstMatch(in: text, range: range) != nil }
     }
 }

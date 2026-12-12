@@ -44,10 +44,10 @@ final class VoiceCasesTests: XCTestCase {
     func testMoreDestructive() {
         for text in ["git push origin main --force-with-lease", "rm -R node_modules", "rm build -rf", "delete the logs folder",
                      "Bash(terraform destroy -auto-approve)", "cargo publish", "twine upload dist/*", "DROP DATABASE prod",
-                     "TRUNCATE TABLE users", "git clean -f"] {
+                     "TRUNCATE TABLE users", "git clean -f", "git branch -d merged"] {
             XCTAssertTrue(Destructive.isDestructive(text), text)
         }
-        for text in ["git branch -d merged", "rmdir_safe", "permission to read", "Bash(npm test)", "git push"] {
+        for text in ["git branch feature", "rmdir_safe", "permission to read", "Bash(npm test)", "git push"] {
             XCTAssertFalse(Destructive.isDestructive(text), text)
         }
     }
@@ -61,6 +61,8 @@ final class VoiceCasesTests: XCTestCase {
         }
         let block = try JSON.parse(String(spec[open.upperBound..<close.lowerBound]))
         XCTAssertEqual(GeminiLive.toolDeclarations, block)
+        XCTAssertEqual(GeminiLive.declarations(fromSpec: spec), block)
+        XCTAssertNil(GeminiLive.declarations(fromSpec: "no block"))
         XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus"])
         for tool in block.array { XCTAssertEqual(tool["behavior"], "NON_BLOCKING") }
     }
@@ -234,11 +236,16 @@ final class VoiceToolsTests: XCTestCase {
         XCTAssertEqual(list[1]["question"], "Allow Bash(rm -rf build)?")
         XCTAssertEqual(list[1]["state"], "needs you")
         XCTAssertEqual(list[4]["state"], "not started")
-        XCTAssertEqual(tools.roster(), "Agents right now: crew (Claude Code, ~/Work/crew, on omarchy): working; "
+        XCTAssertEqual(tools.roster(), "Agents right now: crew (Claude Code, ~/Work/crew, on omarchy): working (on screen); "
             + "auneme (Codex, ~/Work/auneme, on omarchy): needs you: \"Allow Bash(rm -rf build)?\"; "
             + "monorepo (Claude Code, ~/src/monorepo, on omarchy): idle; monorepo (Codex, ~/src/monorepo, on devbox): idle; "
             + "fulldna (agy, ~/Work/fulldna, on devbox): not started")
         XCTAssertEqual(tools.vocabulary(), ["crew", "omarchy", "auneme", "monorepo", "devbox", "fulldna"])
+        agents.voiceAgents = []
+        XCTAssertEqual(tools.roster(), "There are no agents right now.")
+        XCTAssertEqual(tools.vocabulary(), ["crew"])
+        XCTAssertEqual(VoiceTools.readback("auneme", "Allow Edit(src/a.cpp)?"), "auneme wants to edit src/a.cpp")
+        XCTAssertEqual(VoiceTools.readback("auneme", "Overwrite src/a.cpp?"), "auneme wants to Overwrite src/a.cpp?")
     }
 
     func testNamesThatDontMatch() {
@@ -306,7 +313,7 @@ final class VoiceToolsTests: XCTestCase {
         _ = tools.update()
         let pressedBefore = agents.pressed.count
         XCTAssertEqual(run("answer", ["choice": "yes"]),
-                       ["needs_confirmation": true, "readback": "auneme wants to Allow Bash(rm -rf build)?"])
+                       ["needs_confirmation": true, "readback": "auneme wants to run rm -rf build"])
         XCTAssertEqual(run("answer", ["choice": "no"]), ["ok": true], "saying no needs no read-back")
         XCTAssertEqual(run("answer", ["choice": "yes", "confirmed": true]), ["ok": true])
         XCTAssertEqual(agents.pressed.count, pressedBefore + 2)
@@ -329,13 +336,13 @@ final class VoiceToolsTests: XCTestCase {
         agents.set("o/2", .needsYou, question: "Allow Bash(rm -rf build)?")
         agents.set("o/1", .done)
         let announced = tools.update()
-        XCTAssertEqual(announced.map(\.text), ["crew is done.", "auneme needs you: Allow Bash(rm -rf build)?"])
+        XCTAssertEqual(announced.map(\.text), ["crew is done", "auneme needs you: Allow Bash(rm -rf build)?"])
         XCTAssertEqual(tools.update(), [], "nothing new")
 
         var queue = AnnouncementQueue()
         announced.forEach { queue.add($0) }
         XCTAssertEqual(queue.take(stillTrue: tools.stillTrue),
-                       "[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done.")
+                       "[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done")
 
         // Their own instruction just caused it: no announcement.
         agents.set("o/1", .working)
@@ -348,13 +355,13 @@ final class VoiceToolsTests: XCTestCase {
         XCTAssertEqual(tools.update(), [])
         clock.time += 5
         agents.set("o/1", .done)
-        XCTAssertEqual(tools.update().map(\.text), ["crew is done."])
+        XCTAssertEqual(tools.update().map(\.text), ["crew is done"])
 
         // Names shared across computers get the computer.
         agents.set("d/1", .working)
         _ = tools.update()
         agents.set("d/1", .needsYou)
-        XCTAssertEqual(tools.update().map(\.text), ["monorepo on devbox needs you."])
+        XCTAssertEqual(tools.update().map(\.text), ["monorepo on devbox needs you"])
     }
 
     func testQueueCollapsesAndDropsStale() {
@@ -466,7 +473,7 @@ final class VoiceSessionTests: XCTestCase {
         socket.server(#"{"setupComplete": {}}"#)
         XCTAssertEqual(session.state, .listening)
 
-        // An unexpected close: back off, 1 s, then 2 s, then resume.
+        // An unexpected close: back off 1 s, and resume.
         socket.serverCloses(1011, "Internal error")
         XCTAssertEqual(sockets.count, 2)
         clock.advance(0.9)
@@ -474,21 +481,35 @@ final class VoiceSessionTests: XCTestCase {
         clock.advance(0.2)
         XCTAssertEqual(sockets.count, 3)
         XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], ["handle": "h1"])
+        // A close with no reason: back off 2 s, still resuming.
         socket.serverCloses(nil, nil)
         clock.advance(1.5)
         XCTAssertEqual(sockets.count, 3)
         clock.advance(1)
         XCTAssertEqual(sockets.count, 4)
-        XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], [:], "a handle that didn't resume is dropped")
+        XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], ["handle": "h1"])
+        // It won't resume (1008 before setup): once more, afresh, at once.
+        socket.serverCloses(1008, "Session handle expired")
+        XCTAssertEqual(sockets.count, 5)
+        XCTAssertEqual(socket.sent[0]["setup"]["sessionResumption"], [:])
         socket.server(#"{"setupComplete": {}}"#)
         XCTAssertEqual(session.state, .listening)
+        // 1008 once set up is just a lost connection.
+        socket.serverCloses(1008, "Policy")
+        clock.advance(1.1)
+        XCTAssertEqual(sockets.count, 6)
 
         // A bad key is final.
         socket.serverCloses(1008, "API key not valid. Please pass a valid API key.")
         XCTAssertEqual(session.state, .error("Gemini didn't accept the API key. Check it in Settings."))
         clock.advance(60)
-        XCTAssertEqual(sockets.count, 4)
+        XCTAssertEqual(sockets.count, 6)
         XCTAssertFalse(session.isOn)
+    }
+
+    func testDeclarationsFromTheBundledSpec() {
+        session.start(.init(apiKey: "k", voice: "", prompt: "p", declarations: [["name": "only"]]))
+        XCTAssertEqual(socket.sent[0]["setup"]["tools"][0]["functionDeclarations"], [["name": "only"]])
     }
 
     func testCancelledCallsGetNoResponse() {
@@ -545,8 +566,11 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertTrue(socket.sent("clientContent").isEmpty)
         session.playbackChanged(playing: false)
         session.tick()
+        XCTAssertTrue(socket.sent("clientContent").isEmpty, "the supervisor only just stopped")
+        clock.advance(0.6)
+        session.tick()
         let sent = socket.sent("clientContent")
-        XCTAssertEqual(sent, [GeminiLive.text("[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done.")])
+        XCTAssertEqual(sent, [GeminiLive.text("[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done")])
         XCTAssertEqual(session.state, .thinking)
         XCTAssertEqual(session.pendingAnnouncements, 0)
         // No reply ever comes: stop showing thinking.

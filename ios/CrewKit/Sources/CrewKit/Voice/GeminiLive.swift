@@ -27,9 +27,21 @@ public enum GeminiLive {
 
     public static let toolDeclarations: JSON = (try? JSON.parse(toolDeclarationsText)) ?? []
 
+    /// The declarations from SPEC.md's text, as the apps read them at run
+    /// time from the bundled copy; nil if it has no such block.
+    public static func declarations(fromSpec spec: String) -> JSON? {
+        guard let start = spec.range(of: "Declarations, given to the model verbatim"),
+              let open = spec.range(of: "```json\n", range: start.upperBound..<spec.endIndex),
+              let close = spec.range(of: "```", range: open.upperBound..<spec.endIndex),
+              let json = try? JSON.parse(String(spec[open.upperBound..<close.lowerBound])),
+              !json.array.isEmpty else { return nil }
+        return json
+    }
+
     /// The first message: everything the session is set up with. `handle`
     /// resumes an earlier session.
-    public static func setup(instruction: String, voice: String, vocabulary: [String], handle: String?) -> JSON {
+    public static func setup(instruction: String, voice: String, vocabulary: [String], handle: String?,
+                             declarations: JSON = toolDeclarations) -> JSON {
         var resumption: [String: JSON] = [:]
         if let handle { resumption["handle"] = .string(handle) }
         return ["setup": [
@@ -39,7 +51,7 @@ public enum GeminiLive {
                 "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": .string(voice.isEmpty ? defaultVoice : voice)]]],
             ],
             "systemInstruction": ["parts": [["text": .string(instruction)]]],
-            "tools": [["functionDeclarations": toolDeclarations]],
+            "tools": [["functionDeclarations": declarations]],
             "inputAudioTranscription": ["customVocabulary": JSON(vocabulary)],
             "outputAudioTranscription": [:],
             "sessionResumption": .object(resumption),

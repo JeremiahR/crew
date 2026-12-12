@@ -51,11 +51,14 @@ public final class VoiceSession {
         public var voice: String
         /// share/voice/prompt.md.
         public var prompt: String
+        /// The tools, from SPEC.md; nil for the copy built in.
+        public var declarations: JSON?
 
-        public init(apiKey: String, voice: String, prompt: String) {
+        public init(apiKey: String, voice: String, prompt: String, declarations: JSON? = nil) {
             self.apiKey = apiKey
             self.voice = voice
             self.prompt = prompt
+            self.declarations = declarations
         }
     }
 
@@ -93,11 +96,16 @@ public final class VoiceSession {
     private var modelTurn = false
     private var playing = false
     private var lastSpeech = Date.distantPast
+    private var lastSupervisor = Date.distantPast
+    /// Starting afresh after a refused resumption is tried once.
+    private var retriedFresh = false
     private var announcements = AnnouncementQueue()
     private var nextLine = 0
 
     /// How long without hearing the person before an announcement may go.
     public static let quietBeforeAnnouncing: TimeInterval = 1.5
+    /// And without the supervisor speaking.
+    public static let quietAfterSupervisor: TimeInterval = 0.5
     /// Longest to show "thinking" for a reply that doesn't come.
     public static let replyTimeout: TimeInterval = 12
 
@@ -130,6 +138,7 @@ public final class VoiceSession {
         }
         self.configuration = configuration
         failures = 0
+        retriedFresh = false
         handle = nil
         _ = tools.update()
         connect()
@@ -169,7 +178,8 @@ public final class VoiceSession {
         usedHandle = handle != nil
         let instruction = configuration.prompt + "\n\n" + tools.roster()
         send(GeminiLive.setup(instruction: instruction, voice: configuration.voice,
-                              vocabulary: tools.vocabulary(), handle: handle))
+                              vocabulary: tools.vocabulary(), handle: handle,
+                              declarations: configuration.declarations ?? GeminiLive.toolDeclarations))
     }
 
     private func onQueue(_ block: @escaping (VoiceSession) -> Void) {
@@ -192,14 +202,21 @@ public final class VoiceSession {
         awaitingReplySince = nil
         modelTurn = false
         let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let lasting = VoiceSession.lastingProblem(code: code, reason: reason) {
-            append(.notice, lasting, open: false)
+        // Refused before setup completed: a bad key, a bad setup, or a
+        // handle it won't resume from.
+        if !wasReady, let refusal = VoiceSession.refusal(code: code, reason: reason) {
+            if usedHandle && !retriedFresh {
+                handle = nil
+                retriedFresh = true
+                append(.notice, "Couldn't resume the conversation; starting a new one.", open: false)
+                connect()
+                return
+            }
+            append(.notice, refusal, open: false)
             configuration = nil
-            setState(.error(lasting))
+            setState(.error(refusal))
             return
         }
-        // A handle the server won't resume from: start afresh next time.
-        if !wasReady && usedHandle { handle = nil }
         failures += 1
         let delay = min(30, pow(2, Double(failures - 1)))
         append(.notice, reason.isEmpty ? "Lost the connection. Trying again." : "Lost the connection (\(reason)). Trying again.",
@@ -212,20 +229,15 @@ public final class VoiceSession {
         }
     }
 
-    /// Problems trying again won't fix, in words; nil for ones it might.
-    static func lastingProblem(code: Int?, reason: String) -> String? {
+    /// A close before setup completed that trying again won't fix (1007,
+    /// 1008, or a refused key), in words; nil for ones it might.
+    static func refusal(code: Int?, reason: String) -> String? {
         let lower = reason.lowercased()
-        if lower.contains("api key") || lower.contains("api_key") || lower.contains("unauthenticated")
-            || lower.contains("permission denied") {
-            return "Gemini didn't accept the API key. Check it in Settings."
-        }
-        if lower.contains("not found") || lower.contains("not supported") || lower.contains("invalid argument") {
-            return "Gemini refused the session: \(reason)"
-        }
-        if code == 1007 || code == 1008 {
-            return reason.isEmpty ? "Gemini refused the session." : "Gemini refused the session: \(reason)"
-        }
-        return nil
+        let badKey = lower.contains("api key") || lower.contains("api_key") || lower.contains("unauthenticated")
+            || lower.contains("permission denied")
+        guard badKey || code == 1007 || code == 1008 else { return nil }
+        if badKey { return "Gemini didn't accept the API key. Check it in Settings." }
+        return reason.isEmpty ? "Gemini refused the session." : "Gemini refused the session: \(reason)"
     }
 
     // MARK: Receiving
@@ -244,14 +256,17 @@ public final class VoiceSession {
         case .setupComplete:
             ready = true
             failures = 0
+            retriedFresh = false
             if muted || paused { send(GeminiLive.audioStreamEnd) }
             updateState()
         case .audio(let pcm):
+            lastSupervisor = now()
             modelTurn = true
             awaitingReplySince = nil
             onAudio?(pcm)
             updateState()
         case .outputTranscription(let text):
+            lastSupervisor = now()
             modelTurn = true
             awaitingReplySince = nil
             append(.supervisor, text)
@@ -330,6 +345,7 @@ public final class VoiceSession {
     public func playbackChanged(playing: Bool) {
         guard playing != self.playing else { return }
         self.playing = playing
+        lastSupervisor = now()
         updateState()
     }
 
@@ -361,6 +377,7 @@ public final class VoiceSession {
     private var canAnnounce: Bool {
         ready && !paused && !playing && !modelTurn && pendingCalls.isEmpty && awaitingReplySince == nil
             && now().timeIntervalSince(lastSpeech) >= VoiceSession.quietBeforeAnnouncing
+            && now().timeIntervalSince(lastSupervisor) >= VoiceSession.quietAfterSupervisor
     }
 
     private func deliver() {
