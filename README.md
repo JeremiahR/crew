@@ -4,9 +4,15 @@
 
 A harness of harnesses. Run Claude Code, Antigravity and Codex in real terminals in a
 single window with persistence across sessions, support for remote computers over SSH, 
-good keyboard shortcuts and organization. iPhone support coming soon.
+good keyboard shortcuts and organization. Watch and answer your agents from
+your iPhone, too.
 
 _Coming soon_: shared state across machines and phones.
+
+**iPhone app (beta).** It's on TestFlight: to be added as a tester,
+[get in touch](https://github.com/mhudack). Or build it yourself from the
+[`ios` branch](https://github.com/mhudack/crew/tree/ios/ios), whose
+[README](https://github.com/mhudack/crew/blob/ios/ios/README.md) has the steps.
 
 - **Every agent in the sidebar**: its name, its folder or the title the agent
   sets, and a dot for what it's doing. A pulsing accent dot means it's
