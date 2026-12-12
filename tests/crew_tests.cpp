@@ -331,7 +331,10 @@ private slots:
         terminal->attach(10, 40);
         QVERIFY(terminal->running());
         QTRY_VERIFY(screen(terminal).contains("ready 10 40"));
-        QVERIFY(screen(terminal).contains(QDir(dir.path()).canonicalPath()) || screen(terminal).contains(dir.path()));
+        // macOS's temporary folders are longer than the 40 columns, so the
+        // path wraps onto the next line.
+        const QString unwrapped = screen(terminal).remove('\n');
+        QVERIFY(unwrapped.contains(QDir(dir.path()).canonicalPath()) || unwrapped.contains(dir.path()));
 
         terminal->character('h', VTERM_MOD_NONE);
         terminal->character('i', VTERM_MOD_NONE);
