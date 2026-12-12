@@ -26,12 +26,20 @@ final class VoiceAudio: @unchecked Sendable {
     private let sendFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
 
     private var running = false
+    /// Holds a WAV file's streaming (debug input only).
+    var holdFile: Bool {
+        get { file?.hold ?? false }
+        set { file?.hold = newValue }
+    }
     private var observers: [NSObjectProtocol] = []
     private var capture: Capture?
     private var file: FilePump?
     private var queued = 0
     private var generation = 0
     private var restarting = false
+    /// When the engine last started: starting (voice processing) changes
+    /// the configuration itself, which mustn't start it again.
+    private var started = Date.distantPast
 
     /// Bytes in a 100 ms chunk at 16 kHz Int16.
     static let chunkBytes = 3_200
@@ -121,6 +129,7 @@ final class VoiceAudio: @unchecked Sendable {
         engine.prepare()
         try engine.start()
         player.play()
+        started = Date()
     }
 
     private func stopEngine() {
@@ -134,8 +143,9 @@ final class VoiceAudio: @unchecked Sendable {
     }
 
     /// Starts again after the route or the hardware's format changed.
-    private func restart() {
+    private func restart(always: Bool = false) {
         guard running, !restarting else { return }
+        if !always && Date().timeIntervalSince(started) < 1 { return }
         restarting = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self else { return }
@@ -165,7 +175,7 @@ final class VoiceAudio: @unchecked Sendable {
                 self.onInterrupted?(true)
             case .ended:
                 self.onInterrupted?(false)
-                self.restart()
+                self.restart(always: true)
             @unknown default:
                 break
             }
@@ -186,7 +196,7 @@ final class VoiceAudio: @unchecked Sendable {
             [weak self] _ in self?.restart()
         })
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session,
-                                            queue: .main) { [weak self] _ in self?.restart() })
+                                            queue: .main) { [weak self] _ in self?.restart(always: true) })
     }
 
     // MARK: Playing
@@ -309,6 +319,13 @@ private final class FilePump: @unchecked Sendable {
     private let send: (Data) -> Void
     private var offset = 0
     private var timer: DispatchSourceTimer?
+    private let lock = NSLock()
+    private var held = false
+    /// Waits where it is: nothing goes while held.
+    var hold: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return held }
+        set { lock.lock(); held = newValue; lock.unlock() }
+    }
 
     init(url: URL, format: AVAudioFormat, send: @escaping (Data) -> Void) throws {
         let file = try AVAudioFile(forReading: url)
@@ -340,7 +357,7 @@ private final class FilePump: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "crew.voice.wav"))
         timer.schedule(deadline: .now() + 0.5, repeating: 0.1)
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, !self.hold else { return }
             let size = VoiceAudio.chunkBytes
             if self.offset < self.pcm.count {
                 let end = min(self.offset + size, self.pcm.count)

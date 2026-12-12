@@ -100,7 +100,7 @@ final class VoiceModel {
             }
             // Keep connections to the computers while talking, even locked.
             app.connectAll()
-            session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt))
+            session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations))
             ticker?.invalidate()
             ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.session.tick() }
@@ -125,6 +125,9 @@ final class VoiceModel {
 
     private func stateChanged(_ new: VoiceState) {
         state = new
+        // A recording in place of the mic waits while the supervisor
+        // speaks or a reply is on its way (there's no barge-in from a file).
+        audio.holdFile = new == .speaking || new == .thinking
         // A problem that ended the session: let the audio go.
         if case .error = new, !session.isOn {
             ticker?.invalidate()
@@ -165,6 +168,15 @@ final class VoiceModel {
     }
 
     var keyHint: String? { GeminiKey.load().map(GeminiKey.hint) }
+
+    /// The tools, read from share/voice/SPEC.md, bundled with the app, as
+    /// the desktop reads them; nil falls back to CrewKit's copy (the same
+    /// text, which a test checks).
+    static let declarations: JSON? = {
+        guard let url = Bundle.main.url(forResource: "SPEC", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return GeminiLive.declarations(fromSpec: text)
+    }()
 
     /// share/voice/prompt.md, bundled with the app.
     static let prompt: String = {
@@ -233,7 +245,16 @@ final class AppAgents: VoiceAgentSource {
     func type(_ id: String, _ text: String) {
         guard let found = find(id) else { return }
         let (host, agent) = found
-        MainActor.assumeIsolated { host.say(agent, text) }
+        MainActor.assumeIsolated {
+            // The text as a paste (crewd brackets it when the terminal has
+            // bracketed paste on), then Enter on its own, 100 ms later, as
+            // the desktop does: some agents take an Enter inside a paste as
+            // a new line.
+            host.connection.paste(agent, text)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                MainActor.assumeIsolated { host.key(agent, .enter) }
+            }
+        }
     }
 
     func press(_ id: String, _ input: AnswerInput) {

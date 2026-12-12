@@ -24,8 +24,11 @@ targets:
     scheme: {}
     sources:
       - path: Crew
-      # The voice supervisor's system prompt, shared with the desktop app.
+      # The voice supervisor's system prompt, and the spec its tool
+      # declarations are read from, shared with the desktop app.
       - path: ../share/voice/prompt.md
+        buildPhase: resources
+      - path: ../share/voice/SPEC.md
         buildPhase: resources
     # Keys the generated Info.plist can't take; merged with the
     # INFOPLIST_KEY_ settings below.
