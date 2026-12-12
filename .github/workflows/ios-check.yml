@@ -1,0 +1,55 @@
+name: iPhone check
+
+# CrewKit's tests on a Mac, and a build of the app for the simulator: fast
+# compile errors for branches that change the iPhone app. (TestFlight
+# uploads are testflight.yml.)
+
+on:
+  push:
+    branches: [voice-ios]
+    paths: [ios/**, share/voice/**, .github/workflows/ios-check.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Test CrewKit and build the app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Test CrewKit
+        run: cd ios/CrewKit && swift test
+
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen
+
+      - name: Build the app for the simulator
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project ios/Crew.xcodeproj -scheme Crew -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/build.log" | grep -E 'error:|warning:|BUILD' || true
+          grep -q 'BUILD SUCCEEDED' "$RUNNER_TEMP/build.log"
+
+      - name: Keep the generated project
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodeproj
+          path: |
+            ios/Crew.xcodeproj/project.pbxproj
+            ios/Crew/Info.plist
