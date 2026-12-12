@@ -44,6 +44,13 @@ activity/kind/msg) and already send (input bytes).
 }}
 ```
 
+Always set the language: `generationConfig.speechConfig.languageCode` and
+`inputAudioTranscription.languageCodes: [<same>]`, from the device's locale
+as BCP-47 (`en-US` when unknown), and add a last line to the system
+instruction: `Always speak English (en-US), and expect the person to speak
+it too.` Left to guess from a quiet microphone, the model has answered in
+Korean.
+
 Wait for `{"setupComplete": {}}` before sending audio.
 
 Roster appended to the system instruction, refreshed on reconnect:

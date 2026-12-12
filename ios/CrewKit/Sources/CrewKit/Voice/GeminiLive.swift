@@ -41,22 +41,32 @@ public enum GeminiLive {
     /// The first message: everything the session is set up with. `handle`
     /// resumes an earlier session.
     public static func setup(instruction: String, voice: String, vocabulary: [String], handle: String?,
-                             declarations: JSON = toolDeclarations) -> JSON {
+                             declarations: JSON = toolDeclarations, language: String = "en-US") -> JSON {
         var resumption: [String: JSON] = [:]
         if let handle { resumption["handle"] = .string(handle) }
         return ["setup": [
             "model": .string(model),
             "generationConfig": [
                 "responseModalities": ["AUDIO"],
-                "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": .string(voice.isEmpty ? defaultVoice : voice)]]],
+                "speechConfig": ["languageCode": .string(language), "voiceConfig": ["prebuiltVoiceConfig": ["voiceName": .string(voice.isEmpty ? defaultVoice : voice)]]],
             ],
             "systemInstruction": ["parts": [["text": .string(instruction)]]],
             "tools": [["functionDeclarations": declarations]],
-            "inputAudioTranscription": ["customVocabulary": JSON(vocabulary)],
+            "inputAudioTranscription": ["customVocabulary": JSON(vocabulary), "languageCodes": [.string(language)]],
             "outputAudioTranscription": [:],
             "sessionResumption": .object(resumption),
             "contextWindowCompression": ["slidingWindow": [:]],
         ]]
+    }
+
+    /// The device's language as BCP-47 ("en-US"), and its name in English,
+    /// for telling the model outright: left to guess from a quiet
+    /// microphone, it has answered in Korean.
+    public static func language(_ locale: Locale = .current) -> (code: String, name: String) {
+        guard let language = locale.language.languageCode?.identifier,
+              let region = locale.region?.identifier else { return ("en-US", "English") }
+        let name = Locale(identifier: "en").localizedString(forLanguageCode: language) ?? "English"
+        return ("\(language)-\(region)", name)
     }
 
     /// 16 kHz mono s16le PCM from the microphone.

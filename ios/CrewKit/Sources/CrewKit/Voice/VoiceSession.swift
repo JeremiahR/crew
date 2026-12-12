@@ -181,10 +181,13 @@ public final class VoiceSession {
             onMessage: { [weak self] data in self?.onQueue { $0.received(data, generation: current) } },
             onClose: { [weak self] code, reason in self?.onQueue { $0.closed(code: code, reason: reason, generation: current) } })
         usedHandle = handle != nil
+        let language = GeminiLive.language()
         let instruction = configuration.prompt + "\n\n" + tools.roster()
+            + "\n\nAlways speak \(language.name) (\(language.code)), and expect the person to speak it too."
         send(GeminiLive.setup(instruction: instruction, voice: configuration.voice,
                               vocabulary: tools.vocabulary(), handle: handle,
-                              declarations: configuration.declarations ?? GeminiLive.toolDeclarations))
+                              declarations: configuration.declarations ?? GeminiLive.toolDeclarations,
+                              language: language.code))
     }
 
     private func onQueue(_ block: @escaping (VoiceSession) -> Void) {
