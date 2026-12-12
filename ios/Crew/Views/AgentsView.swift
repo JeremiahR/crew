@@ -25,6 +25,9 @@ struct AgentsView: View {
                     .accessibilityLabel("Computers")
             }
             ToolbarItem(placement: .topBarTrailing) {
+                VoiceButton()
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Button { showingNewAgent = true } label: { Image(systemName: "plus") }
                     .disabled(model.connectedHosts.isEmpty)
                     .accessibilityLabel("New agent")

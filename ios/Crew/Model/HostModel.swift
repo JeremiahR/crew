@@ -28,6 +28,12 @@ final class HostModel {
 
     /// Called with the host key the computer presented the first time.
     @ObservationIgnored var onHostKey: ((String) -> Void)?
+    /// The state or the agents changed.
+    @ObservationIgnored var onChange: (() -> Void)?
+    /// Terminals a view has attached, and ones the voice supervisor is
+    /// reading: each is detached only when neither wants it.
+    @ObservationIgnored private var viewAttached: Set<String> = []
+    @ObservationIgnored private var voiceReading: [String: Int] = [:]
 
     init(computer: Computer, key: PhoneKey) {
         self.computer = computer
@@ -127,15 +133,58 @@ final class HostModel {
                 self.connection.connect()
             }
         }
+        onChange?()
     }
 
     // MARK: Agents and terminals
 
-    func attach(_ id: String, rows: Int, columns: Int) { connection.attach(id, rows: rows, columns: columns) }
-    func detach(_ id: String) { connection.detach(id) }
+    func attach(_ id: String, rows: Int, columns: Int) {
+        viewAttached.insert(id)
+        connection.attach(id, rows: rows, columns: columns)
+    }
+
+    func detach(_ id: String) {
+        viewAttached.remove(id)
+        if voiceReading[id] == nil { connection.detach(id) }
+    }
+
+    /// The size the voice supervisor reads a terminal at when nothing here
+    /// shows it. (Attaching sets the terminal's size; crewd has no way to
+    /// look without.)
+    static let readingSize = (rows: 50, columns: 100)
+
+    /// The visible screen, one string per row, for the voice supervisor.
+    /// A terminal nothing here watches is attached for the moment it takes.
+    func readScreen(_ id: String) async -> [String]? {
+        guard state == .connected, agent(id) != nil else { return nil }
+        if let screen = connection.screens[id], screen.hasContent {
+            return screen.screen.map(Rows.text)
+        }
+        voiceReading[id, default: 0] += 1
+        defer {
+            voiceReading[id, default: 1] -= 1
+            if voiceReading[id] == 0 {
+                voiceReading[id] = nil
+                if !viewAttached.contains(id) { connection.detach(id) }
+            }
+        }
+        if !viewAttached.contains(id) && voiceReading[id] == 1 {
+            connection.attach(id, rows: Self.readingSize.rows, columns: Self.readingSize.columns)
+        }
+        // The snapshot, then a moment for the agent to redraw at this size.
+        for _ in 0..<40 {
+            if connection.screens[id]?.hasContent == true { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard connection.screens[id]?.hasContent == true else { return nil }
+        try? await Task.sleep(for: .milliseconds(400))
+        return connection.screens[id]?.screen.map(Rows.text)
+    }
     func view(_ id: String) { connection.view(id) }
     func unview(_ id: String) { connection.unview(id) }
 
+    /// A message: the text as a paste (crewd brackets it when the terminal
+    /// asks for that), then Enter on its own.
     func say(_ id: String, _ text: String) { connection.say(id, text) }
     func key(_ id: String, _ key: Key, _ modifiers: Modifiers = []) { connection.key(id, key, modifiers) }
     func character(_ id: String, _ scalar: Unicode.Scalar, _ modifiers: Modifiers = []) {

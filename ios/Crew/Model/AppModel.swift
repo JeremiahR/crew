@@ -14,6 +14,8 @@ final class AppModel {
     private(set) var key: PhoneKey?
     private(set) var keyError: String?
     var path: [AgentRef] = []
+    /// Some computer's state or agents changed (for the voice supervisor).
+    @ObservationIgnored var onAgentsChanged: (() -> Void)?
 
     init() {
         do {
@@ -29,6 +31,7 @@ final class AppModel {
         guard let key else { return }
         let host = HostModel(computer: computer, key: key)
         host.onHostKey = { [weak self] hostKey in self?.pin(computer.id, hostKey) }
+        host.onChange = { [weak self] in self?.onAgentsChanged?() }
         hosts[computer.id] = host
     }
 
@@ -52,6 +55,7 @@ final class AppModel {
         hosts[id]?.disconnect()
         hosts[id] = nil
         computers.removeAll { $0.id == id }
+        onAgentsChanged?()
         path.removeAll { $0.computer == id }
         ComputerStore.save(computers)
     }
@@ -108,7 +112,7 @@ final class AppModel {
     /// Agents that want you, on every computer.
     var waiting: [Entry] {
         orderedHosts.flatMap { host in
-            host.agents.filter { $0.attention }.map { Entry(host: host, agent: $0) }
+            host.agents.filter { $0.attention || $0.needsYou }.map { Entry(host: host, agent: $0) }
         }
     }
 

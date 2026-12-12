@@ -57,6 +57,9 @@ struct AgentView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                VoiceButton()
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("Rename", systemImage: "pencil") {
                         newName = agent?.name ?? ""
