@@ -1,0 +1,298 @@
+import CrewKit
+import Foundation
+import Observation
+
+/// The voice supervisor, for SwiftUI: one spoken conversation about every
+/// agent on every computer (share/voice/SPEC.md). It joins CrewKit's
+/// VoiceSession to the phone's audio and to the app's computers.
+@MainActor
+@Observable
+final class VoiceModel {
+    private(set) var state: VoiceState = .off
+    private(set) var transcript: [VoiceLine] = []
+    private(set) var muted = false
+    private(set) var hasKey = GeminiKey.load() != nil
+    /// One line about the plumbing: what the microphone gives, how loud,
+    /// what went to Gemini and what came back. Shown small under the bar.
+    private(set) var diagnostics = ""
+    var showingTranscript = false
+    var showingSettings = false
+
+    @ObservationIgnored private let app: AppModel
+    @ObservationIgnored private let source: AppAgents
+    @ObservationIgnored private let session: VoiceSession
+    @ObservationIgnored private let audio = VoiceAudio()
+    @ObservationIgnored private var ticker: Timer?
+    @ObservationIgnored private var starting = false
+
+    init(app: AppModel) {
+        self.app = app
+        source = AppAgents(app: app)
+        session = VoiceSession(tools: VoiceTools(source: source)) { key in GeminiSocket(apiKey: key) }
+
+        session.onState = { [weak self] state in
+            MainActor.assumeIsolated { self?.stateChanged(state) }
+        }
+        session.onTranscript = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.transcript = self.session.transcript
+            }
+        }
+        session.onAudio = { [weak self] pcm in
+            MainActor.assumeIsolated { self?.audio.play(pcm) }
+        }
+        session.onInterrupted = { [weak self] in
+            MainActor.assumeIsolated { self?.audio.flush() }
+        }
+        audio.onChunk = { [weak self] pcm in
+            MainActor.assumeIsolated { self?.session.sendAudio(pcm) }
+        }
+        audio.onSpeech = { [weak self] in
+            MainActor.assumeIsolated { self?.session.heardSpeech() }
+        }
+        audio.onPlaying = { [weak self] playing in
+            MainActor.assumeIsolated { self?.session.playbackChanged(playing: playing) }
+        }
+        audio.onInterrupted = { [weak self] began in
+            MainActor.assumeIsolated { self?.session.setPaused(began) }
+        }
+        audio.onProblem = { [weak self] problem in
+            MainActor.assumeIsolated { self?.state = .error(problem) }
+        }
+        app.onAgentsChanged = { [weak self] in
+            MainActor.assumeIsolated { self?.session.agentsChanged() }
+        }
+    }
+
+    var isOn: Bool { state != .off && !isStoppedError }
+
+    /// An error that ended the session (as opposed to one it's recovering
+    /// from).
+    private var isStoppedError: Bool {
+        if case .error = state { return !session.isOn }
+        return false
+    }
+
+    // MARK: Starting and stopping
+
+    func toggle() {
+        if isOn { stop() } else { start() }
+    }
+
+    func start() {
+        guard !starting, !session.isOn else { return }
+        guard let key = GeminiKey.load() else {
+            hasKey = false
+            state = .error("Add your Gemini API key to talk to your agents.")
+            openSettings()
+            return
+        }
+        starting = true
+        Task {
+            defer { starting = false }
+            guard await VoiceAudio.requestMicrophone() else {
+                state = .error("Crew can't use the microphone. Allow it in Settings → Privacy & Security → Microphone.")
+                return
+            }
+            do {
+                try audio.start()
+            } catch {
+                state = .error("The audio couldn't start: \(error.localizedDescription)")
+                return
+            }
+            // Keep connections to the computers while talking, even locked.
+            app.connectAll()
+            session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations))
+            ticker?.invalidate()
+            ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.session.tick()
+                    self.audio.check()
+                    self.updateDiagnostics()
+                }
+            }
+        }
+    }
+
+    func stop() {
+        ticker?.invalidate()
+        ticker = nil
+        session.stop()
+        audio.stop()
+        muted = false
+        session.setMuted(false)
+        state = .off
+    }
+
+    private func updateDiagnostics() {
+        let bars = min(5, Int((audio.level * 100).squareRoot() * 1.2))
+        let meter = String(repeating: "▮", count: bars) + String(repeating: "▯", count: 5 - bars)
+        var line = "mic \(audio.inputDescription) \(meter) · sent \(session.audioSent) · got \(session.messagesReceived) · heard \(session.heardPieces)"
+        if audio.restarts > 0 { line += " · restarts \(audio.restarts)" }
+        diagnostics = line
+    }
+
+    func toggleMute() {
+        muted.toggle()
+        session.setMuted(muted)
+    }
+
+    private func stateChanged(_ new: VoiceState) {
+        state = new
+        // A recording in place of the mic waits while the supervisor
+        // speaks or a reply is on its way (there's no barge-in from a file).
+        audio.holdFile = new == .speaking || new == .thinking
+        // A problem that ended the session: let the audio go.
+        if case .error = new, !session.isOn {
+            ticker?.invalidate()
+            ticker = nil
+            audio.stop()
+        }
+    }
+
+    func clearTranscript() { session.clearTranscript() }
+
+    /// Opens Voice settings, closing the transcript first if it's open
+    /// (one sheet at a time).
+    func openSettings() {
+        guard showingTranscript else {
+            showingSettings = true
+            return
+        }
+        showingTranscript = false
+        Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            showingSettings = true
+        }
+    }
+
+    // MARK: The key
+
+    func saveKey(_ key: String) -> Bool {
+        let saved = GeminiKey.save(key)
+        hasKey = GeminiKey.load() != nil
+        if saved, case .error = state, !session.isOn { state = .off }
+        return saved
+    }
+
+    func removeKey() {
+        stop()
+        GeminiKey.delete()
+        hasKey = false
+    }
+
+    var keyHint: String? { GeminiKey.load().map(GeminiKey.hint) }
+
+    /// The tools, read from share/voice/SPEC.md, bundled with the app, as
+    /// the desktop reads them; nil falls back to CrewKit's copy (the same
+    /// text, which a test checks).
+    static let declarations: JSON? = {
+        guard let url = Bundle.main.url(forResource: "SPEC", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return GeminiLive.declarations(fromSpec: text)
+    }()
+
+    /// share/voice/prompt.md, bundled with the app.
+    static let prompt: String = {
+        guard let url = Bundle.main.url(forResource: "prompt", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return "You are Crew's voice supervisor. Use the tools for anything about the agents."
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }()
+}
+
+/// Every agent on every computer, for the supervisor's tools. An agent's id
+/// here is `<computer id>/<agent id>`.
+final class AppAgents: VoiceAgentSource {
+    private weak var app: AppModel?
+
+    init(app: AppModel) { self.app = app }
+
+    private func find(_ id: String) -> (HostModel, String)? {
+        MainActor.assumeIsolated {
+            guard let app, let slash = id.firstIndex(of: "/"), let computer = UUID(uuidString: String(id[..<slash])),
+                  let host = app.host(computer) else { return nil }
+            return (host, String(id[id.index(after: slash)...]))
+        }
+    }
+
+    var voiceAgents: [VoiceAgent] {
+        MainActor.assumeIsolated {
+            guard let app else { return [] }
+            return app.orderedHosts.flatMap { host -> [VoiceAgent] in
+                let reachable = host.state == .connected
+                let tellsWaiting = Self.tellsWaiting(host.connection.welcome?.crewdVersion ?? "")
+                return host.agents.map { agent in
+                    VoiceAgent(id: "\(host.computer.id.uuidString)/\(agent.id)", name: agent.name,
+                               agent: agent.agentName, folder: host.displayPath(agent.directory), computer: host.name,
+                               state: VoiceAgent.state(of: agent, reachable: reachable),
+                               question: agent.message, kind: agent.kind, failed: agent.failed,
+                               tellsWaiting: tellsWaiting)
+                }
+            }
+        }
+    }
+
+    /// crewd 0.4 and later say when an agent is waiting.
+    static func tellsWaiting(_ version: String) -> Bool {
+        let parts = version.split(separator: ".").compactMap { Int($0) }
+        guard parts.count >= 2 else { return false }
+        return parts[0] > 0 || parts[1] >= 4
+    }
+
+    var focusedAgent: String? {
+        MainActor.assumeIsolated {
+            guard let ref = app?.path.last else { return nil }
+            return "\(ref.computer.uuidString)/\(ref.agent)"
+        }
+    }
+
+    func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) {
+        guard let found = find(id) else { return completion(nil) }
+        let (host, agent) = found
+        Task { @MainActor in
+            completion(await host.readScreen(agent))
+        }
+    }
+
+    func type(_ id: String, _ text: String) {
+        guard let found = find(id) else { return }
+        let (host, agent) = found
+        MainActor.assumeIsolated {
+            // The text as a paste (crewd brackets it when the terminal has
+            // bracketed paste on), then Enter on its own, 100 ms later, as
+            // the desktop does: some agents take an Enter inside a paste as
+            // a new line.
+            host.connection.paste(agent, text)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                MainActor.assumeIsolated { host.key(agent, .enter) }
+            }
+        }
+    }
+
+    func press(_ id: String, _ input: AnswerInput) {
+        guard let found = find(id) else { return }
+        let (host, agent) = found
+        MainActor.assumeIsolated {
+            switch input {
+            case .characters(let text):
+                for scalar in text.unicodeScalars { host.character(agent, scalar) }
+            case .enter:
+                host.key(agent, .enter)
+            case .escape:
+                host.key(agent, .escape)
+            }
+        }
+    }
+
+    func focus(_ id: String) {
+        guard let found = find(id) else { return }
+        let (host, agent) = found
+        MainActor.assumeIsolated {
+            app?.path = [AgentRef(computer: host.computer.id, agent: agent)]
+        }
+    }
+}

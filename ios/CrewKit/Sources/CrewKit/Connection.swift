@@ -1,0 +1,310 @@
+import Foundation
+
+/// A connection to one computer's crewd: its agents, and the terminals being
+/// watched. It does what the window's Host and Session do (src/host.cpp,
+/// src/session.cpp), without Qt.
+///
+/// Use it only on `queue` (the main queue unless told otherwise): its
+/// callbacks come there too.
+public final class Connection {
+    public enum State: Equatable, Sendable {
+        case disconnected
+        case connecting
+        case connected
+        /// crewd there speaks another version of the protocol.
+        case incompatible(version: Int)
+        /// It went away, or couldn't be reached; `reason` is what ssh or
+        /// crewd said, when anything.
+        case failed(reason: String?)
+    }
+
+    public let queue: DispatchQueue
+    public private(set) var state: State = .disconnected
+    public private(set) var welcome: Welcome?
+    /// Every agent, in the order the user put them in.
+    public private(set) var agents: [Agent] = []
+    /// Folders agents were last started in, newest first.
+    public private(set) var recent: [String] = []
+    /// The terminals attached, by agent id.
+    public private(set) var screens: [String: Screen] = [:]
+
+    /// The state, the agents or recent changed.
+    public var onChange: (() -> Void)?
+    /// A terminal's screen changed.
+    public var onScreen: ((_ id: String) -> Void)?
+    public var onBell: ((_ id: String) -> Void)?
+
+    private let makeTransport: () -> Transport
+    private var transport: Transport?
+    private var generation = 0
+    private var decoder = FrameDecoder()
+    private var nextRequest: Int64 = 1
+    private var replies: [Int64: (CBOR) -> Void] = [:]
+    /// The size each attached terminal was asked for.
+    private var wanted: [String: (rows: Int, columns: Int)] = [:]
+    private var viewing: String?
+
+    public init(queue: DispatchQueue = .main, transport: @escaping () -> Transport) {
+        self.queue = queue
+        makeTransport = transport
+    }
+
+    public var isConnected: Bool { state == .connected }
+
+    public func agent(_ id: String) -> Agent? { agents.first { $0.id == id } }
+
+    /// Shows `path` with `~` for the home folder there.
+    public func displayPath(_ path: String) -> String {
+        guard let home = welcome?.home, !home.isEmpty, home != "/" else { return path }
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
+        return path
+    }
+
+    // MARK: Connecting
+
+    /// Connects, or connects again. Attached terminals are attached again
+    /// once it's connected.
+    public func connect() {
+        dropTransport()
+        generation += 1
+        let current = generation
+        decoder = FrameDecoder()
+        setState(.connecting)
+        let transport = makeTransport()
+        self.transport = transport
+        let queue = self.queue
+        transport.start(
+            onReceive: { [weak self] bytes in
+                queue.async { [weak self] in self?.received(bytes, generation: current) }
+            },
+            onClose: { [weak self] reason in
+                queue.async { [weak self] in self?.closed(reason, generation: current) }
+            })
+        transport.send(Frame.encode(["t": "hello", "v": CBOR(protocolVersion)]))
+    }
+
+    public func disconnect() {
+        dropTransport()
+        generation += 1
+        failReplies()
+        setState(.disconnected)
+    }
+
+    private func dropTransport() {
+        transport?.close()
+        transport = nil
+    }
+
+    private func setState(_ state: State) {
+        guard state != self.state else { return }
+        self.state = state
+        onChange?()
+    }
+
+    private func closed(_ reason: String?, generation: Int) {
+        guard generation == self.generation else { return }
+        // Nothing more from this transport counts.
+        self.generation += 1
+        transport = nil
+        failReplies()
+        if case .incompatible = state { return }
+        setState(.failed(reason: reason))
+    }
+
+    private func failReplies() {
+        let waiting = replies
+        replies.removeAll()
+        for (_, reply) in waiting { reply(.null) }
+    }
+
+    private func send(_ message: CBOR) {
+        guard let transport, state == .connected || message["t"] == "hello" else { return }
+        transport.send(Frame.encode(message))
+    }
+
+    private func request(_ message: CBOR, reply: @escaping (CBOR) -> Void) {
+        guard state == .connected, case .map(var map) = message else {
+            reply(.null)
+            return
+        }
+        let r = nextRequest
+        nextRequest += 1
+        map["r"] = .int(r)
+        replies[r] = reply
+        send(.map(map))
+    }
+
+    // MARK: Receiving
+
+    private func received(_ bytes: [UInt8], generation: Int) {
+        guard generation == self.generation else { return }
+        let messages: [CBOR]
+        do {
+            messages = try decoder.push(bytes)
+        } catch {
+            dropTransport()
+            closed("What came back isn't crewd's language.", generation: generation)
+            return
+        }
+        for message in messages {
+            guard generation == self.generation else { return }
+            handle(message)
+        }
+    }
+
+    private func handle(_ message: CBOR) {
+        switch message["t"].string {
+        case "welcome":
+            welcome = Welcome(message)
+            setState(.connected)
+            // Back after a reconnect: watch what was watched.
+            if let viewing { send(["t": "view", "id": CBOR(viewing)]) }
+            for (id, size) in wanted {
+                send(["t": "attach", "id": CBOR(id), "rows": CBOR(size.rows), "cols": CBOR(size.columns)])
+            }
+        case "incompatible":
+            setState(.incompatible(version: message["v"].intValue))
+            dropTransport()
+        case "sessions":
+            agents = message["list"].array.map(Agent.init)
+            recent = message["recent"].array.map(\.string)
+            let ids = Set(agents.map(\.id))
+            for id in screens.keys where !ids.contains(id) {
+                screens[id] = nil
+                wanted[id] = nil
+            }
+            onChange?()
+        case "meta":
+            let agent = Agent(message)
+            if let index = agents.firstIndex(where: { $0.id == agent.id }) {
+                agents[index] = agent
+                onChange?()
+            }
+        case "snapshot":
+            let id = message["id"].string
+            guard wanted[id] != nil else { return }
+            let screen = screens[id] ?? Screen()
+            screens[id] = screen
+            screen.apply(snapshot: message)
+            onScreen?(id)
+        case "update":
+            let id = message["id"].string
+            guard let screen = screens[id] else { return }
+            if !screen.apply(update: message), let size = wanted[id] {
+                send(["t": "attach", "id": CBOR(id), "rows": CBOR(size.rows), "cols": CBOR(size.columns)])
+            }
+            onScreen?(id)
+        case "bell":
+            onBell?(message["id"].string)
+        case "reply":
+            if let r = message["r"].int, let reply = replies.removeValue(forKey: r) {
+                reply(message)
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: Agents
+
+    /// Makes an agent; it starts when first attached. `directory` may use
+    /// `~`; empty is the home folder.
+    public func create(agent: String, directory: String, name: String = "", skipPermissions: Bool = false,
+                       completion: @escaping (Result<String, CreateProblem>) -> Void) {
+        request(["t": "create", "agent": CBOR(agent), "dir": CBOR(directory), "name": CBOR(name), "skip": CBOR(skipPermissions)]) { reply in
+            if case .text(let id) = reply["id"] {
+                completion(.success(id))
+            } else if reply.contains("problem") {
+                completion(.failure(CreateProblem(code: reply["problem"]["code"].string, argument: reply["problem"]["arg"].string)))
+            } else {
+                completion(.failure(CreateProblem(code: "unreachable", argument: "")))
+            }
+        }
+    }
+
+    /// The folders a partly typed path could go on to.
+    public func complete(_ partial: String, completion: @escaping ([String]) -> Void) {
+        request(["t": "complete", "partial": CBOR(partial)]) { reply in
+            completion(reply["list"].array.map(\.string))
+        }
+    }
+
+    public func close(_ id: String) { send(["t": "close", "id": CBOR(id)]) }
+    public func restart(_ id: String) { send(["t": "restart", "id": CBOR(id)]) }
+    public func rename(_ id: String, to name: String) { send(["t": "rename", "id": CBOR(id), "name": CBOR(name)]) }
+    public func move(_ id: String, to index: Int) { send(["t": "move", "id": CBOR(id), "to": CBOR(index)]) }
+
+    /// Stops every agent there, and crewd.
+    public func shutdown() { send(["t": "shutdown"]) }
+
+    // MARK: Terminals
+
+    /// Watches an agent's terminal, at this size; starts the agent if it
+    /// hasn't started. Attaching again at another size resizes it.
+    public func attach(_ id: String, rows: Int, columns: Int) {
+        if let size = wanted[id] {
+            guard size.rows != rows || size.columns != columns else { return }
+            wanted[id] = (rows, columns)
+            send(["t": "resize", "id": CBOR(id), "rows": CBOR(rows), "cols": CBOR(columns)])
+            return
+        }
+        wanted[id] = (rows, columns)
+        send(["t": "attach", "id": CBOR(id), "rows": CBOR(rows), "cols": CBOR(columns)])
+    }
+
+    public func detach(_ id: String) {
+        guard wanted.removeValue(forKey: id) != nil else { return }
+        screens[id] = nil
+        send(["t": "detach", "id": CBOR(id)])
+    }
+
+    /// The user is looking at this agent: clears its attention.
+    public func view(_ id: String) {
+        guard viewing != id else { return }
+        viewing = id
+        send(["t": "view", "id": CBOR(id)])
+    }
+
+    public func unview(_ id: String) {
+        guard viewing == id else { return }
+        viewing = nil
+        send(["t": "unview", "id": CBOR(id)])
+    }
+
+    // MARK: Input
+
+    private func input(_ id: String, _ key: String, _ value: CBOR) {
+        // Someone else may have made the terminal their size; typing here
+        // makes it this one's again, as the window does.
+        if let size = wanted[id], let screen = screens[id], screen.hasContent,
+           screen.rows != size.rows || screen.columns != size.columns {
+            send(["t": "resize", "id": CBOR(id), "rows": CBOR(size.rows), "cols": CBOR(size.columns)])
+        }
+        send(["t": "input", "id": CBOR(id), key: value])
+    }
+
+    public func key(_ id: String, _ key: Key, _ modifiers: Modifiers = []) {
+        input(id, "k", [CBOR(key.rawValue), CBOR(modifiers.rawValue)])
+    }
+
+    /// A function key, F1 to F12.
+    public func functionKey(_ id: String, _ n: Int, _ modifiers: Modifiers = []) {
+        input(id, "k", [CBOR(Key.function(n)), CBOR(modifiers.rawValue)])
+    }
+
+    public func character(_ id: String, _ scalar: Unicode.Scalar, _ modifiers: Modifiers = []) {
+        input(id, "c", [.int(Int64(scalar.value)), CBOR(modifiers.rawValue)])
+    }
+
+    /// Text, as a paste; line breaks become Enter.
+    public func paste(_ id: String, _ text: String) { input(id, "paste", CBOR(text)) }
+
+    /// A message, the way a person types one: the text, then Enter.
+    public func say(_ id: String, _ text: String) {
+        if !text.isEmpty { paste(id, text) }
+        key(id, .enter)
+    }
+
+    public func raw(_ id: String, _ bytes: [UInt8]) { input(id, "raw", .bytes(bytes)) }
+}
