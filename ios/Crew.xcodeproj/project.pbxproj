@@ -23,6 +23,7 @@
 		A075BD3F04C992E70DAD9BBF /* CrewKit in Frameworks */ = {isa = PBXBuildFile; productRef = 41F8C2614BE486F3E8B7B199 /* CrewKit */; };
 		A4C9EE3A19D500FC7C1DCF29 /* CrewSSH in Frameworks */ = {isa = PBXBuildFile; productRef = 29C7A853B0406433BCC8A657 /* CrewSSH */; };
 		B4DABDA33542937FDFEC4CAD /* CrewApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */; };
+		C498D1EA4379A2CED312D93A /* SPEC.md in Resources */ = {isa = PBXBuildFile; fileRef = 4F3F0A96DC90EE05AA09D42D /* SPEC.md */; };
 		CE5563242F8C8596CC58C9CF /* AgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4F16ECB79FDC06025EBE92B /* AgentView.swift */; };
 		DE61CFABBC7B57F48249C429 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEDDBF6383C681C9BF65947D /* Theme.swift */; };
 		E8C09AD98D2C2B0107B090BA /* prompt.md in Resources */ = {isa = PBXBuildFile; fileRef = 53A6EEA4C77854563DD8BB6D /* prompt.md */; };
@@ -39,6 +40,7 @@
 		329DF15021D15B07F9A4BC85 /* TerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalView.swift; sourceTree = "<group>"; };
 		39ECDF33C9589286970287EF /* Computers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Computers.swift; sourceTree = "<group>"; };
 		3DF03EC4BC7CED54068F4EAA /* VoiceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceModel.swift; sourceTree = "<group>"; };
+		4F3F0A96DC90EE05AA09D42D /* SPEC.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = SPEC.md; sourceTree = "<group>"; };
 		53A6EEA4C77854563DD8BB6D /* prompt.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = prompt.md; sourceTree = "<group>"; };
 		57D3FDC7E9F5D64623BBAD97 /* InputBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputBar.swift; sourceTree = "<group>"; };
 		66FDD8B9E04BD57A732B368C /* ComputersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputersView.swift; sourceTree = "<group>"; };
@@ -155,6 +157,7 @@
 			isa = PBXGroup;
 			children = (
 				53A6EEA4C77854563DD8BB6D /* prompt.md */,
+				4F3F0A96DC90EE05AA09D42D /* SPEC.md */,
 			);
 			path = voice;
 			sourceTree = "<group>";
@@ -236,6 +239,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8C8782ED580186D488385CFA /* Assets.xcassets in Resources */,
+				C498D1EA4379A2CED312D93A /* SPEC.md in Resources */,
 				E8C09AD98D2C2B0107B090BA /* prompt.md in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
