@@ -176,5 +176,6 @@
   "listed the agents": "så listen over agenter",
   "read %1": "læste %1",
   "sent %1: %2": "sendte til %1: %2",
-  "showed %1": "viste %1"
+  "showed %1": "viste %1",
+  "The microphone (%1) is sending only silence. Is it muted?": "Mikrofonen (%1) sender kun stilhed. Er den slået fra?"
 }

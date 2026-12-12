@@ -71,6 +71,11 @@ jobs:
           test -s "$RUNNER_TEMP/crew.png"
           test -x build/Crew.app/Contents/MacOS/crewd
           build/Crew.app/Contents/MacOS/crewd --version
+          # Without its permission plugin Qt refuses the microphone without
+          # ever asking: make sure it's linked in, and the reason is in the
+          # Info.plist macOS shows in its prompt.
+          nm build/Crew.app/Contents/MacOS/Crew | grep -q MicrophonePermission
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" build/Crew.app/Contents/Info.plist
 
       - uses: actions/upload-artifact@v4
         with:

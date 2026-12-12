@@ -114,6 +114,11 @@ if(APPLE)
     MACOSX_BUNDLE_ICON_FILE crew.icns
     MACOSX_BUNDLE_BUNDLE_VERSION ${CMAKE_PROJECT_VERSION}
     MACOSX_BUNDLE_SHORT_VERSION_STRING ${CMAKE_PROJECT_VERSION})
+  # Qt asks macOS for the microphone through a permission plugin that only
+  # qt_add_executable links by itself (it reads the usage descriptions in
+  # Info.plist). crew is a plain add_executable, so without this Qt answers
+  # "denied" at once and macOS never shows its prompt.
+  qt_import_plugins(crew INCLUDE Qt6::QDarwinMicrophonePermissionPlugin)
   target_sources(crew PRIVATE share/crew.icns)
   set_source_files_properties(share/crew.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
   add_dependencies(crew crewd)
