@@ -21,6 +21,7 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+#include "voice.h"
 
 int main(int argc, char *argv[]) {
     // A crewd or ssh that goes away mid-write shouldn't take the window too.
@@ -65,11 +66,16 @@ int main(int argc, char *argv[]) {
     }
     Backend backend(looking ? lookState : QString(), looking ? lookDaemon->socketPath() : QString());
 
+    // The voice supervisor, off until it's turned on.
+    BackendAgents agents(&backend);
+    Voice voice(&agents, Voice::fromEnvironment());
+
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("voice", &voice);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

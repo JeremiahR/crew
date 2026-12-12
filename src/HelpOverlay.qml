@@ -27,6 +27,7 @@ Rectangle {
         [qsTr("Scroll back"), "Shift+PgUp / PgDn"],
         [qsTr("Larger or smaller text"), "Ctrl+= / Ctrl+-"],
         [qsTr("Show or hide the sidebar"), "Ctrl+\\"],
+        [qsTr("Talk to your agents"), "Ctrl+Shift+Space"],
         [qsTr("This sheet"), "F1"],
         [qsTr("Quit"), "Ctrl+Q"],
     ]

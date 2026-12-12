@@ -55,7 +55,7 @@ endif()
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test WebSockets Multimedia)
 
 # Everything else but main.cpp is the window's, shared by the app and the
 # tests, so each source compiles once and a new file in src/ needs no line
@@ -65,7 +65,8 @@ list(REMOVE_ITEM crew_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(crew_core STATIC ${crew_sources})
 target_include_directories(crew_core PUBLIC src)
 target_link_libraries(crew_core PUBLIC
-  crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2)
+  crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
+  Qt6::WebSockets Qt6::Multimedia)
 target_compile_options(crew_core PRIVATE -Wall -Wextra)
 
 # What the window installs crewd from on a computer it reaches over ssh:

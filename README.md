@@ -142,11 +142,41 @@ Every key not listed here goes to the agent.
 | `Shift+PgUp` / `Shift+PgDn` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Larger, smaller, or default text |
 | `Ctrl+\` | Show or hide the sidebar |
+| `Ctrl+Shift+Space` | Talk to your agents (voice on or off) |
 | `F1` | Every shortcut |
 | `Ctrl+Q` | Quit (the agents keep running) |
 
 Selecting with the mouse copies to the primary selection, and the middle
 button pastes it. Hold Shift to select when the agent has the mouse.
+
+## Voice
+
+Talk to every agent at once, on every computer: ask what everyone's doing,
+tell one what to do, or answer the one that's waiting ("approve it", "the
+second one"). Press the microphone in the top bar, or `Ctrl+Shift+Space`
+(`Cmd+Shift+Space` on a Mac). A panel beside the terminal shows what you
+said, what the supervisor said, and what it did. Before it approves or sends
+anything that deletes, overwrites, force-pushes or publishes, it reads it
+back and waits for a yes.
+
+It's a Gemini Live conversation, with your own key (get one at
+aistudio.google.com/apikey), so what you say goes to Google. Put the key in
+`~/.config/crew/gemini.env`:
+
+```sh
+GEMINI_API_KEY=your-key
+```
+
+or set `GEMINI_API_KEY` in the environment Crew starts in.
+
+Qt doesn't cancel echo, so on speakers Crew stops listening while the
+supervisor talks, or it would hear itself. With headphones, turn on
+Headphones in the panel and you can talk over it to interrupt.
+
+`CREW_VOICE_INPUT=/path/to/file.wav` plays a recording in place of the
+microphone, and `QT_LOGGING_RULES=crew.voice.debug=true` logs the
+conversation and the tools it calls. `share/voice/SPEC.md` is how it works,
+shared with the iPhone app.
 
 ## How it's put together
 
