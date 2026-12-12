@@ -1,0 +1,81 @@
+{
+ "batch": [
+  19,
+  [
+   "auneme 0/3",
+   "sox",
+   "morse",
+   "src/session.cpp",
+   "phase",
+   "stripStatusGlyphs",
+   "rencal",
+   "caldir",
+   "cosmos-latte",
+   "#FFD60A",
+   "TestFlight"
+  ]
+ ],
+ "batch-vocab": [
+  25,
+  [
+   "auneme 0/3",
+   "dotfiles 1/2",
+   "morse",
+   "caldir",
+   "cosmos-latte"
+  ]
+ ],
+ "tlive": [
+  16,
+  [
+   "auneme 0/3",
+   "dotfiles 0/2",
+   "sox",
+   "morse",
+   "src/session.cpp",
+   "phase",
+   "stripStatusGlyphs",
+   "rencal",
+   "caldir",
+   "cosmos-latte",
+   "#FFD60A",
+   "TestFlight",
+   "Gemini Transcribe Live 1"
+  ]
+ ],
+ "tlive-vocab": [
+  26,
+  [
+   "auneme 0/3",
+   "dotfiles 1/2",
+   "phase",
+   "rencal"
+  ]
+ ],
+ "live4": [
+  15,
+  [
+   "auneme 0/3",
+   "dotfiles 0/2",
+   "sox",
+   "morse",
+   "src/session.cpp",
+   "phase",
+   "cleanTitle",
+   "stripStatusGlyphs",
+   "rencal",
+   "caldir",
+   "fulldna",
+   "cosmos-latte",
+   "#FFD60A",
+   "TestFlight"
+  ]
+ ],
+ "live4-vocab": [
+  30,
+  [
+   "src/session.cpp",
+   "caldir"
+  ]
+ ]
+}

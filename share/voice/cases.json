@@ -1,0 +1,48 @@
+{
+  "_comment": "Shared test cases for the voice supervisor. The desktop app (C++) and the iPhone app (Swift) must both pass every case. agents: the agents visible; match: spoken name -> expected agent id, or null for no match, or \"ambiguous\".",
+  "agents": [
+    {"id": "a1", "name": "crew", "folder": "~/Work/crew", "computer": "omarchy"},
+    {"id": "a2", "name": "auneme", "folder": "~/Work/auneme", "computer": "omarchy"},
+    {"id": "a3", "name": "dotfiles", "folder": "~/dotfiles", "computer": "omarchy"},
+    {"id": "a4", "name": "cosmos-latte", "folder": "~/Work/cosmos-latte", "computer": "omarchy"},
+    {"id": "a5", "name": "monorepo", "folder": "~/src/monorepo", "computer": "omarchy"},
+    {"id": "a6", "name": "monorepo", "folder": "~/src/monorepo", "computer": "devbox"},
+    {"id": "a7", "name": "fulldna", "folder": "~/Work/fulldna", "computer": "devbox"}
+  ],
+  "match": [
+    ["crew", "a1"],
+    ["Crew", "a1"],
+    ["the crew agent", "a1"],
+    ["auneme", "a2"],
+    ["dot files", "a3"],
+    ["dotfile", "a3"],
+    ["cosmos latte", "a4"],
+    ["cosmo latte", "a4"],
+    ["full DNA", "a7"],
+    ["monorepo", "ambiguous"],
+    ["monorepo on devbox", "a6"],
+    ["monorepo@omarchy", "a5"],
+    ["a2", "a2"],
+    ["kubernetes", null]
+  ],
+  "destructive": [
+    ["Bash(rm -rf build)", true],
+    ["rm -f src/old.cpp", true],
+    ["git push --force origin main", true],
+    ["git push -f", true],
+    ["git reset --hard HEAD~3", true],
+    ["git clean -fdx", true],
+    ["git branch -D feature", true],
+    ["DROP TABLE users;", true],
+    ["kubectl delete namespace prod", true],
+    ["terraform destroy", true],
+    ["Overwrite src/session.cpp?", true],
+    ["npm publish", true],
+    ["Bash(cargo test)", false],
+    ["Edit src/session.cpp", false],
+    ["git push origin voice", false],
+    ["git commit -m 'remove dead code'", false],
+    ["Read README.md", false],
+    ["run the tests and fix whatever fails", false]
+  ]
+}
