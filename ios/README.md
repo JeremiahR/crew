@@ -59,6 +59,28 @@ instead, kept in the keychain. A phone uses the Secure Enclave.
 The first connection pins the computer's host key, and the app refuses to
 connect if it changes later.
 
+## Talking to your agents
+
+Tap the waveform at the top of the agents list (or of an agent) and talk:
+"What's everyone doing?", "Tell crew to run the tests", "Approve it", "Go
+to auneme". One spoken conversation, with Google's Gemini Live, looks
+after every agent on every computer, and tells you when one needs you or
+finishes. Before anything that deletes, force-pushes or overwrites, it
+reads it back and waits for a yes. It keeps going with the phone locked,
+and works with AirPods. The behaviour is shared with the desktop app:
+[`share/voice/SPEC.md`](../share/voice/SPEC.md).
+
+It uses your own Gemini API key: make one at
+[aistudio.google.com/apikey](https://aistudio.google.com/apikey), then
+long-press the waveform → **Voice settings**, tap **Paste** and **Save
+key** (tapping the waveform without a key opens it too). The key stays in
+the phone's keychain. The bar at the bottom shows what it's doing, and
+has mute, the transcript and stop.
+
+In a debug build, the launch argument `-CrewVoiceWAV name.wav` streams a
+recording (bundled, in the app's Documents, or a full path) in place of
+the microphone.
+
 ## Tests
 
 CrewKit's tests run anywhere Swift does. On Linux, in a container, with
@@ -87,3 +109,7 @@ skipped; without `CREW_SSH_TEST` the ssh tests are.)
   crewd).
 - **The app** builds in CI with Xcode and runs on a phone from TestFlight.
   It has no UI tests yet; what it does on screen is checked by hand.
+- **The voice supervisor's** protocol, tools, name matching, destructive
+  check and announcements are CrewKit tests (with `share/voice/cases.json`
+  and a fake Gemini server). The microphone, AirPods and the locked phone
+  are checked by hand.
