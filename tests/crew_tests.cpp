@@ -1952,6 +1952,9 @@ private slots:
 
         // Ctrl+Shift+K (⌘K on macOS) finds agents and what can be done, to
         // the one shown or any other. It opens on the agent that isn't shown.
+        auto *palette = item(window->contentItem(), "palette");
+        auto *paletteField = item(window->contentItem(), "paletteField");
+        QVERIFY(palette && paletteField);
 #ifdef Q_OS_MACOS
         const Qt::KeyboardModifiers paletteModifiers = Qt::ControlModifier;
 #else
@@ -1960,9 +1963,6 @@ private slots:
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QVERIFY(!palette->isVisible());
 #endif
-        auto *palette = item(window->contentItem(), "palette");
-        auto *paletteField = item(window->contentItem(), "paletteField");
-        QVERIFY(palette && paletteField);
         const auto titleAt = [&](int i) {
             const QVariant results = palette->property("results");
             if (results.canConvert<QJSValue>()) {
