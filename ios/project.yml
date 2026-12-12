@@ -2,7 +2,7 @@
 # which is kept in git for Xcode Cloud. See README.md.
 name: Crew
 options:
-  bundleIdPrefix: com.hudack 
+  bundleIdPrefix: com.hudack
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
@@ -12,12 +12,16 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    # Set this to your Apple team's id, or choose the team in Xcode.
-    DEVELOPMENT_TEAM: ""
+    # Mike Hudack's personal team, which App Store Connect has Crew Harness
+    # (com.hudack.crew) under.
+    DEVELOPMENT_TEAM: WH58B733LW
 targets:
   Crew:
     type: application
     platform: iOS
+    # A shared scheme, so xcodebuild can archive it (see
+    # .github/workflows/testflight.yml).
+    scheme: {}
     sources:
       - path: Crew
     dependencies:
