@@ -24,6 +24,9 @@ public:
     // What happens to it, for whoever shows it. Each may be left empty.
     struct Events {
         std::function<void()> name, title, state, busy, attention;
+        // What the agent says it's doing changed: activity, kind, message or
+        // failure (busy follows it, without its own event).
+        std::function<void()> activity;
         // Rows of the screen that have changed, from `from` up to `to`.
         std::function<void(int from, int to)> rows;
         // The cursor moved, or the agent changed a mode: the cursor's
@@ -65,6 +68,25 @@ public:
     const std::string &problemDetail() const { return m_problemDetail; }
     bool busy() const { return m_busy; }
     bool attention() const { return m_attention; }
+
+    // What the agent itself says it's doing, from its OSC 7501 reports, from
+    // Claude Code's hooks, or from Codex's title: "working", "blocked",
+    // "done", "idle", or "" when it hasn't said or isn't running. While it
+    // has said nothing at all, busy is guessed from its output instead.
+    const std::string &activity() const { return m_activity; }
+    // Why it's blocked: "permission", "question", "auth", or "".
+    const std::string &kind() const { return m_kind; }
+    // What it says about it, decoded and trimmed; "" when nothing.
+    const std::string &message() const { return m_message; }
+    // Its last report was an error; until the next one.
+    bool failed() const { return m_failed; }
+    // A Claude Code hook said this ("working", "blocked", "done" or "idle").
+    // Only counts while the agent hasn't reported over OSC 7501, which is
+    // first-hand and quicker.
+    void hook(const std::string &state, const std::string &kind);
+
+    // Set in the agent's environment as well as crewd's own, NAME=value.
+    void setEnvironment(const std::vector<std::string> &entries) { m_environment = entries; }
 
     // How many windows show this agent: output while none does marks it for
     // attention once the agent goes quiet, and a window showing it clears that.
@@ -118,6 +140,7 @@ private:
     static int onPopLine(int cols, VTermScreenCell *cells, void *user);
     static int onClearScrollback(void *user);
     static void onOutput(const char *bytes, size_t length, void *user);
+    static int onOsc(int command, VTermStringFragment frag, void *user);
 
     static void fire(const std::function<void()> &event) {
         if (event)
@@ -131,10 +154,14 @@ private:
     void noteOutput();
     void setBusy(bool busy);
     void markForAttention();
+    void report(const std::string &payload);
+    void titleSignal();
+    void setActivity(const std::string &activity, const std::string &kind = {}, const std::string &message = {},
+                     bool failed = false);
 
     std::string m_id, m_agent, m_directory, m_name, m_title, m_titleBuffer, m_problemDetail;
     Problem m_problem = NoProblem;
-    std::vector<std::string> m_command;
+    std::vector<std::string> m_command, m_environment;
     VTerm *m_vt = nullptr;
     VTermScreen *m_screen = nullptr;
     int m_rows = 24, m_cols = 80;
@@ -158,6 +185,11 @@ private:
     bool m_busy = false;
     bool m_attention = false;
     Timer m_quiet;
+    std::string m_activity, m_kind, m_message, m_oscBuffer;
+    bool m_failed = false;
+    // Since it started: whether it has said what it's doing in any way, and
+    // whether over OSC 7501.
+    bool m_signalled = false, m_reported = false;
     std::chrono::steady_clock::time_point m_lastInput{};
 };
 

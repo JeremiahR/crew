@@ -1,6 +1,7 @@
 #include "terminalview.h"
 
 #include <QClipboard>
+#include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QGuiApplication>
 #include <QInputMethodEvent>
@@ -12,16 +13,35 @@
 
 namespace {
 
+// The key that makes control codes. On macOS Qt calls Cmd "Control" and the
+// real Ctrl key "Meta": Cmd is the app's (its shortcuts), Ctrl the agent's.
+#ifdef Q_OS_MACOS
+constexpr Qt::KeyboardModifier controlKey = Qt::MetaModifier;
+constexpr Qt::KeyboardModifier appKey = Qt::ControlModifier;
+#else
+constexpr Qt::KeyboardModifier controlKey = Qt::ControlModifier;
+constexpr Qt::KeyboardModifier appKey = Qt::NoModifier;
+#endif
+
 VTermModifier modifiers(Qt::KeyboardModifiers mods) {
     int result = VTERM_MOD_NONE;
     if (mods & Qt::ShiftModifier)
         result |= VTERM_MOD_SHIFT;
     if (mods & Qt::AltModifier)
         result |= VTERM_MOD_ALT;
-    if (mods & Qt::ControlModifier)
+    if (mods & controlKey)
         result |= VTERM_MOD_CTRL;
     return VTermModifier(result);
 }
+
+// Alt and a printable key is Esc and the key, as terminals send it. On macOS
+// Option types a different character instead (Option-e, e is é), which
+// arrives already composed, so it goes through as typed.
+#ifdef Q_OS_MACOS
+constexpr bool altPrefixesText = false;
+#else
+constexpr bool altPrefixesText = true;
+#endif
 
 bool continuation(const VTermScreenCell &cell) { return cell.chars[0] == uint32_t(-1); }
 
@@ -33,7 +53,9 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickPaintedItem(parent) {
     setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton | Qt::RightButton);
     setOpaquePainting(true);
     setActiveFocusOnTab(false);
-    m_font = QFont("monospace");
+    // The system's fixed-width font until the theme names one: monospace's
+    // on Linux, Menlo or SF Mono on macOS, which knows no "monospace".
+    m_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     m_font.setStyleHint(QFont::Monospace);
     m_font.setFixedPitch(true);
     m_font.setPixelSize(14);
@@ -325,6 +347,12 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
     const Qt::KeyboardModifiers mods = event->modifiers();
     const VTermModifier mod = modifiers(mods);
 
+    // Cmd is for the app, never the agent: one with no shortcut does nothing.
+    if (appKey != Qt::NoModifier && (mods & appKey)) {
+        event->ignore();
+        return;
+    }
+
     // Reading back through the scrollback stays in the view.
     if (mods == Qt::ShiftModifier && (event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown)) {
         scrollBy(event->key() == Qt::Key_PageUp ? m_rows - 1 : -(m_rows - 1));
@@ -358,12 +386,12 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
 
     if (key != VTERM_KEY_NONE) {
         m_session->key(key, event->key() == Qt::Key_Backtab ? VTermModifier(mod | VTERM_MOD_SHIFT) : mod);
-    } else if ((mods & Qt::ControlModifier) && event->key() >= Qt::Key_A && event->key() <= Qt::Key_Z) {
+    } else if ((mods & controlKey) && event->key() >= Qt::Key_A && event->key() <= Qt::Key_Z) {
         // Ctrl and a letter is the letter's control code whatever the layout
         // makes of Shift.
         const uint32_t letter = uint32_t('a' + (event->key() - Qt::Key_A));
         m_session->character(letter, VTermModifier(mod & ~VTERM_MOD_SHIFT));
-    } else if ((mods & Qt::ControlModifier) && event->key() == Qt::Key_Space) {
+    } else if ((mods & controlKey) && event->key() == Qt::Key_Space) {
         m_session->writeRaw(QByteArray(1, '\0'));
     } else {
         const QString text = event->text();
@@ -375,7 +403,7 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
             if (c < 0x20 || c == 0x7f)
                 m_session->writeRaw(QByteArray(1, char(c)));
             else
-                m_session->character(c, (mods & Qt::AltModifier) ? VTERM_MOD_ALT : VTERM_MOD_NONE);
+                m_session->character(c, altPrefixesText && (mods & Qt::AltModifier) ? VTERM_MOD_ALT : VTERM_MOD_NONE);
         }
     }
     event->accept();

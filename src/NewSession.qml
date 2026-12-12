@@ -82,7 +82,8 @@ Rectangle {
         agent = agents[(agents.indexOf(agent) + 1) % agents.length]
     }
 
-    // Ctrl+D, from either field, turns skipping permissions on or off.
+    // Ctrl+D (Cmd+D on macOS, where Qt calls Cmd Control), from either
+    // field, turns skipping permissions on or off.
     function toggleKey(event) {
         if (event.key === Qt.Key_D && event.modifiers === Qt.ControlModifier) {
             skipPermissions = !skipPermissions
@@ -238,7 +239,7 @@ Rectangle {
                     Layout.fillWidth: true
                     text: dialog.skipPermissions
                           ? qsTr("It won't ask before it runs commands or changes files.")
-                          : qsTr("Ctrl+D switches")
+                          : win.mac ? qsTr("Ctrl+D switches").replace("Ctrl+", "\u2318") : qsTr("Ctrl+D switches")
                     color: dialog.skipPermissions ? theme.colors.red : win.faint
                     font.pixelSize: 12
                     wrapMode: Text.Wrap
@@ -304,7 +305,7 @@ Rectangle {
                         selectionColor: theme.accent
                         selectedTextColor: theme.accentForeground
                         font.pixelSize: 14
-                        font.family: "monospace"
+                        font.family: theme.fixedFamily
                         clip: true
                         selectByMouse: true
                         onTextEdited: dialog.error = ""
@@ -396,7 +397,7 @@ Rectangle {
                     selectionColor: theme.accent
                     selectedTextColor: theme.accentForeground
                     font.pixelSize: 14
-                    font.family: "monospace"
+                    font.family: theme.fixedFamily
                     clip: true
                     selectByMouse: true
                     onTextEdited: { dialog.error = ""; dialog.refresh() }
@@ -432,7 +433,7 @@ Rectangle {
                             text: parent.modelData
                             color: parent.index === dialog.highlighted ? theme.accent : win.dim
                             font.pixelSize: 13
-                            font.family: "monospace"
+                            font.family: theme.fixedFamily
                             elide: Text.ElideMiddle
                         }
                         HoverHandler { id: pick; cursorShape: Qt.PointingHandCursor }

@@ -7,6 +7,13 @@ Rectangle {
     objectName: "help"
     color: win.scrim
 
+    // On macOS Cmd stands where Ctrl does on Linux, written as the Mac does.
+    function keyLabel(keys) {
+        if (!win.mac)
+            return keys
+        return keys.replace(/Ctrl\+/g, "\u2318").replace(/Shift\+/g, "\u21e7").replace(/Alt\+/g, "\u2325")
+    }
+
     readonly property var shortcuts: [
         [qsTr("New agent"), "Ctrl+Shift+N"],
         [qsTr("Previous or next agent"), "Ctrl+PgUp / PgDn"],
@@ -28,58 +35,117 @@ Rectangle {
 
     MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: win.helpVisible = false }
 
+    // What the dots beside the agents mean.
+    readonly property var dots: [
+        ["blocked", qsTr("Waits for you: a permission, a question, or signing in")],
+        ["working", qsTr("At work")],
+        ["unread", qsTr("Finished while you were looking at another")],
+        ["idle", qsTr("Nothing to do")],
+        ["failed", qsTr("Something went wrong")],
+        ["stopped", qsTr("Not running, or its computer can't be reached")],
+    ]
+
     Rectangle {
         anchors.centerIn: parent
         width: Math.min(540, parent.width - 48)
-        height: Math.min(grid.implicitHeight + 88 + note.height + 20, parent.height - 48)
+        height: Math.min(content.implicitHeight + 48, parent.height - 48)
         radius: theme.radius
         color: win.raised
         border.color: win.line
         clip: true
 
-        Text {
+        ColumnLayout {
+            id: content
             x: 28
             y: 24
-            text: qsTr("Keyboard")
-            color: win.ink
-            font.pixelSize: 18
-            font.weight: Font.DemiBold
-        }
-
-        GridLayout {
-            id: grid
-            x: 28
-            y: 64
             width: parent.width - 56
-            columns: 2
-            columnSpacing: 24
-            rowSpacing: 9
+            spacing: 0
 
-            Repeater {
-                model: help.shortcuts.length * 2
-                delegate: Text {
-                    required property int index
-                    readonly property bool isKey: index % 2 === 1
-                    Layout.fillWidth: !isKey
-                    Layout.alignment: isKey ? Qt.AlignRight : Qt.AlignLeft
-                    text: help.shortcuts[Math.floor(index / 2)][isKey ? 1 : 0]
-                    color: isKey ? theme.accent : win.dim
-                    font.pixelSize: 13
-                    font.family: isKey ? "monospace" : win.font.family
-                    elide: Text.ElideRight
+            Text {
+                text: qsTr("Keyboard")
+                color: win.ink
+                font.pixelSize: 18
+                font.weight: Font.DemiBold
+            }
+
+            GridLayout {
+                id: grid
+                Layout.fillWidth: true
+                Layout.topMargin: 16
+                columns: 2
+                columnSpacing: 24
+                rowSpacing: 9
+
+                Repeater {
+                    model: help.shortcuts.length * 2
+                    delegate: Text {
+                        required property int index
+                        readonly property bool isKey: index % 2 === 1
+                        Layout.fillWidth: !isKey
+                        Layout.alignment: isKey ? Qt.AlignRight : Qt.AlignLeft
+                        text: isKey ? help.keyLabel(help.shortcuts[Math.floor(index / 2)][1])
+                                    : help.shortcuts[Math.floor(index / 2)][0]
+                        color: isKey ? theme.accent : win.dim
+                        font.pixelSize: 13
+                        font.family: isKey ? theme.fixedFamily : win.font.family
+                        elide: Text.ElideRight
+                    }
                 }
             }
-        }
 
-        Text {
-            id: note
-            x: 28
-            y: grid.y + grid.implicitHeight + 20
-            width: parent.width - 56
-            text: help.footnote
-            color: win.faint
-            font.pixelSize: 12
-            wrapMode: Text.Wrap
+            Text {
+                id: note
+                Layout.fillWidth: true
+                Layout.topMargin: 20
+                text: help.footnote
+                color: win.faint
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            Text {
+                Layout.topMargin: 22
+                text: qsTr("Dots")
+                color: win.ink
+                font.pixelSize: 15
+                font.weight: Font.DemiBold
+            }
+
+            GridLayout {
+                objectName: "dotLegend"
+                Layout.fillWidth: true
+                Layout.topMargin: 12
+                columns: 2
+                columnSpacing: 14
+                rowSpacing: 9
+
+                Repeater {
+                    model: help.dots.length * 2
+                    delegate: Item {
+                        required property int index
+                        readonly property bool isDot: index % 2 === 0
+                        readonly property var entry: help.dots[Math.floor(index / 2)]
+                        Layout.fillWidth: !isDot
+                        implicitWidth: isDot ? 12 : meaning.implicitWidth
+                        implicitHeight: Math.max(12, meaning.implicitHeight)
+                        StatusDot {
+                            visible: parent.isDot
+                            anchors.centerIn: parent
+                            phase: parent.entry[0]
+                        }
+                        Text {
+                            id: meaning
+                            visible: !parent.isDot
+                            width: parent.width
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: parent.entry[1]
+                            color: win.dim
+                            font.pixelSize: 13
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -34,6 +34,13 @@ public:
     bool listen(std::string *error = nullptr);
     const std::string &socketPath() const { return m_socketPath; }
 
+    // crewd's own program, which Claude Code's hooks run as `crewd --hook`
+    // to say what the agent is doing. Without it, they aren't set up.
+    void setHookProgram(const std::string &path) { m_hookProgram = path; }
+
+    // What windows are told about an agent.
+    Value meta(const Terminal *terminal) const;
+
     // Quit by itself once nothing is running and no window has been
     // connected for this long; 0, the default, never does.
     void setIdleExit(int ms);
@@ -58,6 +65,8 @@ public:
 
     Strings commandFor(const Terminal *terminal) const;
     static bool knownAgent(const std::string &agent);
+    // The --settings Claude Code agents run with, for crewd's hooks.
+    static std::string claudeHookSettings();
     // Codex picks its own conversation id once something has been said.
     // crewd finds it in Codex's session files: the first one that starts in
     // the agent's folder after the agent did, and that no other agent has.
@@ -106,7 +115,6 @@ private:
     void input(Terminal *terminal, const Value &message);
     void stateChanged(Terminal *terminal);
 
-    Value meta(const Terminal *terminal) const;
     Value list() const;
     void broadcast(const Value &message);
     void broadcastList();
@@ -128,6 +136,7 @@ private:
 
     std::string m_stateFile;
     std::string m_socketPath;
+    std::string m_hookProgram;
     std::map<std::string, Strings> m_programs;
     int m_listenFd = -1;
     Loop::Id m_listenWatch = 0;

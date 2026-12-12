@@ -331,7 +331,10 @@ private slots:
         terminal->attach(10, 40);
         QVERIFY(terminal->running());
         QTRY_VERIFY(screen(terminal).contains("ready 10 40"));
-        QVERIFY(screen(terminal).contains(QDir(dir.path()).canonicalPath()) || screen(terminal).contains(dir.path()));
+        // macOS's temporary folders are longer than the 40 columns, so the
+        // path wraps onto the next line.
+        const QString unwrapped = screen(terminal).remove('\n');
+        QVERIFY(unwrapped.contains(QDir(dir.path()).canonicalPath()) || unwrapped.contains(dir.path()));
 
         terminal->character('h', VTERM_MOD_NONE);
         terminal->character('i', VTERM_MOD_NONE);
@@ -358,6 +361,261 @@ private slots:
         QVERIFY(terminal->attention());
         terminal->addViewer();
         QVERIFY(!terminal->attention());
+    }
+
+    void agentAsksWhetherTheTerminalReportsStatus() {
+        QTemporaryDir dir;
+        // It asks, then waits for the answer before it says anything more.
+        crewd::Daemon daemon(local8(dir.path()), local8(dir.path() + "/crewd.sock"),
+                             {{"agy", {"/bin/sh", "-c",
+                                       "stty raw -echo; printf '\\033]7501;?\\033\\\\'; "
+                                       "reply=$(dd bs=1 count=10 2>/dev/null); stty sane; "
+                                       "if [ \"$reply\" = \"$(printf '\\033]7501;?\\033\\\\')\" ]; then echo answered; "
+                                       "else echo wrong; fi; "
+                                       "echo \"osc=$AGY_CLI_OSC7501 session=$CREW_SESSION\"; sleep 30"}}});
+        crewd::Terminal *terminal = daemon.create("agy", local8(dir.path()), {}, false);
+        terminal->attach(10, 60);
+        QTRY_VERIFY(screen(terminal).contains("answered"));
+        QVERIFY(screen(terminal).contains("osc=on session=" + QString::fromStdString(terminal->id())));
+    }
+
+    void reportsSayWhatTheAgentIsDoing() {
+        QTemporaryDir dir;
+        crewd::Daemon daemon(local8(dir.path()), local8(dir.path() + "/crewd.sock"));
+        crewd::Terminal *terminal = daemon.create("claude", local8(dir.path()), {}, false);
+        int changes = 0;
+        const auto broadcast = terminal->on.activity;
+        terminal->on.activity = [&] {
+            ++changes;
+            broadcast();
+        };
+        const auto meta = [&](const char *key) { return daemon.meta(terminal)[key]; };
+        QCOMPARE(meta("activity").toString(), std::string());
+
+        // Split across writes, ended with ST; the message is base64.
+        terminal->feed("\x1b]7501;state=blocked:kind=perm");
+        terminal->feed("ission:app=claude-code:msg=YXBwcm92ZSBCYXNoOiBscw==\x1b\\");
+        QCOMPARE(meta("activity").toString(), std::string("blocked"));
+        QCOMPARE(meta("kind").toString(), std::string("permission"));
+        QCOMPARE(meta("msg").toString(), std::string("approve Bash: ls"));
+        QVERIFY(!meta("busy").toBool());
+        // Blocked isn't finished: it needs an answer, viewed or not.
+        QVERIFY(!meta("attention").toBool());
+        QCOMPARE(changes, 1);
+
+        // Each report replaces the last; ended with BEL this time.
+        terminal->feed("\x1b]7501;state=working:app=claude-code\x07");
+        QCOMPARE(meta("activity").toString(), std::string("working"));
+        QCOMPARE(meta("kind").toString(), std::string());
+        QCOMPARE(meta("msg").toString(), std::string());
+        QVERIFY(meta("busy").toBool());
+        // The same again changes nothing.
+        terminal->feed("\x1b]7501;state=working:app=claude-code\x07");
+        QCOMPARE(changes, 2);
+
+        // An error is done, and failed until the next report; finishing
+        // while nobody looks wants attention.
+        terminal->feed("\x1b]7501;state=error:msg=b29wcw==\x07");
+        QCOMPARE(meta("activity").toString(), std::string("done"));
+        QVERIFY(meta("failed").toBool());
+        QCOMPARE(meta("msg").toString(), std::string("oops"));
+        QVERIFY(!meta("busy").toBool());
+        QVERIFY(meta("attention").toBool());
+        terminal->feed("\x1b]7501;state=idle\x07");
+        QCOMPARE(meta("activity").toString(), std::string("idle"));
+        QVERIFY(!meta("failed").toBool());
+
+        // Finishing while it's shown wants nothing.
+        terminal->addViewer();
+        QVERIFY(!meta("attention").toBool());
+        terminal->feed("\x1b]7501;state=done\x07");
+        QVERIFY(!meta("attention").toBool());
+        terminal->feed("\x1b]7501;state=clear\x07");
+        QCOMPARE(meta("activity").toString(), std::string());
+    }
+
+    void hooksCountUntilTheAgentReports() {
+        QTemporaryDir dir;
+        crewd::Daemon daemon(local8(dir.path()), local8(dir.path() + "/crewd.sock"),
+                             {{"claude", {"/bin/sh", "-c", "sleep 30"}}});
+        daemon.setHookProgram(CREWD_PROGRAM);
+        QVERIFY(daemon.listen());
+        crewd::Terminal *terminal = daemon.create("claude", local8(dir.path()), {}, false);
+        terminal->attach(10, 40);
+        QVERIFY(terminal->running());
+        const auto hook = [&](const QStringList &args) {
+            QProcess process;
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            environment.insert("CREW_SESSION", QString::fromStdString(terminal->id()));
+            environment.insert("CREW_SOCKET", dir.path() + "/crewd.sock");
+            process.setProcessEnvironment(environment);
+            process.start(CREWD_PROGRAM, QStringList{"--hook"} + args);
+            process.write("{\"hook_event_name\":\"Notification\"}");
+            process.closeWriteChannel();
+            QVERIFY(process.waitForFinished(5000));
+            QCOMPARE(process.exitCode(), 0);
+        };
+        hook({"blocked", "question"});
+        QTRY_COMPARE(terminal->activity(), std::string("blocked"));
+        QCOMPARE(terminal->kind(), std::string("question"));
+        hook({"working"});
+        QTRY_COMPARE(terminal->activity(), std::string("working"));
+        QVERIFY(terminal->busy());
+
+        // Once it reports itself, hooks no longer count.
+        terminal->feed("\x1b]7501;state=idle\x07");
+        QCOMPARE(terminal->activity(), std::string("idle"));
+        hook({"working"});
+        hook({"done"});
+        QTest::qWait(300);
+        QCOMPARE(terminal->activity(), std::string("idle"));
+
+        // A hook for an agent crewd doesn't know, or with nobody to tell, is
+        // quietly ignored.
+        QProcess lost;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("CREW_SESSION", "nobody");
+        environment.insert("CREW_SOCKET", dir.path() + "/none.sock");
+        lost.setProcessEnvironment(environment);
+        lost.start(CREWD_PROGRAM, {"--hook", "working"});
+        lost.closeWriteChannel();
+        QVERIFY(lost.waitForFinished(5000));
+        QCOMPARE(lost.exitCode(), 0);
+        QVERIFY(lost.readAll().isEmpty());
+
+        // Claude Code is told to run them, with no paths in what it's told.
+        crewd::Daemon real(local8(dir.path() + "/real"), local8(dir.path() + "/real.sock"));
+        real.setHookProgram(CREWD_PROGRAM);
+        real.create("claude", local8(dir.path()), {}, false);
+        const QString command = QString::fromStdString(real.commandFor(real.terminal(0)).back());
+        QCOMPARE(command.count("--settings '{"), 2);
+        const QString json = command.section("--settings '", 1).section("'", 0, 0);
+        QJsonParseError error;
+        const QJsonObject hooks = QJsonDocument::fromJson(json.toUtf8(), &error).object().value("hooks").toObject();
+        QCOMPARE(error.error, QJsonParseError::NoError);
+        QCOMPARE(hooks.keys(), (QStringList{"Notification", "PermissionRequest", "PostToolUse", "SessionEnd", "Stop",
+                                            "UserPromptSubmit"}));
+        const QJsonObject stop = hooks.value("Stop").toArray().at(0).toObject().value("hooks").toArray().at(0).toObject();
+        QCOMPARE(stop.value("command").toString(), QString("\"$CREW_HOOK\" --hook done"));
+        QVERIFY(stop.value("async").toBool());
+        QVERIFY(!json.contains(CREWD_PROGRAM));
+        QCOMPARE(hooks.value("Notification").toArray().at(1).toObject().value("matcher").toString(),
+                 QString("elicitation_dialog"));
+    }
+
+    void codexTitleSaysWhatItIsDoing() {
+        crewd::Terminal terminal("id", "codex", local8(QDir::tempPath()));
+        terminal.feed("\x1b]0;project\x07");
+        QCOMPARE(terminal.activity(), std::string());
+        terminal.feed("\x1b]0;\xe2\xa0\x8b Working on it\x07");
+        QCOMPARE(terminal.activity(), std::string("working"));
+        QVERIFY(terminal.busy());
+        terminal.feed("\x1b]0;[ ! ] Action Required: run ls\x07");
+        QCOMPARE(terminal.activity(), std::string("blocked"));
+        QCOMPARE(terminal.kind(), std::string("permission"));
+        terminal.feed("\x1b]0;\xe2\xa0\x99 Working on it\x07");
+        terminal.feed("\x1b]0;project\x07");
+        QCOMPARE(terminal.activity(), std::string("done"));
+        QVERIFY(terminal.attention());
+
+        // Its own reports win once it sends them.
+        terminal.feed("\x1b]7501;state=idle\x07");
+        terminal.feed("\x1b]0;[ . ] Action Required\x07");
+        QCOMPARE(terminal.activity(), std::string("idle"));
+
+        // Only Codex's title means this.
+        crewd::Terminal claude("id", "claude", local8(QDir::tempPath()));
+        claude.feed("\x1b]0;\xe2\xa0\x8b Working\x07");
+        QCOMPARE(claude.activity(), std::string());
+    }
+
+    void exitClearsWhatTheAgentWasDoing() {
+        QTemporaryDir dir;
+        crewd::Daemon daemon(local8(dir.path()), local8(dir.path() + "/crewd.sock"),
+                             {{"codex", {"/bin/sh", "-c",
+                                         "printf '\\033]7501;state=blocked:kind=auth:msg=c2lnbiBpbg==\\007'; "
+                                         "read line; exit 0"}}});
+        crewd::Terminal *terminal = daemon.create("codex", local8(dir.path()), {}, false);
+        terminal->attach(10, 40);
+        QTRY_COMPARE(terminal->activity(), std::string("blocked"));
+        QCOMPARE(terminal->kind(), std::string("auth"));
+        QCOMPARE(terminal->message(), std::string("sign in"));
+        terminal->key(VTERM_KEY_ENTER, VTERM_MOD_NONE);
+        QTRY_VERIFY(!terminal->running());
+        const crewd::Value meta = daemon.meta(terminal);
+        QCOMPARE(meta["activity"].toString(), std::string());
+        QCOMPARE(meta["kind"].toString(), std::string());
+        QCOMPARE(meta["msg"].toString(), std::string());
+        QVERIFY(!meta["busy"].toBool());
+    }
+
+    void sessionSaysWhatTheAgentIsDoing() {
+        Rig rig;
+        QTRY_VERIFY(rig.local()->connected());
+        Session session(rig.local(), "a");
+        QCOMPARE(session.phase(), QString("offline"));
+        QSignalSpy blocked(&session, &Session::blocked);
+        const QCborMap running{{"agent", "claude"}, {"started", true}, {"running", true}};
+        const auto with = [&](std::initializer_list<std::pair<const char *, QCborValue>> extra) {
+            QCborMap meta = running;
+            for (const auto &[key, value] : extra)
+                meta.insert(QString::fromLatin1(key), value);
+            return meta;
+        };
+
+        // Blocked from the first news of it: no shake for that.
+        session.apply(with({{"activity", "blocked"}, {"kind", "permission"}, {"msg", " approve Bash:\n rm -rf build "}}));
+        QCOMPARE(session.phase(), QString("blocked"));
+        QCOMPARE(session.kind(), QString("permission"));
+        QCOMPARE(session.message(), QString("approve Bash: rm -rf build"));
+        QCOMPARE(blocked.count(), 0);
+
+        session.apply(with({{"activity", "working"}}));
+        QCOMPARE(session.phase(), QString("working"));
+        session.apply(with({{"activity", "blocked"}, {"kind", "question"}}));
+        QCOMPARE(session.phase(), QString("blocked"));
+        QCOMPARE(blocked.count(), 1);
+        QCOMPARE(session.message(), QString());
+
+        // An older crewd says only busy and attention.
+        session.apply(with({{"busy", true}}));
+        QCOMPARE(session.phase(), QString("working"));
+        session.apply(with({{"attention", true}}));
+        QCOMPARE(session.phase(), QString("unread"));
+        session.apply(running);
+        QCOMPARE(session.phase(), QString("idle"));
+        // What the agent says wins over busy.
+        session.apply(with({{"busy", true}, {"activity", "done"}}));
+        QCOMPARE(session.phase(), QString("idle"));
+
+        session.apply(with({{"failed", true}, {"activity", "blocked"}}));
+        QCOMPARE(session.phase(), QString("failed"));
+        session.apply({{"agent", "claude"}, {"started", true}, {"exit", 1}});
+        QCOMPARE(session.phase(), QString("failed"));
+        session.apply({{"agent", "claude"}, {"started", true}});
+        QCOMPARE(session.phase(), QString("stopped"));
+        session.apply({{"agent", "claude"}, {"activity", "blocked"}});
+        QCOMPARE(session.phase(), QString("notStarted"));
+
+        // No computer to reach: offline, whatever it said last.
+        Session lost(nullptr, "b");
+        lost.apply(with({{"activity", "blocked"}}));
+        QCOMPARE(lost.phase(), QString("offline"));
+        QCOMPARE(blocked.count(), 1);
+    }
+
+    void titlesLoseTheAgentsMarks() {
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u2733 Claude Code")), QString());
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u2733 Fix the login bug")), QString("Fix the login bug"));
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u25d0 Refactor parser")), QString("Refactor parser"));
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u280b codex")), QString());
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("\u2839 Running tests")), QString("Running tests"));
+        QCOMPARE(Session::cleanTitle("[ ! ] Action Required | Codex"), QString());
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8("[ . ] Action Required | \u2827 Write docs")),
+                 QString("Write docs"));
+        QCOMPARE(Session::cleanTitle(QString::fromUtf8(" \u00b7 Antigravity ")), QString());
+        QCOMPARE(Session::cleanTitle("Claude Code review notes"), QString("Claude Code review notes"));
+        QCOMPARE(Session::cleanTitle(""), QString());
     }
 
     void crewdRemembersItsAgents() {
@@ -1164,6 +1422,35 @@ private slots:
         QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
         auto *confirm = item(window->contentItem(), "confirmClose");
         QTRY_VERIFY(confirm->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirm->isVisible());
+        QCOMPARE(backend.sessions().size(), 2);
+
+        // A right click on a row offers what can be done to that agent; Close
+        // asks about that one, not the one shown.
+        QObject *menu = window->findChild<QObject *>("rowMenu");
+        QVERIFY(menu);
+        const auto menuItem = [&](const QString &text) -> QQuickItem * {
+            for (int i = 0; i < menu->property("count").toInt(); ++i) {
+                QQuickItem *entry = nullptr;
+                QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, entry), Q_ARG(int, i));
+                if (entry && entry->property("text") == text)
+                    return entry;
+            }
+            return nullptr;
+        };
+        QTest::mouseClick(window, Qt::RightButton, {}, list->mapToScene(QPointF(list->width() / 2, 52 + 26)).toPoint());
+        QTRY_VERIFY(menu->property("visible").toBool());
+        QCOMPARE(menu->property("index").toInt(), 1);
+        QVERIFY(menuItem("Rename") && menuItem("Restart") && menuItem("Copy folder path"));
+        QQuickItem *close = menuItem("Close");
+        QVERIFY(close && close->isEnabled());
+        QTRY_VERIFY(close->isVisible() && close->height() > 0);
+        QTest::mouseClick(window, Qt::LeftButton, {}, close->mapToScene(QPointF(close->width() / 2, close->height() / 2)).toPoint());
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(confirm->isVisible());
+        QCOMPARE(confirm->property("heading").toString(), QString("Close reviewer?"));
+        QCOMPARE(backend.current(), 0);
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!confirm->isVisible());
         QCOMPARE(backend.sessions().size(), 2);

@@ -32,8 +32,10 @@ nearby code.
   paths. macOS defaults to zsh, and apps opened from Finder get a minimal
   environment.
 - **Build and packaging.** Keep `CMakeLists.txt` building on both platforms.
-  Linux installs a `.desktop` file and a hicolor icon; macOS will need an app
-  bundle (`MACOSX_BUNDLE`, `Info.plist`, `.icns`, `macdeployqt`). Keep
+  Linux installs a `.desktop` file and a hicolor icon; macOS builds
+  `Crew.app` (`MACOSX_BUNDLE`, `share/Info.plist.in`, `share/crew.icns`,
+  crewd copied into `Contents/MacOS`), and `bin/package-macos` runs
+  `macdeployqt` on it. CI builds, tests and packages it on macOS too. Keep
   dependencies (Qt 6) to ones available from Homebrew as well as Arch;
   libvterm is vendored in `3rdparty/libvterm`.
 - **Tests.** New tests should pass on both platforms. CI only runs on Arch

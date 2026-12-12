@@ -1,39 +1,65 @@
 import QtQuick
 
-// What an agent is doing, at a glance: working pulses in the accent, done and
-// waiting for you is a solid accent, idle is green, and stopped is hollow.
+// What an agent is doing, at a glance, from Session.phase: amber with a ring
+// that keeps widening waits for you, green breathing is at work, a solid
+// accent finished while you were away, a small gray dot is idle, red went
+// wrong, and a hollow ring isn't running or can't be reached.
 Item {
     id: dot
 
     property var session
+    property string phase: session ? session.phase : "offline"
 
-    readonly property string phase: !session || !session.started ? "idle"
-        : session.error.length || (!session.running && session.exitCode !== 0) ? "failed"
-        : !session.running ? "stopped"
-        : session.busy ? "busy"
-        : session.attention ? "attention"
-        : "ready"
+    readonly property bool hollow: phase === "offline" || phase === "notStarted" || phase === "stopped"
+    readonly property color tint: phase === "blocked" ? win.amber
+        : phase === "working" ? theme.colors.green
+        : phase === "unread" ? win.unread
+        : phase === "failed" ? theme.colors.red
+        : win.faint
 
     width: 8
     height: 8
 
+    // Waiting for you: a ring that keeps spreading out from the dot and fading.
+    Rectangle {
+        id: halo
+        anchors.centerIn: parent
+        width: parent.width
+        height: parent.height
+        radius: width / 2
+        color: "transparent"
+        border.width: 1.5
+        border.color: dot.tint
+        opacity: 0
+        visible: dot.phase === "blocked"
+
+        ParallelAnimation {
+            running: halo.visible
+            loops: Animation.Infinite
+            NumberAnimation { target: halo; property: "scale"; from: 1; to: 2.6; duration: 1400; easing.type: Easing.OutCubic }
+            NumberAnimation { target: halo; property: "opacity"; from: 0.7; to: 0; duration: 1400; easing.type: Easing.OutCubic }
+        }
+    }
+
     Rectangle {
         id: disc
-        anchors.fill: parent
+        anchors.centerIn: parent
+        // Idle is quieter: smaller as well as gray.
+        width: dot.phase === "idle" ? 6 : parent.width
+        height: width
         radius: width / 2
-        color: dot.phase === "busy" || dot.phase === "attention" ? theme.accent
-             : dot.phase === "ready" ? theme.colors.green
-             : dot.phase === "failed" ? theme.colors.red
-             : "transparent"
-        border.width: dot.phase === "idle" || dot.phase === "stopped" ? 1 : 0
+        color: dot.hollow ? "transparent" : dot.tint
+        border.width: dot.hollow ? 1 : 0
         border.color: win.faint
+        antialiasing: true
 
+        // At work: a slow breath.
         SequentialAnimation on opacity {
-            running: dot.phase === "busy"
+            running: dot.phase === "working"
             loops: Animation.Infinite
             onRunningChanged: if (!running) disc.opacity = 1
-            NumberAnimation { to: 0.25; duration: 600; easing.type: Easing.InOutQuad }
-            NumberAnimation { to: 1; duration: 600; easing.type: Easing.InOutQuad }
+            NumberAnimation { to: 0.45; duration: 800; easing.type: Easing.InOutSine }
+            NumberAnimation { to: 1; duration: 800; easing.type: Easing.InOutSine }
         }
     }
 }

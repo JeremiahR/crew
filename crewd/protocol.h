@@ -16,6 +16,6 @@ constexpr int protocolVersion = 1;
 constexpr unsigned frameLimit = 64 * 1024 * 1024;
 
 // crewd's own version, which `crewd --version` prints.
-constexpr const char *version = "0.3.0";
+constexpr const char *version = "0.4.0";
 
 } // namespace crewd

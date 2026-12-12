@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 
 // The strip above the terminal: which agent this is, and where it works.
@@ -17,10 +18,36 @@ Rectangle {
         spacing: 8
 
         FlatButton {
+            id: menuButton
             implicitWidth: 34
             label: "☰"
             checked: !win.showSidebar
             onClicked: win.toggleSidebar()
+
+            // With the sidebar put away, an agent waiting for you still shows.
+            readonly property bool someoneWaits: backend.sessions.some(s => s.phase === "blocked")
+            Rectangle {
+                id: waitingDot
+                objectName: "waitingDot"
+                property real shakeX: 0
+                x: parent.width - width - 4 + shakeX
+                y: 4
+                width: 7; height: 7; radius: 3.5
+                color: win.amber
+                visible: !win.showSidebar && menuButton.someoneWaits
+                SequentialAnimation {
+                    id: dotShake
+                    NumberAnimation { target: waitingDot; property: "shakeX"; to: 3; duration: 45 }
+                    NumberAnimation { target: waitingDot; property: "shakeX"; to: -3; duration: 80; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: waitingDot; property: "shakeX"; to: 2; duration: 80; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: waitingDot; property: "shakeX"; to: -1; duration: 80; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: waitingDot; property: "shakeX"; to: 0; duration: 80; easing.type: Easing.OutSine }
+                }
+                Connections {
+                    target: backend
+                    function onBlocked() { if (waitingDot.visible) dotShake.restart() }
+                }
+            }
         }
         FlatButton {
             implicitWidth: 34
@@ -52,36 +79,23 @@ Rectangle {
             font.pixelSize: 14
             elide: Text.ElideMiddle
         }
-        Rectangle {
+        // Which agent, and whether it asks before it acts: quiet labels.
+        Text {
             visible: !!bar.session
-            implicitWidth: agentLabel.implicitWidth + 16
-            implicitHeight: 22
-            radius: win.smallRadius
-            color: Qt.alpha(theme.accent, 0.14)
-            Text {
-                id: agentLabel
-                anchors.centerIn: parent
-                text: bar.session ? bar.session.agentName : ""
-                color: theme.accent
-                font.pixelSize: 12
-                font.weight: Font.DemiBold
-            }
+            text: bar.session ? bar.session.agentName : ""
+            color: win.faint
+            font.pixelSize: 12
         }
-        Rectangle {
+        Text {
             objectName: "skipPermissionsBadge"
             visible: !!bar.session && bar.session.skipPermissions
-            implicitWidth: skipLabel.implicitWidth + 16
-            implicitHeight: 22
-            radius: win.smallRadius
-            color: Qt.alpha(theme.colors.red, 0.14)
-            Text {
-                id: skipLabel
-                anchors.centerIn: parent
-                text: qsTr("Skips permissions")
-                color: theme.colors.red
-                font.pixelSize: 12
-                font.weight: Font.DemiBold
-            }
+            text: "· " + qsTr("Auto-approves")
+            color: win.faint
+            font.pixelSize: 12
+            HoverHandler { id: skipHover }
+            ToolTip.visible: skipHover.hovered
+            ToolTip.delay: 500
+            ToolTip.text: qsTr("Runs without asking permission")
         }
         FlatButton {
             visible: !!bar.session && bar.session.started

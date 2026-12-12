@@ -42,3 +42,39 @@ jobs:
 
       - name: Test
         run: su tester -c 'LANG=en_US.UTF-8 dbus-run-session -- bin/test'
+
+  macos:
+    name: Build, test and package on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Qt
+        # cmake comes with the runner; libvterm comes with Crew.
+        run: brew install qt
+
+      - name: Build
+        run: CMAKE_PREFIX_PATH="$(brew --prefix qt)" bin/build
+
+      - name: Test
+        run: bin/test
+
+      - name: Package Crew.app
+        run: bin/package-macos
+
+      - name: Check the app starts
+        # As a Mac opens it, on the runner's own screen, with only the Qt
+        # macdeployqt put in the bundle; look mode screenshots it and quits.
+        run: |
+          OMARCHY_LOOK_SCREENSHOT="$RUNNER_TEMP/crew.png" OMARCHY_LOOK_SIZE=1100x620 \
+            perl -e 'alarm 60; exec @ARGV' build/Crew.app/Contents/MacOS/Crew
+          test -s "$RUNNER_TEMP/crew.png"
+          test -x build/Crew.app/Contents/MacOS/crewd
+          build/Crew.app/Contents/MacOS/crewd --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Crew-macos
+          path: |
+            build/Crew-macos.zip
+            ${{ runner.temp }}/crew.png

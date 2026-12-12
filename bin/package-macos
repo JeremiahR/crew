@@ -1,0 +1,29 @@
+#!/bin/bash
+# Makes Crew.app self-contained, for a Mac without Qt: builds it, copies Qt
+# into it with macdeployqt, signs it ad hoc (Apple silicon runs nothing
+# unsigned), and zips it as build/Crew-macos.zip.
+#
+# The signature is nobody's, so the first time it's opened macOS asks:
+# right-click Crew.app and choose Open, or run
+#   xattr -dr com.apple.quarantine /Applications/Crew.app
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$(uname)" != Darwin ]; then
+    echo "package-macos: run this on a Mac." >&2
+    exit 1
+fi
+# Homebrew's Qt, unless CMAKE_PREFIX_PATH already says where Qt is.
+if [ -z "${CMAKE_PREFIX_PATH:-}" ] && command -v brew >/dev/null 2>&1; then
+    export CMAKE_PREFIX_PATH="$(brew --prefix qt)"
+fi
+"$root/bin/build"
+
+app="$root/build/Crew.app"
+deploy="$(command -v macdeployqt || echo "${CMAKE_PREFIX_PATH%%:*}/bin/macdeployqt")"
+"$deploy" "$app" -qmldir="$root/src" -always-overwrite
+codesign --force --deep --sign - "$app"
+codesign --verify --deep "$app"
+rm -f "$root/build/Crew-macos.zip"
+ditto -c -k --keepParent "$app" "$root/build/Crew-macos.zip"
+echo "$root/build/Crew-macos.zip"

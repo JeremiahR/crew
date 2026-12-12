@@ -30,6 +30,17 @@ ApplicationWindow {
     readonly property color faint: Qt.tint(bg, Qt.alpha(theme.foreground, 0.45))
     readonly property color scrim: theme.light ? "#80000000" : "#c0000000"
     readonly property int smallRadius: Math.min(4, theme.radius)
+    // For an agent that waits for you.
+    readonly property color amber: theme.colors.yellow !== undefined ? theme.colors.yellow
+        : theme.colors.orange !== undefined ? theme.colors.orange : "#e0af68"
+    // For an agent that finished while you were away: the accent, unless
+    // the theme's accent is itself amber, which would read as waiting.
+    readonly property color unread: {
+        const a = theme.accent, b = amber
+        const d = Math.abs(a.hslHue - b.hslHue)
+        const near = a.hslHue >= 0 && b.hslHue >= 0 && Math.min(d, 1 - d) < 0.07
+        return near && theme.colors.blue !== undefined ? theme.colors.blue : a
+    }
 
     // The sixteen terminal colors, from the theme's own where it names them.
     readonly property var ansi: {
@@ -52,6 +63,7 @@ ApplicationWindow {
 
     readonly property var session: backend.currentSession
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    readonly property bool mac: Qt.platform.os === "osx" || Qt.platform.os === "macos"
 
     property bool sidebarVisible: true
     readonly property bool showSidebar: sidebarVisible && width >= 640
@@ -71,13 +83,22 @@ ApplicationWindow {
 
     function newSession(agent) { newDialog.open(agent || backend.lastAgent) }
 
-    function closeCurrent() {
-        if (!session)
+    // The agent the close prompt asks about.
+    property var closing: null
+
+    function closeCurrent() { closeAt(backend.current) }
+
+    // A running agent is stopped by closing it, so that asks first.
+    function closeAt(index) {
+        const target = backend.sessions[index]
+        if (!target)
             return
-        if (session.running)
+        if (target.running) {
+            closing = target
             confirmClose = true
-        else
-            backend.close(backend.current)
+        } else {
+            backend.close(index)
+        }
     }
 
     // The agents run in crewd and keep working after the window has gone;
@@ -107,6 +128,9 @@ ApplicationWindow {
     Connections {
         target: backend
         function onCurrentChanged() { Qt.callLater(win.focusTerminal) }
+        // An agent waits for you: when you're elsewhere, ask the desktop to
+        // mark the window.
+        function onBlocked() { if (!win.active) win.alert(0) }
     }
 
     // Only keys no agent needs: Ctrl+Shift chords, Ctrl+PgUp/PgDn, Alt and a
@@ -133,8 +157,17 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+Shift+F"; enabled: !win.overlayOpen; onActivated: sidebar.search() }
     Shortcut { sequence: "F2"; enabled: !win.overlayOpen; onActivated: sidebar.rename(backend.current) }
-    Shortcut { sequence: "Ctrl+Shift+C"; onActivated: terminal.copy() }
-    Shortcut { sequence: "Ctrl+Shift+V"; enabled: !win.overlayOpen; onActivated: terminal.paste() }
+    // Cmd+C and Cmd+V too on macOS, where Cmd never reaches the agent; on
+    // Linux Ctrl+C and Ctrl+V are the agent's.
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+Shift+C", "Ctrl+C"] : ["Ctrl+Shift+C"]
+        onActivated: terminal.copy()
+    }
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+Shift+V", "Ctrl+V"] : ["Ctrl+Shift+V"]
+        enabled: !win.overlayOpen
+        onActivated: terminal.paste()
+    }
     Shortcut { sequence: "Ctrl+\\"; onActivated: win.toggleSidebar() }
     Shortcut { sequences: ["Ctrl+=", "Ctrl++"]; onActivated: backend.fontSize = backend.fontSize + 1 }
     Shortcut { sequence: "Ctrl+-"; onActivated: backend.fontSize = backend.fontSize - 1 }
@@ -341,10 +374,10 @@ ApplicationWindow {
                             }
                             Text {
                                 Layout.leftMargin: 8
-                                text: "Ctrl+Shift+N"
+                                text: win.mac ? "\u2318\u21e7N" : "Ctrl+Shift+N"
                                 color: win.faint
                                 font.pixelSize: 12
-                                font.family: "monospace"
+                                font.family: theme.fixedFamily
                             }
                         }
                     }
@@ -366,11 +399,17 @@ ApplicationWindow {
         Prompt {
             objectName: "confirmClose"
             visible: win.confirmClose
-            heading: win.session ? qsTr("Close %1?").arg(win.session.name) : ""
+            heading: win.closing ? qsTr("Close %1?").arg(win.closing.name) : ""
             body: qsTr("The agent is stopped and taken off the list.")
             actionLabel: qsTr("Close")
             dismissLabel: qsTr("Keep it")
-            onActed: { win.confirmClose = false; backend.close(backend.current) }
+            onActed: {
+                win.confirmClose = false
+                const index = backend.sessions.indexOf(win.closing)
+                win.closing = null
+                if (index >= 0)
+                    backend.close(index)
+            }
             onDismissed: win.dismiss()
         }
     }
