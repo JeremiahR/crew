@@ -1,0 +1,448 @@
+import Foundation
+
+/// An agent as the voice supervisor sees it, on any computer.
+public struct VoiceAgent: Equatable, Sendable {
+    /// SPEC.md's states, as list_agents says them.
+    public enum State: String, Sendable {
+        case needsYou = "needs you"
+        case working
+        case done
+        case idle
+        case notStarted = "not started"
+        case exited
+        case unreachable
+    }
+
+    /// Unique across computers.
+    public var id: String
+    public var name: String
+    /// "Claude Code", "Codex" or "agy".
+    public var agent: String
+    /// As shown, with `~`.
+    public var folder: String
+    public var computer: String
+    public var state: State
+    /// What it's asking, when it needs you; "" when it hasn't said.
+    public var question: String
+    /// Why it's blocked: "permission", "question", "auth", or "".
+    public var kind: String
+    /// Its last report was an error.
+    public var failed: Bool
+    /// Its crewd says when an agent is waiting (crewd 0.4 and later). With
+    /// an older one, `answer` can't tell, so it lets an answer through.
+    public var tellsWaiting: Bool
+
+    public init(id: String, name: String, agent: String, folder: String, computer: String, state: State,
+                question: String = "", kind: String = "", failed: Bool = false, tellsWaiting: Bool = true) {
+        self.id = id
+        self.name = name
+        self.agent = agent
+        self.folder = folder
+        self.computer = computer
+        self.state = state
+        self.question = question
+        self.kind = kind
+        self.failed = failed
+        self.tellsWaiting = tellsWaiting
+    }
+
+    /// The state of a crewd agent, from its phase (as the window works it
+    /// out), on a computer that is or isn't connected.
+    public static func state(of agent: Agent, reachable: Bool) -> State {
+        guard reachable else { return .unreachable }
+        switch agent.phase {
+        case .notStarted: return .notStarted
+        case .failed: return agent.running ? .done : .exited
+        case .stopped: return .exited
+        case .blocked: return .needsYou
+        case .working: return .working
+        case .unread: return .done
+        case .idle: return agent.activity == "done" ? .done : .idle
+        }
+    }
+
+    /// The question in words, for list_agents, read and announcements.
+    public var questionText: String {
+        if !question.isEmpty { return question }
+        switch kind {
+        case "permission": return "it's asking for permission"
+        case "question": return "it has a question"
+        case "auth": return "it needs you to sign in"
+        default: return ""
+        }
+    }
+
+    public var isRunning: Bool { ![.notStarted, .exited, .unreachable].contains(state) }
+}
+
+/// What answering a prompt types.
+public enum AnswerInput: Equatable, Sendable {
+    case characters(String)
+    case enter
+    case escape
+}
+
+/// What the supervisor's tools act on: every agent on every computer. The
+/// app implements it over its connections; tests, over a fake.
+public protocol VoiceAgentSource: AnyObject {
+    var voiceAgents: [VoiceAgent] { get }
+    /// The agent on screen, which "it" refers to.
+    var focusedAgent: String? { get }
+    /// The visible screen, top to bottom, one string per row; nil if it
+    /// can't be had.
+    func readScreen(_ id: String, completion: @escaping ([String]?) -> Void)
+    /// Types `text` as a paste (bracketed when the terminal wants that),
+    /// then Enter as a separate write.
+    func type(_ id: String, _ text: String)
+    func press(_ id: String, _ input: AnswerInput)
+    func focus(_ id: String)
+}
+
+/// Something to tell the person, unasked.
+public struct Announcement: Equatable, Sendable {
+    public enum Reason: Equatable, Sendable {
+        case needsYou
+        case done
+    }
+
+    public var id: String
+    public var reason: Reason
+    /// One line, without the `[crew] ` in front.
+    public var text: String
+}
+
+/// The five tools (SPEC.md "Tools"), and the watching of agents that
+/// announcements and `answer` need.
+public final class VoiceTools {
+    public weak var source: VoiceAgentSource?
+    private let now: () -> Date
+
+    private var states: [String: VoiceAgent] = [:]
+    /// The agent that most recently started needing the person.
+    public private(set) var lastAsked: String?
+    /// When the person last told each agent something, by id.
+    private var acted: [String: Date] = [:]
+
+    /// What one of the tools did, for the transcript: one line.
+    public var onAction: ((String) -> Void)?
+
+    public init(source: VoiceAgentSource?, now: @escaping () -> Date = Date.init) {
+        self.source = source
+        self.now = now
+    }
+
+    private var agents: [VoiceAgent] { source?.voiceAgents ?? [] }
+
+    // MARK: Names
+
+    /// What to call an agent out loud: its name, and its computer when
+    /// another has the same name.
+    public func spokenName(_ agent: VoiceAgent, among all: [VoiceAgent]? = nil) -> String {
+        let all = all ?? agents
+        let same = all.filter { $0.name.lowercased() == agent.name.lowercased() }
+        return same.count > 1 ? "\(agent.name) on \(agent.computer)" : agent.name
+    }
+
+    /// The roster appended to the system instruction.
+    public func roster() -> String {
+        let all = agents
+        guard !all.isEmpty else { return "Agents right now: none." }
+        let parts = all.map { agent -> String in
+            var part = "\(agent.name) (\(agent.agent), \(agent.folder), on \(agent.computer)): \(agent.state.rawValue)"
+            if agent.state == .needsYou, !agent.questionText.isEmpty {
+                part += ": \"\(agent.questionText)\""
+            }
+            return part
+        }
+        return "Agents right now: " + parts.joined(separator: "; ")
+    }
+
+    /// Words speech recognition should expect: "crew", agent names, folder
+    /// names and computer names; at most 100.
+    public func vocabulary() -> [String] {
+        var words = ["crew"]
+        for agent in agents {
+            words += [agent.name, NameMatcher.basename(agent.folder), agent.computer]
+        }
+        var seen = Set<String>()
+        return words.filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }.prefix(100).map { $0 }
+    }
+
+    // MARK: Watching
+
+    /// Takes in the agents' current states, and says what's worth
+    /// announcing. The first call only learns them.
+    public func update() -> [Announcement] {
+        let all = agents
+        var announcements: [Announcement] = []
+        var next: [String: VoiceAgent] = [:]
+        let time = now()
+        for agent in all {
+            next[agent.id] = agent
+            guard let before = states[agent.id] else { continue }
+            // The person just told it something: they know.
+            let caused = acted[agent.id].map { time.timeIntervalSince($0) < 3 } ?? false
+            if agent.state == .needsYou {
+                let new = before.state != .needsYou && before.state != .unreachable
+                let newQuestion = before.state == .needsYou && agent.question != before.question && !agent.question.isEmpty
+                if new || newQuestion {
+                    lastAsked = agent.id
+                    if !caused {
+                        let question = agent.questionText
+                        let name = spokenName(agent, among: all)
+                        announcements.append(Announcement(
+                            id: agent.id, reason: .needsYou,
+                            text: question.isEmpty ? "\(name) needs you." : "\(name) needs you: \(question)"))
+                    }
+                }
+            } else if before.state == .working && agent.state == .done && !caused {
+                let name = spokenName(agent, among: all)
+                announcements.append(Announcement(
+                    id: agent.id, reason: .done,
+                    text: agent.failed ? "\(name) finished, with an error." : "\(name) is done."))
+            }
+        }
+        states = next
+        if let lastAsked, next[lastAsked]?.state != .needsYou { self.lastAsked = nil }
+        return announcements
+    }
+
+    /// Whether an announcement still holds, by the time it can be said.
+    public func stillTrue(_ announcement: Announcement) -> Bool {
+        guard let agent = agents.first(where: { $0.id == announcement.id }) else { return false }
+        switch announcement.reason {
+        case .needsYou: return agent.state == .needsYou
+        case .done: return agent.state == .done || agent.state == .idle
+        }
+    }
+
+    // MARK: Running the tools
+
+    public func run(_ name: String, _ args: JSON, completion: @escaping (JSON) -> Void) {
+        switch name {
+        case "list_agents": completion(listAgents())
+        case "read": read(args, completion: completion)
+        case "say": completion(say(args))
+        case "answer": answer(args, completion: completion)
+        case "focus": completion(focus(args))
+        default: completion(["error": .string("there's no tool called \(name)")])
+        }
+    }
+
+    private func listAgents() -> JSON {
+        let all = agents
+        let focused = source?.focusedAgent
+        onAction?("Looked at the agents")
+        return ["agents": .array(all.map { agent in
+            var entry: [String: JSON] = [
+                "name": .string(agent.name), "agent": .string(agent.agent), "folder": .string(agent.folder),
+                "computer": .string(agent.computer), "state": .string(agent.state.rawValue),
+                "focused": .bool(agent.id == focused),
+            ]
+            if agent.state == .needsYou, !agent.questionText.isEmpty { entry["question"] = .string(agent.questionText) }
+            return .object(entry)
+        })]
+    }
+
+    /// The agent a tool's `agent` argument means, or the error to give back.
+    func resolve(_ spoken: String?) -> Result<VoiceAgent, Failure> {
+        let all = agents
+        let spoken = spoken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if spoken.isEmpty || ["it", "that one", "this one"].contains(spoken.lowercased()) {
+            if let focused = source?.focusedAgent, let agent = all.first(where: { $0.id == focused }) {
+                return .success(agent)
+            }
+            return .failure(Failure(["error": "which agent?", "agents": JSON(all.map { spokenName($0, among: all) })]))
+        }
+        let candidates = all.map { NameMatcher.Candidate(id: $0.id, name: $0.name, folder: $0.folder, computer: $0.computer) }
+        switch NameMatcher.match(spoken, in: candidates) {
+        case .agent(let id):
+            return .success(all.first { $0.id == id }!)
+        case .ambiguous(let ids):
+            let names = ids.compactMap { id in all.first { $0.id == id } }.map { "\($0.name) on \($0.computer)" }
+            return .failure(Failure(["error": "which one?", "candidates": JSON(names)]))
+        case .none:
+            return .failure(Failure(["error": .string("no agent called \(spoken)"),
+                                     "agents": JSON(all.map { spokenName($0, among: all) })]))
+        }
+    }
+
+    struct Failure: Error {
+        var response: JSON
+        init(_ response: JSON) { self.response = response }
+    }
+
+    private func unreachable(_ agent: VoiceAgent) -> JSON {
+        ["error": .string("\(agent.computer) can't be reached right now")]
+    }
+
+    private func read(_ args: JSON, completion: @escaping (JSON) -> Void) {
+        let agent: VoiceAgent
+        switch resolve(args["agent"].string) {
+        case .success(let found): agent = found
+        case .failure(let failure): return completion(failure.response)
+        }
+        let count = max(1, min(120, args["lines"].int ?? 40))
+        var response: [String: JSON] = ["name": .string(agent.name), "state": .string(agent.state.rawValue)]
+        if agent.state == .needsYou, !agent.questionText.isEmpty { response["question"] = .string(agent.questionText) }
+        onAction?("Read \(agent.name)")
+        switch agent.state {
+        case .unreachable: return completion(unreachable(agent))
+        case .notStarted:
+            response["screen"] = ""
+            return completion(.object(response))
+        default: break
+        }
+        guard let source else { return completion(["error": "Crew isn't ready"]) }
+        source.readScreen(agent.id) { lines in
+            guard let lines else {
+                return completion(["error": .string("couldn't read \(agent.name)'s screen")])
+            }
+            response["screen"] = .string(VoiceTools.lastLines(lines, count))
+            completion(.object(response))
+        }
+    }
+
+    /// The last `count` non-blank lines, right-trimmed.
+    public static func lastLines(_ lines: [String], _ count: Int) -> String {
+        let trimmed = lines.map { line -> String in
+            var line = line
+            while let last = line.last, last.isWhitespace { line.removeLast() }
+            return line
+        }.filter { !$0.isEmpty }
+        return trimmed.suffix(count).joined(separator: "\n")
+    }
+
+    private func say(_ args: JSON) -> JSON {
+        let agent: VoiceAgent
+        switch resolve(args["agent"].string) {
+        case .success(let found): agent = found
+        case .failure(let failure): return failure.response
+        }
+        let text = (args["text"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return ["error": "nothing to say"] }
+        if agent.state == .unreachable { return unreachable(agent) }
+        guard agent.isRunning else { return ["error": .string("\(agent.name) isn't running")] }
+        if Destructive.isDestructive(text) && args["confirmed"].bool != true {
+            onAction?("Asked before telling \(agent.name): \(text)")
+            return ["needs_confirmation": true, "readback": .string("Tell \(spokenName(agent)): \(text)")]
+        }
+        acted[agent.id] = now()
+        source?.type(agent.id, text)
+        onAction?("Told \(agent.name): \(text)")
+        return ["ok": true]
+    }
+
+    private static let yesNo = try! NSRegularExpression(pattern: #"[\(\[]\s*y(?:es)?\s*/\s*n(?:o)?\s*[\)\]]"#,
+                                                        options: [.caseInsensitive])
+
+    private func answer(_ args: JSON, completion: @escaping (JSON) -> Void) {
+        let all = agents
+        let agent: VoiceAgent
+        if let spoken = args["agent"].string, !spoken.trimmingCharacters(in: .whitespaces).isEmpty {
+            switch resolve(spoken) {
+            case .success(let found): agent = found
+            case .failure(let failure): return completion(failure.response)
+            }
+        } else if let id = lastAsked, let found = all.first(where: { $0.id == id && $0.state == .needsYou }) {
+            agent = found
+        } else {
+            let waiting = all.filter { $0.state == .needsYou }
+            if waiting.count == 1 {
+                agent = waiting[0]
+            } else if waiting.count > 1 {
+                return completion(["error": "which one?", "candidates": JSON(waiting.map { "\($0.name) on \($0.computer)" })])
+            } else if let focused = source?.focusedAgent, let found = all.first(where: { $0.id == focused }), !found.tellsWaiting {
+                agent = found
+            } else {
+                return completion(["error": "nothing is waiting for an answer"])
+            }
+        }
+        if agent.state == .unreachable { return completion(unreachable(agent)) }
+        guard agent.state == .needsYou || (!agent.tellsWaiting && agent.isRunning) else {
+            return completion(["error": "nothing is waiting for an answer"])
+        }
+        let choice = (args["choice"].string ?? args["choice"].int.map(String.init) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let confirmed = args["confirmed"].bool == true
+
+        let finish: ([String]?) -> Void = { [weak self] screen in
+            guard let self else { return }
+            let bottom = (screen ?? []).suffix(20).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let prompt = ([agent.question] + bottom).joined(separator: "\n")
+            let range = NSRange(prompt.startIndex..., in: prompt)
+            let isYesNo = VoiceTools.yesNo.firstMatch(in: prompt, range: range) != nil
+            let input: AnswerInput
+            var affirmative = true
+            switch choice {
+            case "1", "2", "3", "4", "5", "6", "7", "8", "9": input = .characters(choice)
+            case "yes", "y", "approve", "allow", "ok", "okay": input = .characters(isYesNo ? "y" : "1")
+            case "no", "n", "deny", "reject":
+                input = isYesNo ? .characters("n") : .escape
+                affirmative = false
+            case "enter", "return": input = .enter
+            case "esc", "escape", "cancel":
+                input = .escape
+                affirmative = false
+            default:
+                return completion(["error": "choice must be 1-9, yes, no, enter or esc"])
+            }
+            if affirmative && !confirmed {
+                let risky = Destructive.isDestructive(agent.question) ? agent.question
+                    : bottom.first(where: Destructive.isDestructive)
+                if let risky {
+                    self.onAction?("Asked before answering \(agent.name)")
+                    return completion(["needs_confirmation": true,
+                                       "readback": .string("\(self.spokenName(agent)) wants to \(risky)")])
+                }
+            }
+            self.acted[agent.id] = self.now()
+            self.source?.press(agent.id, input)
+            self.onAction?("Answered \(agent.name): \(choice)")
+            completion(["ok": true])
+        }
+        // The question may not say it all (Claude Code's hooks say only
+        // that it's asking): the screen does.
+        if let source, agent.isRunning {
+            source.readScreen(agent.id, completion: finish)
+        } else {
+            finish(nil)
+        }
+    }
+
+    private func focus(_ args: JSON) -> JSON {
+        switch resolve(args["agent"].string) {
+        case .success(let agent):
+            source?.focus(agent.id)
+            onAction?("Showed \(agent.name)")
+            return ["ok": true]
+        case .failure(let failure):
+            return failure.response
+        }
+    }
+}
+
+/// Announcements waiting to be said: the ones that need the person first,
+/// one per agent.
+public struct AnnouncementQueue {
+    public private(set) var items: [Announcement] = []
+
+    public init() {}
+
+    public var isEmpty: Bool { items.isEmpty }
+
+    public mutating func add(_ announcement: Announcement) {
+        items.removeAll { $0.id == announcement.id }
+        items.append(announcement)
+    }
+
+    /// All of them, needs-you first, as one message; nil when none still
+    /// hold.
+    public mutating func take(stillTrue: (Announcement) -> Bool) -> String? {
+        let ready = items.filter(stillTrue)
+        items.removeAll()
+        guard !ready.isEmpty else { return nil }
+        let ordered = ready.filter { $0.reason == .needsYou } + ready.filter { $0.reason == .done }
+        return ordered.map { "[crew] " + $0.text }.joined(separator: "\n")
+    }
+}
