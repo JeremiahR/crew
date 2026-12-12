@@ -38,14 +38,13 @@ speaks.
 
 Steps, each useful on its own:
 
-- [ ] **Choose the voice technology.** Recognition, the voice that speaks,
-      and the model that understands what you mean, possibly one
-      speech-to-speech model doing all three (Gemini Live and others),
-      against separate parts (Gemini Transcribe and its TTS, the other
-      leading ones, Apple's on-device speech). What decides it: how well
-      it hears code, paths and names on a street with AirPods; latency
-      for a real conversation; tool calling; long sessions in the
-      background on iOS; cost per hour; and where the audio goes.
+- [x] **Choose the voice technology.** One speech-to-speech model as the
+      supervisor: Gemini 4 Live, given a vocabulary of your agents' and
+      computers' names. On a test recording made outdoors on AirPods it got
+      30 of 32 names and terms right; without the vocabulary, about half.
+      Results and the test in [`research/voice`](https://github.com/mhudack/crew/tree/voice/research/voice),
+      the design both apps follow in
+      [`share/voice/SPEC.md`](https://github.com/mhudack/crew/blob/voice/share/voice/SPEC.md).
 - [ ] **Read the prompts off the screen.** The agents' status reports say
       that one is waiting, and what it asks, but not the numbered choices
       of a permission prompt or a question. crewd reads them off the
@@ -77,8 +76,8 @@ Two rules from the start:
   confirmed first: "Approving rm -rf build on api-server: confirm?" Agents
   that skip permissions get the same care for what they're told to do.
 - **Opt in, with your own key.** Audio goes to whichever service hears
-  it, so voice is off until you turn it on, and the key is yours (or the
-  hub's, with 3).
+  it, so voice is off until you turn it on, and the key is yours, or
+  comes from a Crew subscription (4).
 
 The agents' own voice modes still work at your desk, for an agent on the
 computer you're at; Crew doesn't get in their way.
@@ -86,8 +85,9 @@ computer you're at; Crew doesn't get in their way.
 ## 3. Sync across devices
 
 The same computers, agents and state on every window and phone, without
-setting each one up by hand. This needs a small service, the hub, and is
-likely the paid part of Crew; everything else stays free and MIT.
+setting each one up by hand. This needs a small service, the hub. Run it
+yourself, or use ours with a subscription (4); it's the same software
+either way.
 
 - Sign in once; your computers and their order follow you
 - A relay, so a phone reaches a computer that isn't on the internet,
@@ -96,3 +96,31 @@ likely the paid part of Crew; everything else stays free and MIT.
 - Push notifications, from the agents' status signals
 - Later, for teams: watch each other's agents, with roles (owner,
   collaborator, viewer), and identity from Tailscale or the hub's sign-in
+
+## 4. Crew accounts: run it yourself, or subscribe
+
+Everything works with your own setup: your own Gemini key, your own hub.
+Or pay a few dollars a month and voice and sync just work, with nothing to
+set up. Crew stays free and MIT; the subscription pays for the services
+and the hosting.
+
+- **Voice without a key.** A small Crew account service checks that you
+  subscribe and gives your app a short-lived voice token (Gemini's
+  ephemeral tokens: minutes long, voice only). The app still talks to
+  Google directly, as with your own key. No key of Crew's is ever built
+  into an app, where it could be pulled out.
+- **Where credentials come from.** The window and the phone ask one place
+  for voice credentials: your own key if you've set one, otherwise your
+  Crew account. Nothing else in voice changes.
+- **Usage that fits the price.** Hours of talking a day cost more than a
+  few dollars, so the subscription includes an allowance of voice time,
+  with a clear meter and a cap, not a surprise. Priced from real usage
+  and Gemini Live's cost per hour.
+- **Hosted hub.** The same hub as in 3, run by us. Sync is end-to-end
+  encrypted, so the hub can't read your agents' screens, which can hold
+  code and secrets, and ours is as safe to use as your own.
+- **Paying.** On the web, with sign-in from the apps; in the iPhone app
+  through Apple's in-app purchase (which takes 15–30%), or a link out
+  where Apple allows it. Decide before pricing.
+- **Accounts.** Sign in with Apple, Google or email; one account across
+  your windows and phones; easy to cancel, and your data goes with you.
