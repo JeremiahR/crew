@@ -28,15 +28,20 @@ Rectangle {
     anchors.fill: parent
     color: win.scrim
 
-    function open(which) {
+    // On computer `hostKey`, in `directory`, when they're given: else where
+    // the last agent was started.
+    function open(which, hostKey, directory) {
         agent = which
         error = ""
         skipPermissions = false
         starting = false
         tabbing = false
         addingHost = false
-        host = backend.host(backend.lastHost) ? backend.lastHost : "local"
+        host = hostKey && backend.host(hostKey) ? hostKey
+            : backend.host(backend.lastHost) ? backend.lastHost : "local"
         resetFolder()
+        if (directory)
+            folder.text = directory
         nameField.text = ""
         refresh()
         visible = true

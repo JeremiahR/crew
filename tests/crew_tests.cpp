@@ -2,6 +2,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJSValue>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -1948,6 +1949,85 @@ private slots:
         QTRY_VERIFY(help->isVisible());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->isVisible());
+
+        // Ctrl+Shift+K (⌘K on macOS) finds agents and what can be done, to
+        // the one shown or any other. It opens on the agent that isn't shown.
+#ifdef Q_OS_MACOS
+        const Qt::KeyboardModifiers paletteModifiers = Qt::ControlModifier;
+#else
+        const Qt::KeyboardModifiers paletteModifiers = Qt::ControlModifier | Qt::ShiftModifier;
+        // Ctrl+K alone stays the agent's.
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QVERIFY(!palette->isVisible());
+#endif
+        auto *palette = item(window->contentItem(), "palette");
+        auto *paletteField = item(window->contentItem(), "paletteField");
+        QVERIFY(palette && paletteField);
+        const auto titleAt = [&](int i) {
+            const QVariant results = palette->property("results");
+            if (results.canConvert<QJSValue>()) {
+                const QJSValue list = results.value<QJSValue>();
+                if (list.isArray())
+                    return list.property(i).property("title").toString();
+            }
+            return results.toList().value(i).toMap().value("title").toString();
+        };
+        const auto selectedTitle = [&] { return titleAt(palette->property("selected").toInt()); };
+        const auto type = [&](const QByteArray &text) {
+            for (const char c : text)
+                QTest::keyClick(window, c);
+        };
+        QTest::keyClick(window, Qt::Key_K, paletteModifiers);
+        QTRY_VERIFY(palette->isVisible());
+        QTRY_VERIFY(paletteField->hasActiveFocus());
+        QCOMPARE(selectedTitle(), QString("reviewer"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!palette->isVisible());
+        QCOMPARE(backend.current(), 1);
+        QTRY_VERIFY(terminal->hasActiveFocus());
+
+        // Words in any order find an action on any agent: this one asks
+        // about closing the agent not shown.
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        QTRY_COMPARE(backend.current(), 0);
+        QTest::keyClick(window, Qt::Key_K, paletteModifiers);
+        QTRY_VERIFY(paletteField->hasActiveFocus());
+        type("rev close");
+        QCOMPARE(selectedTitle(), QString("Close reviewer"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(confirm->isVisible());
+        QCOMPARE(confirm->property("heading").toString(), QString("Close reviewer?"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirm->isVisible());
+        QCOMPARE(backend.sessions().size(), 2);
+        QCOMPARE(backend.current(), 0);
+
+        // Tab on an agent lists only what can be done to it; Escape goes
+        // back to everything, and again closes.
+        QTest::keyClick(window, Qt::Key_K, paletteModifiers);
+        QTRY_VERIFY(paletteField->hasActiveFocus());
+        type("review");
+        QCOMPARE(selectedTitle(), QString("reviewer"));
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(palette->property("target").value<QObject *>() == backend.session(1));
+        QCOMPARE(titleAt(0), QString("Go to it"));
+        QCOMPARE(paletteField->property("text").toString(), QString());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!palette->property("target").value<QObject *>());
+        QVERIFY(palette->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!palette->isVisible());
+
+        // And what the window itself can do.
+        QTest::keyClick(window, Qt::Key_K, paletteModifiers);
+        QTRY_VERIFY(paletteField->hasActiveFocus());
+        type("shortcuts");
+        QCOMPARE(selectedTitle(), QString("Keyboard shortcuts"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(help->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->isVisible());
+        QCOMPARE(backend.current(), 0);
 
         // An agent that stops says so, and Enter starts it again.
         rig.crewd().terminal(0)->stop();

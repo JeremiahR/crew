@@ -129,6 +129,7 @@ Every key not listed here goes to the agent.
 
 | Key | Does |
 | --- | --- |
+| `Ctrl+Shift+K` (`⌘K` on macOS) | Find an agent and go to it, or do anything: restart, rename, close or move any agent, start one in its folder, and the rest of this list. Words match in any order ("close api"); Tab on an agent lists what can be done to it |
 | `Ctrl+Shift+N` | New agent (Shift+Tab in the dialog picks Claude Code, Antigravity or Codex; Tab completes the folder, then moves to the name) |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Previous or next agent |
 | `Ctrl+1` … `Ctrl+9` | Go to an agent |

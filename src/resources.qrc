@@ -7,6 +7,7 @@
         <file alias="Prompt.qml">Prompt.qml</file>
         <file alias="NewSession.qml">NewSession.qml</file>
         <file alias="HelpOverlay.qml">HelpOverlay.qml</file>
+        <file alias="CommandPalette.qml">CommandPalette.qml</file>
         <file alias="StatusDot.qml">StatusDot.qml</file>
         <file alias="crew.svg">../share/crew.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>

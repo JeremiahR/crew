@@ -75,7 +75,15 @@ ApplicationWindow {
     // Set once the decision to quit is made, so the close request that
     // quitting sends to the window is let through.
     property bool leaving: false
-    readonly property bool overlayOpen: helpVisible || newDialog.visible || confirmClose
+    readonly property bool overlayOpen: helpVisible || newDialog.visible || confirmClose || commandPalette.visible
+
+    // A shortcut as this computer writes it: on macOS, Cmd stands where Ctrl
+    // does on Linux, written as the Mac does.
+    function keyLabel(keys) {
+        if (!mac)
+            return keys
+        return keys.replace(/Ctrl\+/g, "\u2318").replace(/Shift\+/g, "\u21e7").replace(/Alt\+/g, "\u2325")
+    }
 
     function toggleSidebar() { sidebarVisible = !showSidebar; focusTerminal() }
 
@@ -112,7 +120,8 @@ ApplicationWindow {
     }
 
     function dismiss() {
-        if (helpVisible) helpVisible = false
+        if (commandPalette.visible) commandPalette.back()
+        else if (helpVisible) helpVisible = false
         else if (newDialog.visible) newDialog.close()
         else if (confirmClose) confirmClose = false
         focusTerminal()
@@ -150,6 +159,14 @@ ApplicationWindow {
     // Only keys no agent needs: Ctrl+Shift chords, Ctrl+PgUp/PgDn, Alt and a
     // digit, and function keys. Everything else is typed into the terminal.
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.quit() }
+    // Everything, by name: ⌘K on macOS, Ctrl+Shift+K on Linux, where Ctrl+K
+    // is the agents' (it deletes to the end of the line).
+    readonly property string paletteKeys: mac ? "Ctrl+K" : "Ctrl+Shift+K"
+    Shortcut {
+        sequence: win.paletteKeys
+        enabled: !win.overlayOpen || commandPalette.visible
+        onActivated: commandPalette.visible ? commandPalette.close() : commandPalette.open()
+    }
     Shortcut { sequence: "F1"; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Ctrl+?"; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Escape"; enabled: win.overlayOpen; onActivated: win.dismiss() }
@@ -416,6 +433,12 @@ ApplicationWindow {
         NewSession {
             id: newDialog
             visible: false
+            onDone: Qt.callLater(win.focusTerminal)
+        }
+
+        CommandPalette {
+            id: commandPalette
+            anchors.fill: parent
             onDone: Qt.callLater(win.focusTerminal)
         }
 
