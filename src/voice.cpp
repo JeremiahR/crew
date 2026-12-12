@@ -177,6 +177,7 @@ void Voice::startInput() {
         return;
     }
     connect(input, &VoiceInput::chunk, this, &Voice::hear);
+    connect(input, &VoiceInput::notice, this, [this](const QString &text) { note("note", text); });
     if (!input->start()) {
         const QString why = input->error();
         delete input;

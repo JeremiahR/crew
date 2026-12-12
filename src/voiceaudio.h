@@ -3,6 +3,9 @@
 #include <QAudioFormat>
 #include <QByteArray>
 #include <QObject>
+#include <QMediaDevices>
+#include <QAudioDevice>
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QTimer>
 #include <QVector>
@@ -64,6 +67,9 @@ public:
 
 signals:
     void chunk(const QByteArray &pcm);
+    // Something the person should know, that doesn't end the session
+    // ("the microphone is muted").
+    void notice(const QString &text);
 
 protected:
     QString m_error;
@@ -79,13 +85,25 @@ public:
     void stop() override;
 
 private:
+    bool open();
+    void close();
+    void reopen();
     void read();
+    void watch();
 
     QAudioSource *m_source = nullptr;
     QIODevice *m_device = nullptr;
+    QAudioDevice m_current;
     QAudioFormat m_format;
     std::unique_ptr<voiceaudio::Resampler> m_resampler;
     QByteArray m_pending;
+    QMediaDevices *m_devices = nullptr;
+    QTimer m_watch;
+    QElapsedTimer m_sinceData;
+    // How long only digital silence has come, and whether we said so.
+    qint64 m_silentMs = 0;
+    bool m_toldSilent = false;
+    bool m_running = false;
 };
 
 // A WAV file played in as if it were spoken, in real time, then silence:

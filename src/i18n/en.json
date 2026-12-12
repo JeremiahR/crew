@@ -146,5 +146,6 @@
   "listed the agents": "listed the agents",
   "read %1": "read %1",
   "sent %1: %2": "sent %1: %2",
-  "showed %1": "showed %1"
+  "showed %1": "showed %1",
+  "The microphone (%1) is sending only silence. Is it muted?": "The microphone (%1) is sending only silence. Is it muted?"
 }

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "voiceaudio.h"
 
 #include <QAudioDevice>
@@ -170,8 +171,46 @@ QVector<float> fromPcm16(const QByteArray &pcm) {
 
 Microphone::~Microphone() { stop(); }
 
+// The microphone follows the system's default input: AirPods coming and
+// going, or another device chosen, moves it along. A stream that fails or
+// stalls is opened again, and digital silence (a muted input) is reported
+// rather than listened to forever.
 bool Microphone::start() {
+    if (!open())
+        return false;
+    m_running = true;
+    if (!m_devices) {
+        m_devices = new QMediaDevices(this);
+        connect(m_devices, &QMediaDevices::audioInputsChanged, this, [this] {
+            if (m_running && QMediaDevices::defaultAudioInput() != m_current)
+                reopen();
+        });
+        m_watch.setInterval(500);
+        connect(&m_watch, &QTimer::timeout, this, &Microphone::watch);
+    }
+    m_watch.start();
+    return true;
+}
+
+void Microphone::reopen() {
+    close();
+    if (!open())
+        emit notice(m_error);
+}
+
+void Microphone::watch() {
+    if (!m_running)
+        return;
+    // Nothing at all for two seconds: the stream died (a device vanished
+    // under it). Open the default again.
+    if (!m_source || m_sinceData.elapsed() > 2000)
+        reopen();
+}
+
+bool Microphone::open() {
     const QAudioDevice device = QMediaDevices::defaultAudioInput();
+    m_current = device;
+    m_sinceData.start();
     if (device.isNull()) {
         m_error = tr("There's no microphone.");
         return false;
@@ -186,7 +225,7 @@ bool Microphone::start() {
     m_device = m_source->start();
     if (!m_device || m_source->error() != QAudio::NoError) {
         m_error = tr("Couldn't open the microphone.");
-        stop();
+        close();
         return false;
     }
     connect(m_device, &QIODevice::readyRead, this, &Microphone::read);
@@ -194,6 +233,12 @@ bool Microphone::start() {
 }
 
 void Microphone::stop() {
+    m_running = false;
+    m_watch.stop();
+    close();
+}
+
+void Microphone::close() {
     if (m_source) {
         m_source->stop();
         m_source->deleteLater();
@@ -209,6 +254,19 @@ void Microphone::read() {
     const QByteArray raw = m_device->readAll();
     if (m_format == QAudioFormat() || raw.isEmpty())
         return;
+    m_sinceData.restart();
+    // All zeros is a muted input, not a quiet room: say so once.
+    const bool silent = std::all_of(raw.cbegin(), raw.cend(), [](char c) { return c == 0; });
+    if (!silent) {
+        m_silentMs = 0;
+        m_toldSilent = false;
+    } else if (m_format.bytesPerFrame() > 0 && m_format.sampleRate() > 0) {
+        m_silentMs += qint64(raw.size() / m_format.bytesPerFrame()) * 1000 / m_format.sampleRate();
+        if (m_silentMs > 3000 && !m_toldSilent) {
+            m_toldSilent = true;
+            emit notice(tr("The microphone (%1) is sending only silence. Is it muted?").arg(m_current.description()));
+        }
+    }
     if (m_format.sampleRate() == voiceaudio::inputRate && m_format.channelCount() == 1
         && m_format.sampleFormat() == QAudioFormat::Int16)
         m_pending += raw;
