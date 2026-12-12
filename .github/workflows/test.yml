@@ -63,11 +63,11 @@ jobs:
         run: bin/package-macos
 
       - name: Check the app starts
-        # Offscreen, the way look mode screenshots it, from inside the bundle
-        # with the Qt macdeployqt put there.
+        # As a Mac opens it, on the runner's own screen, with only the Qt
+        # macdeployqt put in the bundle; look mode screenshots it and quits.
         run: |
-          OMARCHY_LOOK_SCREENSHOT="$RUNNER_TEMP/crew.png" OMARCHY_LOOK_SIZE=1100x620 QT_QPA_PLATFORM=offscreen \
-            build/Crew.app/Contents/MacOS/Crew
+          OMARCHY_LOOK_SCREENSHOT="$RUNNER_TEMP/crew.png" OMARCHY_LOOK_SIZE=1100x620 \
+            perl -e 'alarm 60; exec @ARGV' build/Crew.app/Contents/MacOS/Crew
           test -s "$RUNNER_TEMP/crew.png"
           test -x build/Crew.app/Contents/MacOS/crewd
           build/Crew.app/Contents/MacOS/crewd --version
