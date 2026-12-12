@@ -1,0 +1,140 @@
+import Foundation
+
+/// Gemini Live's wire format, as share/voice/SPEC.md describes it: what the
+/// supervisor sends, and what comes back.
+public enum GeminiLive {
+    public static let model = "models/gemini-4-live"
+    public static let defaultVoice = "Puck"
+    public static let url = URL(string:
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
+    /// The header the key goes in (never in a URL, where it could be logged).
+    public static let keyHeader = "x-goog-api-key"
+
+    /// Prebuilt voices to choose from in Settings.
+    public static let voices = ["Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"]
+
+    /// The five tools, given to the model verbatim: the same text as
+    /// SPEC.md's "Declarations" block (a test checks).
+    public static let toolDeclarationsText = #"""
+[
+ {"name": "list_agents", "behavior": "NON_BLOCKING", "description": "List every agent Crew can see, on every computer, with its state and any question it's waiting on.", "parameters": {"type": "OBJECT", "properties": {}}},
+ {"name": "read", "behavior": "NON_BLOCKING", "description": "Read the end of an agent's terminal screen, to see what it is doing or asking.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "The agent, as the person said it."}, "lines": {"type": "INTEGER", "description": "How many lines from the bottom, default 40."}}, "required": ["agent"]}},
+ {"name": "say", "behavior": "NON_BLOCKING", "description": "Send an instruction or message to an agent, as if typed and submitted.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "text": {"type": "STRING", "description": "What to send, in the person's words."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive instruction."}}, "required": ["agent", "text"]}},
+ {"name": "answer", "behavior": "NON_BLOCKING", "description": "Answer the question or permission prompt an agent is waiting on.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "Omit for the agent that asked most recently."}, "choice": {"type": "STRING", "description": "1-9 for a numbered option, yes, no, enter or esc."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive action."}}, "required": ["choice"]}},
+ {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}}
+]
+"""#
+
+    public static let toolDeclarations: JSON = (try? JSON.parse(toolDeclarationsText)) ?? []
+
+    /// The first message: everything the session is set up with. `handle`
+    /// resumes an earlier session.
+    public static func setup(instruction: String, voice: String, vocabulary: [String], handle: String?) -> JSON {
+        var resumption: [String: JSON] = [:]
+        if let handle { resumption["handle"] = .string(handle) }
+        return ["setup": [
+            "model": .string(model),
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": .string(voice.isEmpty ? defaultVoice : voice)]]],
+            ],
+            "systemInstruction": ["parts": [["text": .string(instruction)]]],
+            "tools": [["functionDeclarations": toolDeclarations]],
+            "inputAudioTranscription": ["customVocabulary": JSON(vocabulary)],
+            "outputAudioTranscription": [:],
+            "sessionResumption": .object(resumption),
+            "contextWindowCompression": ["slidingWindow": [:]],
+        ]]
+    }
+
+    /// 16 kHz mono s16le PCM from the microphone.
+    public static func audio(_ pcm: Data) -> JSON {
+        ["realtimeInput": ["audio": ["mimeType": "audio/pcm;rate=16000", "data": .string(pcm.base64EncodedString())]]]
+    }
+
+    /// The microphone stopped (muted, or paused).
+    public static let audioStreamEnd: JSON = ["realtimeInput": ["audioStreamEnd": true]]
+
+    /// Text from Crew as a turn of its own, such as an announcement.
+    public static func text(_ text: String) -> JSON {
+        ["clientContent": ["turns": [["role": "user", "parts": [["text": .string(text)]]]], "turnComplete": true]]
+    }
+
+    public static func toolResponse(id: String, name: String, response: JSON) -> JSON {
+        ["toolResponse": ["functionResponses": [[
+            "id": .string(id), "name": .string(name), "response": response, "scheduling": "WHEN_IDLE",
+        ]]]]
+    }
+
+    public struct FunctionCall: Equatable, Sendable {
+        public var id: String
+        public var name: String
+        public var args: JSON
+
+        public init(id: String, name: String, args: JSON) {
+            self.id = id
+            self.name = name
+            self.args = args
+        }
+    }
+
+    /// One thing a server message says. A message can say several.
+    public enum Event: Equatable, Sendable {
+        case setupComplete
+        /// 24 kHz mono s16le PCM to play.
+        case audio(Data)
+        case outputTranscription(String)
+        case inputTranscription(String)
+        case interrupted
+        case generationComplete
+        case turnComplete
+        case toolCall([FunctionCall])
+        case toolCallCancellation([String])
+        case resumptionHandle(String)
+        case goAway
+        /// The server reports an error in a message rather than a close.
+        case error(String)
+    }
+
+    /// What a server message (text or binary, both JSON) says. Empty
+    /// messages, and ones this doesn't know, say nothing.
+    public static func events(_ data: Data) throws -> [Event] {
+        try events(JSON.parse(data))
+    }
+
+    public static func events(_ message: JSON) -> [Event] {
+        var events: [Event] = []
+        if message.contains("setupComplete") { events.append(.setupComplete) }
+        let content = message["serverContent"]
+        for part in content["modelTurn"]["parts"].array {
+            let inline = part["inlineData"]
+            if let mime = inline["mimeType"].string, mime.hasPrefix("audio/pcm"),
+               let base64 = inline["data"].string, let pcm = Data(base64Encoded: base64), !pcm.isEmpty {
+                events.append(.audio(pcm))
+            }
+        }
+        if let text = content["inputTranscription"]["text"].string, !text.isEmpty {
+            events.append(.inputTranscription(text))
+        }
+        if let text = content["outputTranscription"]["text"].string, !text.isEmpty {
+            events.append(.outputTranscription(text))
+        }
+        if content["interrupted"].bool == true { events.append(.interrupted) }
+        if content["generationComplete"].bool == true { events.append(.generationComplete) }
+        if content["turnComplete"].bool == true { events.append(.turnComplete) }
+        let calls = message["toolCall"]["functionCalls"].array.compactMap { call -> FunctionCall? in
+            guard let name = call["name"].string else { return nil }
+            return FunctionCall(id: call["id"].string ?? "", name: name, args: call["args"].isNull ? [:] : call["args"])
+        }
+        if !calls.isEmpty { events.append(.toolCall(calls)) }
+        let cancelled = message["toolCallCancellation"]["ids"].array.compactMap(\.string)
+        if !cancelled.isEmpty { events.append(.toolCallCancellation(cancelled)) }
+        let update = message["sessionResumptionUpdate"]
+        if update["resumable"].bool == true, let handle = update["newHandle"].string, !handle.isEmpty {
+            events.append(.resumptionHandle(handle))
+        }
+        if message.contains("goAway") { events.append(.goAway) }
+        if let error = message["error"]["message"].string { events.append(.error(error)) }
+        return events
+    }
+}
