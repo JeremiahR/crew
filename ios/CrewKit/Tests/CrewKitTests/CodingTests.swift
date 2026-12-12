@@ -127,6 +127,33 @@ final class CodingTests: XCTestCase {
         XCTAssertEqual(agent([:]).agentName, "Claude Code")
     }
 
+    func testAgentActivity() {
+        func agent(_ fields: [String: CBOR]) -> Agent {
+            var meta: [String: CBOR] = ["id": "x", "agent": "claude", "started": true, "running": true]
+            meta.merge(fields) { $1 }
+            return Agent(.map(meta))
+        }
+        // An older crewd says nothing of activity: busy and attention decide.
+        XCTAssertEqual(agent([:]).activity, "")
+        XCTAssertEqual(agent([:]).phase, .idle)
+        XCTAssertEqual(agent(["busy": true]).phase, .working)
+        XCTAssertEqual(agent(["attention": true]).phase, .unread)
+        // crewd 0.4 says what the agent says.
+        let blocked = agent(["activity": "blocked", "kind": "permission", "msg": "Allow\n  Bash(rm -rf build)?", "busy": true])
+        XCTAssertEqual(blocked.phase, .blocked)
+        XCTAssertTrue(blocked.needsYou)
+        XCTAssertEqual(blocked.kind, "permission")
+        XCTAssertEqual(blocked.message, "Allow Bash(rm -rf build)?")
+        XCTAssertEqual(blocked.status, .attention)
+        XCTAssertEqual(agent(["activity": "working"]).phase, .working)
+        XCTAssertEqual(agent(["activity": "idle", "busy": true]).phase, .idle, "what it says beats guessing")
+        XCTAssertEqual(agent(["activity": "done", "failed": true]).phase, .failed)
+        XCTAssertEqual(agent(["activity": "done", "attention": true]).phase, .unread)
+        XCTAssertEqual(agent(["started": false, "running": false]).phase, .notStarted)
+        XCTAssertEqual(agent(["running": false]).phase, .stopped)
+        XCTAssertEqual(agent(["msg": .text(String(repeating: "a", count: 300))]).message.count, 200)
+    }
+
     func testCrewdMissingIsRecognized() {
         XCTAssertTrue(crewdIsMissing("sh: 1: exec: crewd: not found"))
         XCTAssertTrue(crewdIsMissing("zsh:1: command not found: crewd"))

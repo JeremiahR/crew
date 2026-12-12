@@ -49,6 +49,30 @@ public struct Agent: Identifiable, Equatable, Sendable {
     public var detail: String
     public var busy: Bool
     public var attention: Bool
+    /// What the agent itself says it's doing (crewd 0.4): "working",
+    /// "blocked", "done", "idle", or "" when it hasn't said, or the crewd
+    /// is older and doesn't tell.
+    public var activity: String
+    /// Why it's blocked: "permission", "question", "auth", or "".
+    public var kind: String
+    /// What it says about it, such as the question it's asking, on one line
+    /// and at most 200 characters; "" when nothing.
+    public var message: String
+    /// Its last report was an error.
+    public var failed: Bool
+
+    /// The one thing worth knowing about an agent, most pressing first, as
+    /// the window's Session works it out (src/session.cpp).
+    public enum Phase: String, Sendable {
+        case notStarted
+        case failed
+        case stopped
+        case blocked
+        case working
+        /// Finished, and nobody has looked yet.
+        case unread
+        case idle
+    }
 
     public init(_ meta: CBOR) {
         id = meta["id"].string
@@ -64,7 +88,31 @@ public struct Agent: Identifiable, Equatable, Sendable {
         detail = meta["detail"].string
         busy = meta["busy"].bool
         attention = meta["attention"].bool
+        // Older crewds send none of these; they read as "hasn't said".
+        activity = meta["activity"].string
+        kind = meta["kind"].string
+        message = Agent.oneLine(meta["msg"].string)
+        failed = meta["failed"].bool
     }
+
+    static func oneLine(_ text: String) -> String {
+        let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+        let line = words.joined(separator: " ")
+        return line.count > 200 ? String(line.prefix(199)) + "\u{2026}" : line
+    }
+
+    public var phase: Phase {
+        if !started { return .notStarted }
+        if problem != .none || failed || (!running && exitCode != 0) { return .failed }
+        if !running { return .stopped }
+        if activity == "blocked" { return .blocked }
+        if activity == "working" || (activity.isEmpty && busy) { return .working }
+        if attention { return .unread }
+        return .idle
+    }
+
+    /// It's waiting for the person: a question, a permission, a sign-in.
+    public var needsYou: Bool { running && activity == "blocked" }
 
     public var agentName: String { Agent.displayName(agent) }
 
@@ -81,8 +129,11 @@ public struct Agent: Identifiable, Equatable, Sendable {
 
     public var status: Status {
         if problem != .none { return .failed }
-        if attention { return .attention }
-        if running { return busy ? .busy : .running }
+        if attention || needsYou { return .attention }
+        if running {
+            if failed { return .failed }
+            return activity == "working" || (activity.isEmpty && busy) ? .busy : .running
+        }
         if !started { return .notStarted }
         return exitCode == 0 ? .stopped : .failed
     }
