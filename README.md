@@ -40,8 +40,8 @@ _Coming soon_: shared state across machines and phones.
   agent dialog (or press `Ctrl+D` there) and the agent starts with
   `--dangerously-skip-permissions` (Codex:
   `--dangerously-bypass-approvals-and-sandbox`): it runs commands and
-  changes files without asking. It stays that way when the agent restarts, and the agent
-  is marked in red in the sidebar and the top bar.
+  changes files without asking. It stays that way when the agent restarts, and the
+  sidebar and the top bar say “auto” beside it.
 - Agents run in your login shell, so they find the same `PATH` a terminal
   would (mise, Omarchy's agent accounts, and so on).
 
@@ -59,6 +59,25 @@ Crew is then in the app launcher, with `crewd` beside it in
 other computers into `dist/`: static Linux binaries for x86_64 and aarch64,
 and macOS ones for both, with zig in a podman container. The window carries
 them. Without podman it carries only `crewd`'s source.
+
+### On macOS
+
+```sh
+brew install qt
+CMAKE_PREFIX_PATH="$(brew --prefix qt)" bin/build
+cmake --install build --prefix ~/Applications
+```
+
+That puts `Crew.app` in `~/Applications`, with `crewd` inside it. It uses
+Homebrew's Qt; for a Mac without it, `bin/package-macos` copies Qt into the
+app and zips it as `build/Crew-macos.zip`. Each CI run on GitHub leaves one
+of those to download, too. Neither is signed by a developer, so the first
+time, right-click Crew.app and choose Open (or run
+`xattr -dr com.apple.quarantine Crew.app`).
+
+On a Mac, Cmd is Crew's and Ctrl is the agent's: the shortcuts on the F1
+sheet use Cmd, Cmd+C and Cmd+V copy and paste, and Ctrl+C reaches the
+agent. Option types the characters macOS gives it.
 
 ### On another computer
 

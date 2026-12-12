@@ -63,6 +63,7 @@ ApplicationWindow {
 
     readonly property var session: backend.currentSession
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    readonly property bool mac: Qt.platform.os === "osx" || Qt.platform.os === "macos"
 
     property bool sidebarVisible: true
     readonly property bool showSidebar: sidebarVisible && width >= 640
@@ -156,8 +157,17 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+Shift+F"; enabled: !win.overlayOpen; onActivated: sidebar.search() }
     Shortcut { sequence: "F2"; enabled: !win.overlayOpen; onActivated: sidebar.rename(backend.current) }
-    Shortcut { sequence: "Ctrl+Shift+C"; onActivated: terminal.copy() }
-    Shortcut { sequence: "Ctrl+Shift+V"; enabled: !win.overlayOpen; onActivated: terminal.paste() }
+    // Cmd+C and Cmd+V too on macOS, where Cmd never reaches the agent; on
+    // Linux Ctrl+C and Ctrl+V are the agent's.
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+Shift+C", "Ctrl+C"] : ["Ctrl+Shift+C"]
+        onActivated: terminal.copy()
+    }
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+Shift+V", "Ctrl+V"] : ["Ctrl+Shift+V"]
+        enabled: !win.overlayOpen
+        onActivated: terminal.paste()
+    }
     Shortcut { sequence: "Ctrl+\\"; onActivated: win.toggleSidebar() }
     Shortcut { sequences: ["Ctrl+=", "Ctrl++"]; onActivated: backend.fontSize = backend.fontSize + 1 }
     Shortcut { sequence: "Ctrl+-"; onActivated: backend.fontSize = backend.fontSize - 1 }
@@ -364,10 +374,10 @@ ApplicationWindow {
                             }
                             Text {
                                 Layout.leftMargin: 8
-                                text: "Ctrl+Shift+N"
+                                text: win.mac ? "\u2318\u21e7N" : "Ctrl+Shift+N"
                                 color: win.faint
                                 font.pixelSize: 12
-                                font.family: "monospace"
+                                font.family: theme.fixedFamily
                             }
                         }
                     }

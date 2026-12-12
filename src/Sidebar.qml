@@ -354,7 +354,7 @@ Rectangle {
                                                                 : entry.session.agent
                             color: win.faint
                             font.pixelSize: 11
-                            font.family: "monospace"
+                            font.family: theme.fixedFamily
                             HoverHandler { id: agentHover; enabled: entry.session.skipPermissions }
                             ToolTip.visible: agentHover.hovered && entry.session.skipPermissions
                             ToolTip.delay: 500

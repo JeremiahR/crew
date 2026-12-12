@@ -1,6 +1,8 @@
 // Theme watching follows Omacut (MIT, David Heinemeier Hansson).
 #include "theme.h"
 
+#include <QFontDatabase>
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -212,3 +214,5 @@ void Theme::reload() {
         emit changed();
     }
 }
+
+QString Theme::fixedFamily() const { return QFontDatabase::systemFont(QFontDatabase::FixedFont).family(); }

@@ -7,6 +7,13 @@ Rectangle {
     objectName: "help"
     color: win.scrim
 
+    // On macOS Cmd stands where Ctrl does on Linux, written as the Mac does.
+    function keyLabel(keys) {
+        if (!win.mac)
+            return keys
+        return keys.replace(/Ctrl\+/g, "\u2318").replace(/Shift\+/g, "\u21e7").replace(/Alt\+/g, "\u2325")
+    }
+
     readonly property var shortcuts: [
         [qsTr("New agent"), "Ctrl+Shift+N"],
         [qsTr("Previous or next agent"), "Ctrl+PgUp / PgDn"],
@@ -76,10 +83,11 @@ Rectangle {
                         readonly property bool isKey: index % 2 === 1
                         Layout.fillWidth: !isKey
                         Layout.alignment: isKey ? Qt.AlignRight : Qt.AlignLeft
-                        text: help.shortcuts[Math.floor(index / 2)][isKey ? 1 : 0]
+                        text: isKey ? help.keyLabel(help.shortcuts[Math.floor(index / 2)][1])
+                                    : help.shortcuts[Math.floor(index / 2)][0]
                         color: isKey ? theme.accent : win.dim
                         font.pixelSize: 13
-                        font.family: isKey ? "monospace" : win.font.family
+                        font.family: isKey ? theme.fixedFamily : win.font.family
                         elide: Text.ElideRight
                     }
                 }
