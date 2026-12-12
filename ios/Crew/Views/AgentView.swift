@@ -6,7 +6,9 @@ struct AgentView: View {
     let ref: AgentRef
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("keyboardMode") private var keyboardMode = false
+    @State private var typing = false
+    @State private var composing = false
+    @State private var typeRequest = 0
     @State private var renaming = false
     @State private var closing = false
     @State private var newName = ""
@@ -28,14 +30,24 @@ struct AgentView: View {
             } else if let agent, !agent.error.isEmpty {
                 Banner(text: agent.error, action: "Restart") { host.restart(agent.id) }
             }
-            TerminalView(host: host, id: ref.agent)
-            Divider()
-            if keyboardMode {
-                KeyboardModeBar(host: host, id: ref.agent)
-            } else {
-                InputBar(host: host, id: ref.agent)
+            TerminalView(host: host, id: ref.agent, onTyping: { typing = $0 }, onMessage: { composing = true },
+                         typeRequest: typeRequest)
+            // Typing, the keyboard's own strip takes over.
+            if !typing {
+                Divider()
+                HStack {
+                    Button { typeRequest += 1 } label: { Label("Type", systemImage: "keyboard") }
+                    Spacer()
+                    Button { composing = true } label: { Label("Message", systemImage: "mic") }
+                        .accessibilityLabel("Message or dictate")
+                }
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
             }
         }
+        .sheet(isPresented: $composing) { MessageSheet(host: host, id: ref.agent) }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -46,8 +58,6 @@ struct AgentView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Toggle(isOn: $keyboardMode) { Label("Keyboard mode", systemImage: "keyboard") }
-                    Divider()
                     Button("Rename", systemImage: "pencil") {
                         newName = agent?.name ?? ""
                         renaming = true

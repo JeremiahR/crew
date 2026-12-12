@@ -140,6 +140,8 @@ private:
     Strings m_recent;
     Timer m_saveLater;
     Timer m_frame;
+    // When updates last went out, so a change after a quiet spell goes at once.
+    Loop::Clock::time_point m_flushed;
     Timer m_idle;
     int m_idleMs = 0;
     std::map<Terminal *, int64_t> m_codexStarted;

@@ -1,19 +1,41 @@
+import CoreText
 import CrewKit
 import SwiftUI
 import UIKit
 
-/// Font metrics for the terminal: a cell's width and a line's height.
-struct TerminalFont {
-    var size: CGFloat
+/// Font metrics for the terminal: a cell's width and a line's height, and
+/// the four faces it draws with.
+final class TerminalFont {
+    let size: CGFloat
+    let regular: CTFont
+    let bold: CTFont
+    let italic: CTFont
+    let boldItalic: CTFont
+    let cellWidth: CGFloat
+    let lineHeight: CGFloat
+    /// From a line's top to its baseline.
+    let baseline: CGFloat
 
-    var uiFont: UIFont { UIFont.monospacedSystemFont(ofSize: size, weight: .regular) }
-    var cellWidth: CGFloat { ("M" as NSString).size(withAttributes: [.font: uiFont]).width }
-    var lineHeight: CGFloat { ceil(uiFont.lineHeight) }
+    init(size: CGFloat) {
+        self.size = size
+        let regular = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        let bold = UIFont.monospacedSystemFont(ofSize: size, weight: .bold)
+        func italic(_ font: UIFont) -> UIFont {
+            guard let descriptor = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.traitItalic))
+            else { return font }
+            return UIFont(descriptor: descriptor, size: size)
+        }
+        self.regular = regular as CTFont
+        self.bold = bold as CTFont
+        self.italic = italic(regular) as CTFont
+        self.boldItalic = italic(bold) as CTFont
+        cellWidth = ("M" as NSString).size(withAttributes: [.font: regular]).width
+        lineHeight = ceil(regular.lineHeight)
+        baseline = ((lineHeight - regular.lineHeight) / 2 + regular.ascender).rounded()
+    }
 
-    func font(bold: Bool, italic: Bool) -> Font {
-        var font = Font.system(size: size, weight: bold ? .bold : .regular, design: .monospaced)
-        if italic { font = font.italic() }
-        return font
+    func face(bold: Bool, italic: Bool) -> CTFont {
+        bold ? (italic ? boldItalic : self.bold) : (italic ? self.italic : regular)
     }
 
     /// The terminal size that fits `space`.
@@ -24,121 +46,415 @@ struct TerminalFont {
     }
 }
 
-/// An agent's terminal: crewd's cells, drawn natively. Scrollback above,
-/// the screen at the bottom; it follows the bottom unless you scroll up.
+/// An agent's terminal: scrollback above, the screen at the bottom. It
+/// follows the bottom unless you scroll up; tap it to type.
 struct TerminalView: View {
     static let margin: CGFloat = 4
 
     let host: HostModel
     let id: String
+    /// Typing went to the terminal, or stopped.
+    var onTyping: (Bool) -> Void = { _ in }
+    /// The strip's message button.
+    var onMessage: () -> Void = {}
+    /// Bumped to take the keyboard.
+    var typeRequest = 0
+
     @AppStorage("fontSize") private var fontSize = 13.0
     @Environment(\.colorScheme) private var colorScheme
-    @State private var size: CGSize = .zero
-    @State private var resize: Task<Void, Never>?
-    @State private var bottomLine: Int?
+    @State private var following = true
+    @State private var jump = 0
 
     var body: some View {
-        let font = TerminalFont(size: fontSize)
-        let theme = TerminalTheme.of(colorScheme)
-        // Reading the version redraws this when the screen changes.
-        let _ = host.screenVersions[id, default: 0]
+        // Reading the version redraws the terminal when its screen changes.
+        let version = host.screenVersions[id, default: 0]
         let screen = host.screen(id)
-        let count = screen?.lineCount ?? 0
-
-        GeometryReader { geometry in
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(0..<count, id: \.self) { index in
-                            TerminalLine(cells: screen?.line(index) ?? [], cursor: cursorColumn(screen, index),
-                                         theme: theme, font: font)
-                                .frame(height: font.lineHeight)
-                                .id(index)
-                        }
+        TerminalSurfaceView(
+            host: host, id: id, screen: screen, version: version, theme: .of(colorScheme), fontSize: fontSize,
+            jump: jump, typeRequest: typeRequest,
+            onFollowing: { following = $0 },
+            onZoom: { scale in fontSize = min(22, max(8, (fontSize * scale).rounded())) },
+            onTyping: onTyping, onMessage: onMessage)
+            .overlay(alignment: .bottomTrailing) {
+                if !following {
+                    Button {
+                        jump += 1
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.body.weight(.semibold))
+                            .padding(10)
+                            .background(.regularMaterial, in: Circle())
                     }
-                    .scrollTargetLayout()
-                    .padding(.horizontal, TerminalView.margin)
-                }
-                .defaultScrollAnchor(.bottom)
-                .scrollPosition(id: $bottomLine, anchor: .bottom)
-                .overlay(alignment: .bottomTrailing) {
-                    if let bottomLine, count > 0, bottomLine < count - 2 {
-                        Button {
-                            withAnimation { proxy.scrollTo(count - 1, anchor: .bottom) }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.body.weight(.semibold))
-                                .padding(10)
-                                .background(.regularMaterial, in: Circle())
-                        }
-                        .padding(12)
-                        .accessibilityLabel("Jump to bottom")
-                    }
-                }
-                .overlay {
-                    if screen?.hasContent != true {
-                        ProgressView()
-                    }
+                    .padding(12)
+                    .accessibilityLabel("Jump to bottom")
                 }
             }
-            .onAppear { sized(geometry.size, font: font) }
-            .onChange(of: geometry.size) { _, new in sized(new, font: font) }
-            .onChange(of: fontSize) { _, _ in sized(geometry.size, font: TerminalFont(size: fontSize)) }
-        }
-        .background(theme.background)
-        .onDisappear {
-            resize?.cancel()
-            host.detach(id)
-        }
-        .simultaneousGesture(MagnifyGesture().onEnded { value in
-            fontSize = min(22, max(8, (fontSize * value.magnification).rounded()))
-        })
-    }
-
-    private func cursorColumn(_ screen: Screen?, _ index: Int) -> Int? {
-        guard let screen, screen.cursorVisible else { return nil }
-        return index == screen.scrollback.count + screen.cursorRow ? screen.cursorColumn : nil
-    }
-
-    /// Attaches at the size that fits, once the size settles: rotating or
-    /// the keyboard opening shouldn't send a storm of resizes.
-    private func sized(_ space: CGSize, font: TerminalFont) {
-        guard space.width > 0, space.height > 0 else { return }
-        let first = size == .zero
-        size = space
-        let grid = font.grid(for: space)
-        resize?.cancel()
-        if first {
-            host.attach(id, rows: grid.rows, columns: grid.columns)
-            return
-        }
-        resize = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            host.attach(id, rows: grid.rows, columns: grid.columns)
-        }
+            .overlay {
+                if screen?.hasContent != true {
+                    ProgressView()
+                }
+            }
+            .background(Color(uiColor: TerminalTheme.of(colorScheme).background))
+            .onDisappear { host.detach(id) }
     }
 }
 
-/// One line of cells, as one attributed string.
-struct TerminalLine: View, Equatable {
-    var cells: Line
-    var cursor: Int?
-    var theme: TerminalTheme
-    var font: TerminalFont
+/// The UIKit terminal, for SwiftUI.
+private struct TerminalSurfaceView: UIViewRepresentable {
+    let host: HostModel
+    let id: String
+    let screen: Screen?
+    let version: Int
+    let theme: TerminalTheme
+    let fontSize: Double
+    let jump: Int
+    let typeRequest: Int
+    let onFollowing: (Bool) -> Void
+    let onZoom: (CGFloat) -> Void
+    let onTyping: (Bool) -> Void
+    let onMessage: () -> Void
 
-    static func == (a: TerminalLine, b: TerminalLine) -> Bool {
-        a.cells == b.cells && a.cursor == b.cursor && a.font.size == b.font.size && a.theme.background == b.theme.background
+    final class Coordinator {
+        var jump = 0
+        var typeRequest = 0
+        var resize: Task<Void, Never>?
+        var attached = false
     }
 
-    var body: some View {
-        Text(attributed)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> TerminalSurface {
+        let surface = TerminalSurface()
+        context.coordinator.jump = jump
+        context.coordinator.typeRequest = typeRequest
+        return surface
     }
 
-    private var attributed: AttributedString {
-        var out = AttributedString()
+    func updateUIView(_ surface: TerminalSurface, context: Context) {
+        let coordinator = context.coordinator
+        let host = host, id = id
+        surface.onGrid = { rows, columns in
+            // Attaches at once the first time, then once the size settles:
+            // rotating or the keyboard opening shouldn't send a storm of
+            // resizes.
+            coordinator.resize?.cancel()
+            if !coordinator.attached {
+                coordinator.attached = true
+                host.attach(id, rows: rows, columns: columns)
+                return
+            }
+            coordinator.resize = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                host.attach(id, rows: rows, columns: columns)
+            }
+        }
+        surface.onKey = { key, modifiers in host.key(id, key, modifiers) }
+        surface.onCharacter = { scalar, modifiers in host.character(id, scalar, modifiers) }
+        // These change SwiftUI state, which mustn't happen mid-update.
+        let onFollowing = onFollowing, onTyping = onTyping
+        surface.onFollowing = { value in DispatchQueue.main.async { onFollowing(value) } }
+        surface.onTyping = { value in DispatchQueue.main.async { onTyping(value) } }
+        surface.onZoom = onZoom
+        surface.onMessage = onMessage
+        surface.configure(screen: screen, theme: theme, fontSize: CGFloat(fontSize))
+        if jump != coordinator.jump {
+            coordinator.jump = jump
+            surface.scrollToBottom(animated: true)
+        }
+        if typeRequest != coordinator.typeRequest {
+            coordinator.typeRequest = typeRequest
+            DispatchQueue.main.async { surface.becomeFirstResponder() }
+        }
+    }
+
+    static func dismantleUIView(_ surface: TerminalSurface, coordinator: Coordinator) {
+        coordinator.resize?.cancel()
+        surface.resignFirstResponder()
+    }
+}
+
+/// Scrolls through the terminal's lines and takes the keyboard. Only the
+/// lines in view are drawn, by a canvas that stays put over the visible part.
+final class TerminalSurface: UIScrollView, UIKeyInput {
+    var onGrid: ((Int, Int) -> Void)?
+    var onKey: ((Key, Modifiers) -> Void)?
+    var onCharacter: ((Unicode.Scalar, Modifiers) -> Void)?
+    var onFollowing: ((Bool) -> Void)?
+    var onZoom: ((CGFloat) -> Void)?
+    var onTyping: ((Bool) -> Void)?
+    var onMessage: (() -> Void)?
+
+    private let canvas = TerminalCanvas()
+    private lazy var strip = KeyStrip(surface: self)
+    private var grid: (rows: Int, columns: Int)?
+    private var following = true
+    private var lineCount = 0
+    private var styled = false
+
+    /// Ctrl from the strip: the next key typed goes with it.
+    var controlArmed = false {
+        didSet { strip.controlArmed = controlArmed }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentInsetAdjustmentBehavior = .never
+        alwaysBounceVertical = true
+        showsHorizontalScrollIndicator = false
+        keyboardDismissMode = .interactive
+        canvas.isUserInteractionEnabled = false
+        addSubview(canvas)
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
+        addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
+        isAccessibilityElement = true
+        accessibilityLabel = "Terminal"
+        accessibilityTraits = .allowsDirectInteraction
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func configure(screen: Screen?, theme: TerminalTheme, fontSize: CGFloat) {
+        let restyled = !styled || canvas.theme != theme || canvas.font.size != fontSize
+        canvas.screen = screen
+        if restyled {
+            styled = true
+            canvas.theme = theme
+            if canvas.font.size != fontSize { canvas.font = TerminalFont(size: fontSize) }
+            canvas.forget()
+            backgroundColor = theme.background
+            indicatorStyle = theme == .mocha ? .white : .black
+            setNeedsLayout()
+        }
+        refresh()
+    }
+
+    /// The screen changed: size the content to its lines, keep to the
+    /// bottom if that's where it was, and draw.
+    private func refresh() {
+        let count = canvas.screen?.lineCount ?? 0
+        let height = CGFloat(count) * canvas.font.lineHeight
+        if count != lineCount || contentSize.height != height || contentSize.width != bounds.width {
+            lineCount = count
+            contentSize = CGSize(width: bounds.width, height: height)
+            // Short of a screenful, the lines sit at the bottom.
+            contentInset.top = max(0, bounds.height - height)
+        }
+        if following { scrollToBottom(animated: false) }
+        canvas.setNeedsDisplay()
+    }
+
+    func scrollToBottom(animated: Bool) {
+        let bottom = max(-contentInset.top, contentSize.height - bounds.height)
+        if contentOffset.y != bottom { setContentOffset(CGPoint(x: 0, y: bottom), animated: animated) }
+        if !following {
+            following = true
+            onFollowing?(true)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // The canvas covers what's in view, wherever that is.
+        canvas.frame = CGRect(origin: contentOffset, size: bounds.size)
+        canvas.setNeedsDisplay()
+
+        if bounds.width > 0, bounds.height > 0 {
+            let fits = canvas.font.grid(for: bounds.size)
+            if grid == nil || grid! != fits {
+                grid = fits
+                onGrid?(fits.rows, fits.columns)
+            }
+            if contentSize.width != bounds.width || contentInset.top != max(0, bounds.height - contentSize.height) {
+                refresh()
+            }
+        }
+
+        let bottom = max(-contentInset.top, contentSize.height - bounds.height)
+        let atBottom = contentOffset.y >= bottom - canvas.font.lineHeight / 2
+        // Only scrolling by hand lets go of the bottom.
+        if atBottom != following, isTracking || isDecelerating || atBottom {
+            following = atBottom
+            onFollowing?(atBottom)
+        }
+    }
+
+    @objc private func tapped() {
+        if !isFirstResponder { becomeFirstResponder() }
+    }
+
+    @objc private func pinched(_ pinch: UIPinchGestureRecognizer) {
+        if pinch.state == .ended { onZoom?(pinch.scale) }
+    }
+
+    override var accessibilityValue: String? {
+        get { canvas.screen?.screenText }
+        set {}
+    }
+
+    // MARK: The keyboard
+
+    override var canBecomeFirstResponder: Bool { true }
+    override var inputAccessoryView: UIView? { strip }
+
+    @discardableResult
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became { onTyping?(true) }
+        return became
+    }
+
+    @discardableResult
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            controlArmed = false
+            onTyping?(false)
+        }
+        return resigned
+    }
+
+    // Plain keys: no corrections, capitals or smart quotes.
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    var keyboardType: UIKeyboardType = .asciiCapable
+    var returnKeyType: UIReturnKeyType = .default
+
+    var hasText: Bool { true }
+
+    func insertText(_ text: String) {
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" {
+                send(.enter)
+            } else if controlArmed {
+                controlArmed = false
+                onCharacter?(scalar, .control)
+            } else {
+                onCharacter?(scalar, [])
+            }
+        }
+    }
+
+    func deleteBackward() { send(.backspace) }
+
+    func send(_ key: Key, _ modifiers: Modifiers = []) {
+        var modifiers = modifiers
+        if controlArmed {
+            controlArmed = false
+            modifiers.insert(.control)
+        }
+        onKey?(key, modifiers)
+    }
+
+    func character(_ scalar: Unicode.Scalar, _ modifiers: Modifiers) { onCharacter?(scalar, modifiers) }
+
+    func message() {
+        resignFirstResponder()
+        onMessage?()
+    }
+
+    // A hardware keyboard: what UIKeyInput doesn't see.
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var handled = false
+        for press in presses {
+            guard let key = press.key else { continue }
+            var modifiers: Modifiers = []
+            if key.modifierFlags.contains(.shift) { modifiers.insert(.shift) }
+            if key.modifierFlags.contains(.alternate) { modifiers.insert(.alt) }
+            if key.modifierFlags.contains(.control) { modifiers.insert(.control) }
+            if let special = KeyStrip.hardwareKeys[key.keyCode] {
+                onKey?(special, modifiers)
+                handled = true
+            } else if modifiers.contains(.control) || modifiers.contains(.alt),
+                      let scalar = key.charactersIgnoringModifiers.unicodeScalars.first {
+                onCharacter?(scalar, modifiers)
+                handled = true
+            }
+        }
+        if !handled { super.pressesBegan(presses, with: event) }
+    }
+}
+
+/// Draws the lines in view. Each line is laid out once, with every glyph
+/// put on the grid, and kept until it changes.
+final class TerminalCanvas: UIView {
+    var screen: Screen?
+    var theme = TerminalTheme.latte
+    var font = TerminalFont(size: 13)
+
+    private var painted: [Int: PaintedLine] = [:]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = true
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// The theme or the font changed: lay every line out again.
+    func forget() { painted = [:] }
+
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.setFillColor(theme.background.cgColor)
+        context.fill(bounds)
+        guard let screen, screen.lineCount > 0 else { return }
+
+        // The canvas sits where the scroll view's content is in view.
+        let top = frame.minY
+        let height = font.lineHeight
+        let first = max(0, Int(floor(top / height)))
+        let last = min(screen.lineCount - 1, Int(floor((top + bounds.height) / height)))
+        guard first <= last else { return }
+
+        let cursorLine = screen.scrollback.count + screen.cursorRow
+        var kept: [Int: PaintedLine] = [:]
+        for index in first...last {
+            let cells = screen.line(index)
+            let cursor = screen.cursorVisible && index == cursorLine ? screen.cursorColumn : nil
+            var line = painted[index]
+            if line == nil || line!.cells != cells || line!.cursor != cursor {
+                line = PaintedLine(cells: cells, cursor: cursor, theme: theme, font: font)
+            }
+            kept[index] = line
+            line!.draw(in: context, x: TerminalView.margin, y: CGFloat(index) * height - top, font: font)
+        }
+        painted = kept
+    }
+}
+
+/// One line, ready to draw: its backgrounds, its glyphs on the grid, and
+/// its underlines and strikes.
+private struct PaintedLine {
+    struct Glyphs {
+        var font: CTFont
+        var color: CGColor
+        var glyphs: [CGGlyph]
+        var positions: [CGPoint]
+    }
+
+    struct Span {
+        var from: Int
+        var to: Int
+        var color: CGColor
+    }
+
+    let cells: Line
+    let cursor: Int?
+    private var backgrounds: [Span] = []
+    private var underlines: [Span] = []
+    private var strikes: [Span] = []
+    private var glyphs: [Glyphs] = []
+
+    init(cells: Line, cursor: Int?, theme: TerminalTheme, font: TerminalFont) {
+        self.cells = cells
+        self.cursor = cursor
+
         var index = 0
         while index < cells.count {
             let first = cells[index]
@@ -146,52 +462,122 @@ struct TerminalLine: View, Equatable {
                 index += 1
                 continue
             }
-            // A run of cells that look alike; the cursor's cell is a run of
-            // its own.
-            var text = first.text.isEmpty ? " " : first.text
+            // A run of cells that look alike; the cursor's cell, and a wide
+            // character, are runs of their own.
             var end = index + 1
-            if cursor != index {
-                while end < cells.count, end != cursor, cells[end].looksLike(first) {
-                    let cell = cells[end]
-                    if !cell.isContinuation { text += cell.text.isEmpty ? " " : cell.text }
+            if cursor != index && first.width < 2 {
+                while end < cells.count, end != cursor, cells[end].width < 2,
+                      cells[end].isContinuation || cells[end].looksLike(first) {
                     end += 1
                 }
+            } else if first.width == 2 {
+                end = min(cells.count, index + 2)
             }
-            var run = AttributedString(text)
-            run.mergeAttributes(attributes(first, isCursor: cursor == index))
-            out += run
+            add(cells[index..<end], from: index, look: first, isCursor: cursor == index, theme: theme, font: font)
             index = end
         }
         // The cursor past the end of what's written.
         if let cursor, cursor >= cells.count {
-            var run = AttributedString(String(repeating: " ", count: cursor - cells.count))
-            run.mergeAttributes(attributes(.blank, isCursor: false))
-            out += run
-            var block = AttributedString(" ")
-            block.mergeAttributes(attributes(.blank, isCursor: true))
-            out += block
+            backgrounds.append(Span(from: cursor, to: cursor + 1, color: theme.cursor.cgColor))
         }
-        return out
     }
 
-    private func attributes(_ cell: Cell, isCursor: Bool) -> AttributeContainer {
-        var container = AttributeContainer()
-        let a = cell.attributes
-        var foreground = theme.color(cell.foreground, foreground: true)
-        var background = theme.color(cell.background, foreground: false)
-        if cell.foreground == .defaultBackground { foreground = theme.background }
-        if cell.background == .defaultForeground { background = theme.foreground }
+    private mutating func add(_ run: ArraySlice<Cell>, from column: Int, look: Cell, isCursor: Bool,
+                              theme: TerminalTheme, font: TerminalFont) {
+        let a = look.attributes
+        var foreground = theme.color(look.foreground)
+        var background = theme.color(look.background)
+        if look.foreground == .defaultBackground { foreground = theme.background }
+        if look.background == .defaultForeground { background = theme.foreground }
         if a.reverse { swap(&foreground, &background) }
         if isCursor {
             background = theme.cursor
             foreground = theme.background
         }
-        if a.conceal { foreground = background }
-        container.font = font.font(bold: a.bold, italic: a.italic)
-        container.foregroundColor = foreground
-        if background != theme.background { container.backgroundColor = background }
-        if a.underline != 0 { container.underlineStyle = .single }
-        if a.strike { container.strikethroughStyle = .single }
-        return container
+        let to = column + run.count
+        if background != theme.background {
+            backgrounds.append(Span(from: column, to: to, color: background.cgColor))
+        }
+        if a.conceal { return }
+        if a.underline != 0 { underlines.append(Span(from: column, to: to, color: foreground.cgColor)) }
+        if a.strike { strikes.append(Span(from: column, to: to, color: foreground.cgColor)) }
+
+        // The text, and for each UTF-16 unit of it, the column it's in.
+        var text = ""
+        var columnOf: [Int] = []
+        for (offset, cell) in run.enumerated() where !cell.isContinuation && !cell.text.isEmpty {
+            text += cell.text
+            columnOf += Array(repeating: column + offset, count: cell.text.utf16.count)
+        }
+        guard !text.isEmpty else { return }
+
+        let face = font.face(bold: a.bold, italic: a.italic)
+        let attributed = NSAttributedString(string: text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): face,
+        ])
+        let line = CTLineCreateWithAttributedString(attributed)
+        let color = foreground.cgColor
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let count = CTRunGetGlyphCount(run)
+            guard count > 0 else { continue }
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            let runFont = attributes[kCTFontAttributeName as String].map { $0 as! CTFont } ?? face
+            var ids = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            var indices = [CFIndex](repeating: 0, count: count)
+            CTRunGetGlyphs(run, CFRange(location: 0, length: count), &ids)
+            CTRunGetPositions(run, CFRange(location: 0, length: count), &positions)
+            CTRunGetStringIndices(run, CFRange(location: 0, length: count), &indices)
+            // Each glyph goes to its cell's column; marks that share a cell
+            // keep their offset from the cell's first glyph.
+            var cellStart: [Int: CGFloat] = [:]
+            for i in 0..<count {
+                let at = columnOf[min(max(0, indices[i]), columnOf.count - 1)]
+                let start = cellStart[at] ?? positions[i].x
+                cellStart[at] = start
+                positions[i] = CGPoint(x: CGFloat(at) * font.cellWidth + positions[i].x - start, y: 0)
+            }
+            glyphs.append(Glyphs(font: runFont, color: color, glyphs: ids, positions: positions))
+        }
+    }
+
+    func draw(in context: CGContext, x: CGFloat, y: CGFloat, font: TerminalFont) {
+        let width = font.cellWidth
+        let height = font.lineHeight
+        for span in backgrounds {
+            context.setFillColor(span.color)
+            context.fill(CGRect(x: x + CGFloat(span.from) * width, y: y, width: CGFloat(span.to - span.from) * width,
+                                height: height))
+        }
+        let thickness = max(1, (font.size / 14).rounded())
+        for span in underlines {
+            context.setFillColor(span.color)
+            context.fill(CGRect(x: x + CGFloat(span.from) * width, y: y + font.baseline + thickness,
+                                width: CGFloat(span.to - span.from) * width, height: thickness))
+        }
+        guard !glyphs.isEmpty else { return drawStrikes(in: context, x: x, y: y, font: font) }
+        context.saveGState()
+        context.translateBy(x: x, y: y + font.baseline)
+        context.scaleBy(x: 1, y: -1)
+        context.textMatrix = .identity
+        for run in glyphs {
+            context.setFillColor(run.color)
+            run.positions.withUnsafeBufferPointer { positions in
+                run.glyphs.withUnsafeBufferPointer { ids in
+                    CTFontDrawGlyphs(run.font, ids.baseAddress!, positions.baseAddress!, run.glyphs.count, context)
+                }
+            }
+        }
+        context.restoreGState()
+        drawStrikes(in: context, x: x, y: y, font: font)
+    }
+
+    private func drawStrikes(in context: CGContext, x: CGFloat, y: CGFloat, font: TerminalFont) {
+        let thickness = max(1, (font.size / 14).rounded())
+        for span in strikes {
+            context.setFillColor(span.color)
+            context.fill(CGRect(x: x + CGFloat(span.from) * font.cellWidth, y: y + font.lineHeight / 2,
+                                width: CGFloat(span.to - span.from) * font.cellWidth, height: thickness))
+        }
     }
 }

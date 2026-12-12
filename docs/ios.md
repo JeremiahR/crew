@@ -85,7 +85,7 @@ order the window has them (crewd's order, so they match).
 
 ### Agent
 
-The terminal, and a box to answer in.
+The terminal, and the keyboard going straight into it.
 
 ```
 ┌────────────────────────────────────┐
@@ -96,24 +96,25 @@ The terminal, and a box to answer in.
 │  screen at the bottom              │
 │                                    │
 ├────────────────────────────────────┤
-│ [1] [2] [3] [y] [n] [Esc] [^C] [⇥] [↑] [↓] │  quick keys, scroll sideways
-│ ┌────────────────────────────┐ [↑] │
-│ │ Message                    │     │  composer
-│ └────────────────────────────┘     │
+│ ⌨ Type                 🎤 Message  │  until you type
 └────────────────────────────────────┘
+
+While typing, above the keyboard:
+│ esc ctrl tab ⇧tab ← ↑ ↓ →   🎤  ⌄ │
 ```
 
 - **The terminal** is a native view of crewd's cell grid; see
   [Rendering](#rendering). It follows the bottom as output arrives, unless
   you scroll up; a "Jump to bottom" button appears then.
-- **Quick keys** send one key each, at once: `1` `2` `3` `y` `n`, Enter, Esc,
-  Ctrl-C, Tab, Shift-Tab, the arrows. Those answer most of what Claude Code,
-  Codex and Antigravity ask.
-- **The composer** sends what you typed as a `paste`, then Enter. It keeps
-  what you didn't send when you leave the agent. Dictation works, since it's
-  an ordinary text field.
-- **Keyboard mode** (in `⋯`): each key goes straight to the terminal, as in
-  the window, for the rare full-screen program.
+- **Typing goes to the terminal**, key by key, as in the window: tap the
+  terminal (or Type) to bring up the keyboard. A strip above it has the keys
+  the iPhone keyboard lacks: Esc, Ctrl (held for the next key), Tab,
+  Shift-Tab and the arrows, which repeat when held. Its `⌄` puts the
+  keyboard away; so does dragging the terminal down into it.
+- **Message** (🎤, below the terminal and on the strip) opens a sheet to
+  write, or dictate, a whole message, sent as a `paste` then Enter. It keeps
+  what you didn't send. iOS doesn't let an app start dictation itself, so
+  it's the keyboard's microphone in that sheet.
 - `⋯` also has Restart, Rename, Close, and the folder.
 - Opening an agent sends `view` (clearing its attention); leaving sends
   `unview`.
@@ -140,7 +141,7 @@ columns, the window over 100.
 
 **v0: the phone takes the terminal while you use it.** Opening an agent
 attaches at the phone's size: columns from the view's width and the font's
-cell width, rows from its height above the composer. The agents reflow to
+cell width, rows from its height (above the keyboard, while typing). The agents reflow to
 it (Claude Code and Codex redraw at the new size, and libvterm reflows the
 scrollback). When you're back at the desk, typing in the window takes the
 size back, as it already does with two windows. That's the model there is,
@@ -162,10 +163,12 @@ No terminal emulator in the app: crewd sends cells.
   bg, width), a scrollback ring of up to 10,000 lines, the cursor, alt, mouse
   mode. It applies `snapshot` and `update` exactly as `src/session.cpp` does,
   and checks `sb` to know when to reattach.
-- **View:** a lazy stack of lines (scrollback then screen) in a SwiftUI
-  `ScrollView`, anchored to the bottom; each line is one `Text` of an
-  attributed string, its runs of alike cells. Only lines on screen are
-  made, so 10,000 lines of scrollback cost little.
+- **View:** a UIKit scroll view as tall as all the lines, with a canvas
+  over the part in view that draws only those lines, with Core Text. Each
+  line is laid out once, every glyph put on its cell, and kept until it
+  changes, so an update redraws a screenful of cached lines however much
+  scrollback there is. (A first version made each line a SwiftUI `Text`, and
+  rebuilt them on every update; typing lagged badly.)
 - **Font:** SF Mono (Menlo before it), at a size you set; 13 pt gives about
   45 columns on a 6.1" phone.
 - **Colors:** the theme's 16 colors and default fg/bg, the xterm palette for
@@ -235,9 +238,9 @@ ios/
    a correct screen through snapshot and update, input.
 2. **Read-only app**: add a computer, keys, the agents list, the terminal
    view. On TestFlight.
-3. **Answering**: quick keys, composer, view/unview and attention, the
+3. **Answering**: typing into the terminal, the key strip, messages, view/unview and attention, the
    Waiting for you section.
-4. **The rest of v0**: new agent, rename, restart, close, keyboard mode,
+4. **The rest of v0**: new agent, rename, restart, close,
    themes.
 
 ## Later: the hub
