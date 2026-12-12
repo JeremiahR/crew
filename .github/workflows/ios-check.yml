@@ -42,8 +42,19 @@ jobs:
           xcodebuild build \
             -project ios/Crew.xcodeproj -scheme Crew -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/build.log" | grep -E 'error:|warning:|BUILD' || true
+            -derivedDataPath "$RUNNER_TEMP/derived" \
+            CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION=4242 2>&1 | tee "$RUNNER_TEMP/build.log" | grep -E 'error:|warning:|BUILD' || true
           grep -q 'BUILD SUCCEEDED' "$RUNNER_TEMP/build.log"
+
+      - name: Check what the app bundle carries
+        run: |
+          app=$(find "$RUNNER_TEMP/derived/Build/Products" -name Crew.app -maxdepth 2 | head -1)
+          plist="$app/Info.plist"
+          plutil -p "$plist" | grep -E 'CFBundleVersion|CFBundleShortVersionString|UIBackgroundModes|audio|NSMicrophoneUsageDescription|ITSAppUsesNonExemptEncryption'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = 4242
+          /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$plist" | grep -qx audio
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$plist"
+          test -f "$app/prompt.md"
 
       - name: Keep the generated project
         if: always()

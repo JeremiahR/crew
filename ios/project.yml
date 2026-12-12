@@ -32,6 +32,10 @@ targets:
     info:
       path: Crew/Info.plist
       properties:
+        # From the build settings, so CI's build number counts (XcodeGen
+        # would otherwise write 1.0 and 1 here).
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # The voice supervisor keeps talking with the phone locked.
         UIBackgroundModes: [audio]
     dependencies:

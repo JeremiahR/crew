@@ -7,32 +7,45 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		01C9D369ECB48633EAD559A9 /* GeminiSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2675C39C590AF735AADA7069 /* GeminiSocket.swift */; };
 		044A85B32B3F89336F50B17B /* ComputersView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66FDD8B9E04BD57A732B368C /* ComputersView.swift */; };
+		0D28D73926E27E132E710513 /* VoiceAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A7AD8CBD83C2F86C152CEBA /* VoiceAudio.swift */; };
 		29A4FB2940A30FE69CE1E01B /* NewAgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5DE1633B689E581F24DAA00 /* NewAgentView.swift */; };
+		2A47D37898A7312C24AFAEB4 /* VoiceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DF03EC4BC7CED54068F4EAA /* VoiceModel.swift */; };
 		2BBF545B05669B060854D2DF /* Computers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39ECDF33C9589286970287EF /* Computers.swift */; };
+		3120D7A6662E4497038F6157 /* GeminiKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F649DCD1C39DAA91468DE8D /* GeminiKey.swift */; };
 		33C2DB3E3B274189FA4B1589 /* AgentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B6B1B3589D0DBC9E3096E3D /* AgentsView.swift */; };
 		3BCEAAE0C2AA7D1618652928 /* InputBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57D3FDC7E9F5D64623BBAD97 /* InputBar.swift */; };
 		3EDF5EFAD0737E77DAF89D12 /* TerminalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 329DF15021D15B07F9A4BC85 /* TerminalView.swift */; };
 		4979BA57F57DD7C6B08CE714 /* KeyCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A296113FA06031665B38C8D6 /* KeyCapture.swift */; };
+		82B01AF6B2D49C0138AE2322 /* VoiceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E773300747FEF9BEC7D9C4D /* VoiceViews.swift */; };
 		8C8782ED580186D488385CFA /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CA6952994F45C917B3F85E2D /* Assets.xcassets */; };
 		A075BD3F04C992E70DAD9BBF /* CrewKit in Frameworks */ = {isa = PBXBuildFile; productRef = 41F8C2614BE486F3E8B7B199 /* CrewKit */; };
 		A4C9EE3A19D500FC7C1DCF29 /* CrewSSH in Frameworks */ = {isa = PBXBuildFile; productRef = 29C7A853B0406433BCC8A657 /* CrewSSH */; };
 		B4DABDA33542937FDFEC4CAD /* CrewApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */; };
 		CE5563242F8C8596CC58C9CF /* AgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4F16ECB79FDC06025EBE92B /* AgentView.swift */; };
 		DE61CFABBC7B57F48249C429 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEDDBF6383C681C9BF65947D /* Theme.swift */; };
+		E8C09AD98D2C2B0107B090BA /* prompt.md in Resources */ = {isa = PBXBuildFile; fileRef = 53A6EEA4C77854563DD8BB6D /* prompt.md */; };
 		E9939639E28204C4A6583C36 /* HostModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4DED7F75CCCF0E2F328FDB4 /* HostModel.swift */; };
 		FC458A94BA2D3783A4565DA2 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D264CDE910ED53D77D0D6F3 /* AppModel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		25C91E086F4EC412F34EB410 /* CrewKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CrewKit; path = CrewKit; sourceTree = SOURCE_ROOT; };
+		2675C39C590AF735AADA7069 /* GeminiSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeminiSocket.swift; sourceTree = "<group>"; };
 		2B6B1B3589D0DBC9E3096E3D /* AgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsView.swift; sourceTree = "<group>"; };
 		2D264CDE910ED53D77D0D6F3 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		2F649DCD1C39DAA91468DE8D /* GeminiKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeminiKey.swift; sourceTree = "<group>"; };
 		329DF15021D15B07F9A4BC85 /* TerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalView.swift; sourceTree = "<group>"; };
 		39ECDF33C9589286970287EF /* Computers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Computers.swift; sourceTree = "<group>"; };
+		3DF03EC4BC7CED54068F4EAA /* VoiceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceModel.swift; sourceTree = "<group>"; };
+		53A6EEA4C77854563DD8BB6D /* prompt.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = prompt.md; sourceTree = "<group>"; };
 		57D3FDC7E9F5D64623BBAD97 /* InputBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputBar.swift; sourceTree = "<group>"; };
 		66FDD8B9E04BD57A732B368C /* ComputersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputersView.swift; sourceTree = "<group>"; };
+		6B3F63EC49F4E6641CA19B5C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		827ED833F616C1E55BA8A150 /* Crew.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Crew.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8A7AD8CBD83C2F86C152CEBA /* VoiceAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudio.swift; sourceTree = "<group>"; };
+		8E773300747FEF9BEC7D9C4D /* VoiceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceViews.swift; sourceTree = "<group>"; };
 		A296113FA06031665B38C8D6 /* KeyCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyCapture.swift; sourceTree = "<group>"; };
 		ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrewApp.swift; sourceTree = "<group>"; };
 		B4DED7F75CCCF0E2F328FDB4 /* HostModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostModel.swift; sourceTree = "<group>"; };
@@ -59,6 +72,7 @@
 			isa = PBXGroup;
 			children = (
 				39E5E1BBD491F910FE2ED0A3 /* Crew */,
+				6D1D118CD8640EFE67651860 /* crew */,
 				B410B4C8DFAE89C0E0BDE99B /* Packages */,
 				2C037C643978E114C2513150 /* Products */,
 			);
@@ -77,11 +91,30 @@
 			children = (
 				CA6952994F45C917B3F85E2D /* Assets.xcassets */,
 				ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */,
+				6B3F63EC49F4E6641CA19B5C /* Info.plist */,
 				FEDDBF6383C681C9BF65947D /* Theme.swift */,
 				FFA3031EF792C1724D6FC7C5 /* Model */,
 				ABB7DB16ABE98D4ED592A85F /* Views */,
+				D76239D84208E2924466B754 /* Voice */,
 			);
 			path = Crew;
+			sourceTree = "<group>";
+		};
+		4E10CB615686DC853C4E7EE5 /* share */ = {
+			isa = PBXGroup;
+			children = (
+				FB507BBD0E76183A98BD4835 /* voice */,
+			);
+			path = share;
+			sourceTree = "<group>";
+		};
+		6D1D118CD8640EFE67651860 /* crew */ = {
+			isa = PBXGroup;
+			children = (
+				4E10CB615686DC853C4E7EE5 /* share */,
+			);
+			name = crew;
+			path = ..;
 			sourceTree = "<group>";
 		};
 		ABB7DB16ABE98D4ED592A85F /* Views */ = {
@@ -94,6 +127,7 @@
 				A296113FA06031665B38C8D6 /* KeyCapture.swift */,
 				C5DE1633B689E581F24DAA00 /* NewAgentView.swift */,
 				329DF15021D15B07F9A4BC85 /* TerminalView.swift */,
+				8E773300747FEF9BEC7D9C4D /* VoiceViews.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -104,6 +138,25 @@
 				25C91E086F4EC412F34EB410 /* CrewKit */,
 			);
 			name = Packages;
+			sourceTree = "<group>";
+		};
+		D76239D84208E2924466B754 /* Voice */ = {
+			isa = PBXGroup;
+			children = (
+				2F649DCD1C39DAA91468DE8D /* GeminiKey.swift */,
+				2675C39C590AF735AADA7069 /* GeminiSocket.swift */,
+				8A7AD8CBD83C2F86C152CEBA /* VoiceAudio.swift */,
+				3DF03EC4BC7CED54068F4EAA /* VoiceModel.swift */,
+			);
+			path = Voice;
+			sourceTree = "<group>";
+		};
+		FB507BBD0E76183A98BD4835 /* voice */ = {
+			isa = PBXGroup;
+			children = (
+				53A6EEA4C77854563DD8BB6D /* prompt.md */,
+			);
+			path = voice;
 			sourceTree = "<group>";
 		};
 		FFA3031EF792C1724D6FC7C5 /* Model */ = {
@@ -150,7 +203,7 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					CC93C24CF23B8F456819F3FB = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = WH58B733LW;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -183,6 +236,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8C8782ED580186D488385CFA /* Assets.xcassets in Resources */,
+				E8C09AD98D2C2B0107B090BA /* prompt.md in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -199,12 +253,17 @@
 				2BBF545B05669B060854D2DF /* Computers.swift in Sources */,
 				044A85B32B3F89336F50B17B /* ComputersView.swift in Sources */,
 				B4DABDA33542937FDFEC4CAD /* CrewApp.swift in Sources */,
+				3120D7A6662E4497038F6157 /* GeminiKey.swift in Sources */,
+				01C9D369ECB48633EAD559A9 /* GeminiSocket.swift in Sources */,
 				E9939639E28204C4A6583C36 /* HostModel.swift in Sources */,
 				3BCEAAE0C2AA7D1618652928 /* InputBar.swift in Sources */,
 				4979BA57F57DD7C6B08CE714 /* KeyCapture.swift in Sources */,
 				29A4FB2940A30FE69CE1E01B /* NewAgentView.swift in Sources */,
 				3EDF5EFAD0737E77DAF89D12 /* TerminalView.swift in Sources */,
 				DE61CFABBC7B57F48249C429 /* Theme.swift in Sources */,
+				0D28D73926E27E132E710513 /* VoiceAudio.swift in Sources */,
+				2A47D37898A7312C24AFAEB4 /* VoiceModel.swift in Sources */,
+				82B01AF6B2D49C0138AE2322 /* VoiceViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -342,9 +401,11 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Crew/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Crew;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Crew connects to your computers over ssh to show their agents.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Crew listens while you talk to your agents by voice, and sends what you say to Gemini with your own API key.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -370,9 +431,11 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Crew/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Crew;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Crew connects to your computers over ssh to show their agents.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Crew listens while you talk to your agents by voice, and sends what you say to Gemini with your own API key.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
