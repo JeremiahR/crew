@@ -75,6 +75,11 @@ struct VoiceBar: View {
                     if let last = voice.transcript.last(where: { $0.role != .action }) {
                         Text(last.text).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
+                    if voice.isOn, !voice.diagnostics.isEmpty {
+                        // While voice is new: where the sound gets to.
+                        Text(voice.diagnostics).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())

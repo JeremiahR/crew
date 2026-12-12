@@ -12,6 +12,9 @@ final class VoiceModel {
     private(set) var transcript: [VoiceLine] = []
     private(set) var muted = false
     private(set) var hasKey = GeminiKey.load() != nil
+    /// One line about the plumbing: what the microphone gives, how loud,
+    /// what went to Gemini and what came back. Shown small under the bar.
+    private(set) var diagnostics = ""
     var showingTranscript = false
     var showingSettings = false
 
@@ -103,7 +106,12 @@ final class VoiceModel {
             session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations))
             ticker?.invalidate()
             ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.session.tick() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.session.tick()
+                    self.audio.check()
+                    self.updateDiagnostics()
+                }
             }
         }
     }
@@ -116,6 +124,14 @@ final class VoiceModel {
         muted = false
         session.setMuted(false)
         state = .off
+    }
+
+    private func updateDiagnostics() {
+        let bars = min(5, Int((audio.level * 100).squareRoot() * 1.2))
+        let meter = String(repeating: "▮", count: bars) + String(repeating: "▯", count: 5 - bars)
+        var line = "mic \(audio.inputDescription) \(meter) · sent \(session.audioSent) · got \(session.messagesReceived) · heard \(session.heardPieces)"
+        if audio.restarts > 0 { line += " · restarts \(audio.restarts)" }
+        diagnostics = line
     }
 
     func toggleMute() {

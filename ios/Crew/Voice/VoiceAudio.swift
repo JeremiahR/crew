@@ -41,6 +41,17 @@ final class VoiceAudio: @unchecked Sendable {
     /// the configuration itself, which mustn't start it again.
     private var started = Date.distantPast
 
+    // What's happening, for the diagnostics line: the microphone's format
+    // as the tap sees it, chunks handed on, the last chunk's level, and
+    // how often the audio has had to restart.
+    private(set) var inputDescription = "–"
+    private(set) var chunks = 0
+    private(set) var level: Double = 0
+    private(set) var restarts = 0
+    private var lastChunk = Date.distantPast
+    /// The microphone format the tap was installed with.
+    private var tapFormat: AVAudioFormat?
+
     /// Bytes in a 100 ms chunk at 16 kHz Int16.
     static let chunkBytes = 3_200
 
@@ -108,8 +119,9 @@ final class VoiceAudio: @unchecked Sendable {
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
 
         if let url = Self.wavInput {
+            inputDescription = "file"
             let pump = try FilePump(url: url, format: sendFormat) { [weak self] chunk in
-                DispatchQueue.main.async { self?.onChunk?(chunk) }
+                DispatchQueue.main.async { self?.took(chunk) }
             }
             file = pump
             pump.start()
@@ -118,8 +130,10 @@ final class VoiceAudio: @unchecked Sendable {
             guard format.sampleRate > 0, format.channelCount > 0 else {
                 throw VoiceAudioError.noMicrophone
             }
+            inputDescription = "\(Int(format.sampleRate / 1000)) kHz \(format.channelCount) ch"
+            tapFormat = format
             let capture = try Capture(from: format, to: sendFormat,
-                                      chunk: { [weak self] data in DispatchQueue.main.async { self?.onChunk?(data) } },
+                                      chunk: { [weak self] data in DispatchQueue.main.async { self?.took(data) } },
                                       speech: { [weak self] in DispatchQueue.main.async { self?.onSpeech?() } })
             self.capture = capture
             input.installTap(onBus: 0, bufferSize: 2_048, format: format) { buffer, _ in
@@ -130,6 +144,22 @@ final class VoiceAudio: @unchecked Sendable {
         try engine.start()
         player.play()
         started = Date()
+    }
+
+    private func took(_ chunk: Data) {
+        chunks += 1
+        lastChunk = Date()
+        level = Capture.rms(chunk)
+        onChunk?(chunk)
+    }
+
+    /// Call often: if the microphone has gone quiet in a way that means the
+    /// engine stopped (no chunks at all, not just silence), start it again.
+    /// iOS stops the engine itself when the hardware changes underneath it.
+    func check() {
+        guard running, !restarting else { return }
+        let since = Date().timeIntervalSince(max(lastChunk, started))
+        if since > 2 { restart(always: true) }
     }
 
     private func stopEngine() {
@@ -145,12 +175,21 @@ final class VoiceAudio: @unchecked Sendable {
     /// Starts again after the route or the hardware's format changed.
     private func restart(always: Bool = false) {
         guard running, !restarting else { return }
-        if !always && Date().timeIntervalSince(started) < 1 { return }
+        // Starting the engine with voice processing, and AirPods switching
+        // to their microphone, both change the configuration just after a
+        // start, and iOS stops the engine when they do. Never drop such a
+        // change: wait for the dust to settle, then restart once.
+        let wait = always ? 0.2 : max(0.2, 1 - Date().timeIntervalSince(started))
         restarting = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self else { return }
             self.restarting = false
             guard self.running else { return }
+            // Nothing actually changed: the engine still runs, in the format
+            // the tap expects.
+            if !always, self.engine.isRunning, let tap = self.tapFormat,
+               self.engine.inputNode.outputFormat(forBus: 0) == tap { return }
+            self.restarts += 1
             self.stopEngine()
             do {
                 try AVAudioSession.sharedInstance().setActive(true)
@@ -264,6 +303,8 @@ private final class Capture: @unchecked Sendable {
 
     init(from input: AVAudioFormat, to output: AVAudioFormat, chunk: @escaping (Data) -> Void, speech: @escaping () -> Void) throws {
         guard let converter = AVAudioConverter(from: input, to: output) else { throw VoiceAudioError.noMicrophone }
+        // Voice processing can hand over several channels; mix them down.
+        converter.downmix = true
         self.converter = converter
         self.output = output
         ratio = output.sampleRate / input.sampleRate
@@ -298,17 +339,19 @@ private final class Capture: @unchecked Sendable {
 
     /// Loud enough to be someone talking into the phone or AirPods (echo
     /// is already cancelled).
-    static func loud(_ pcm: Data) -> Bool {
+    static func loud(_ pcm: Data) -> Bool { rms(pcm) > 0.03 }
+
+    static func rms(_ pcm: Data) -> Double {
         var sum: Double = 0
         let count = pcm.count / 2
-        guard count > 0 else { return false }
+        guard count > 0 else { return 0 }
         pcm.withUnsafeBytes { raw in
             for i in 0..<count {
                 let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) / 32_768
                 sum += sample * sample
             }
         }
-        return (sum / Double(count)).squareRoot() > 0.03
+        return (sum / Double(count)).squareRoot()
     }
 }
 

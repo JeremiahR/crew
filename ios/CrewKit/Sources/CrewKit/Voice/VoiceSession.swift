@@ -92,6 +92,11 @@ public final class VoiceSession {
     private var failures = 0
 
     private var pendingCalls: [String: String] = [:]  // id → name
+    /// For the diagnostics line: audio chunks sent, messages from Gemini,
+    /// and pieces of the person's speech it transcribed, this session.
+    public private(set) var audioSent = 0
+    public private(set) var messagesReceived = 0
+    public private(set) var heardPieces = 0
     private var awaitingReplySince: Date?
     private var modelTurn = false
     private var playing = false
@@ -244,6 +249,7 @@ public final class VoiceSession {
 
     private func received(_ data: Data, generation: Int) {
         guard generation == self.generation else { return }
+        messagesReceived += 1
         guard let events = try? GeminiLive.events(data) else { return }
         for event in events {
             guard generation == self.generation else { return }
@@ -273,6 +279,7 @@ public final class VoiceSession {
             updateState()
         case .inputTranscription(let text):
             lastSpeech = now()
+            heardPieces += 1
             append(.you, text)
         case .interrupted:
             modelTurn = false
@@ -319,6 +326,7 @@ public final class VoiceSession {
     /// 16 kHz mono s16le PCM from the microphone, 20–100 ms at a time.
     public func sendAudio(_ pcm: Data) {
         guard ready, !muted, !paused, !pcm.isEmpty else { return }
+        audioSent += 1
         send(GeminiLive.audio(pcm))
     }
 
