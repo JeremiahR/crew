@@ -1,0 +1,129 @@
+#pragma once
+
+#include <QJsonObject>
+#include <QObject>
+#include <QPointer>
+#include <QSet>
+#include <QTimer>
+#include <QUrl>
+#include <QVariantList>
+
+#include "voicetools.h"
+
+class QWebSocket;
+class Speaker;
+class VoiceInput;
+
+// The voice supervisor: one spoken conversation, with Gemini Live, that
+// hears the person, acts on every agent through the tools and talks back.
+// share/voice/SPEC.md is the contract; the iPhone app keeps it too.
+class Voice : public QObject {
+    Q_OBJECT
+    // off, connecting, listening, thinking, speaking or error.
+    Q_PROPERTY(QString state READ state NOTIFY stateChanged)
+    // Why it's in error, or why it's trying again.
+    Q_PROPERTY(QString error READ error NOTIFY stateChanged)
+    Q_PROPERTY(bool on READ on NOTIFY stateChanged)
+    Q_PROPERTY(bool hasKey READ hasKey NOTIFY stateChanged)
+    // Where the key goes.
+    Q_PROPERTY(QString keyFile READ keyFile CONSTANT)
+    Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY mutedChanged)
+    // Let the person talk over the supervisor: with headphones only, as Qt
+    // cancels no echo and it would hear itself.
+    Q_PROPERTY(bool bargeIn READ bargeIn WRITE setBargeIn NOTIFY bargeInChanged)
+    // What was said, by whom, and what was done: [{who: you|crew|action|note, text}].
+    Q_PROPERTY(QVariantList transcript READ transcript NOTIFY transcriptChanged)
+
+public:
+    struct Options {
+        QUrl url;
+        // Empty: GEMINI_API_KEY, else the key file.
+        QString key;
+        QString keyFile;
+        QString model = QStringLiteral("models/gemini-4-live");
+        QString voiceName = QStringLiteral("Puck");
+        // The microphone and speaker; tests go without.
+        bool audio = true;
+        // A WAV to hear in place of the microphone.
+        QString inputFile;
+        // Where barge-in is remembered; nowhere when empty.
+        QString settingsFile;
+    };
+    // As the app runs it: the real endpoint, the key where SPEC.md puts it,
+    // CREW_VOICE_INPUT and CREW_VOICE_URL.
+    static Options fromEnvironment();
+
+    Voice(VoiceAgents *agents, const Options &options, QObject *parent = nullptr);
+    ~Voice() override;
+
+    QString state() const { return m_state; }
+    QString error() const { return m_error; }
+    bool on() const { return m_on; }
+    bool hasKey() const { return !key().isEmpty(); }
+    QString keyFile() const { return m_options.keyFile; }
+    bool muted() const { return m_muted; }
+    void setMuted(bool muted);
+    bool bargeIn() const { return m_bargeIn; }
+    void setBargeIn(bool bargeIn);
+    QVariantList transcript() const { return m_transcript; }
+
+    Q_INVOKABLE void start();
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void toggle() { m_on ? stop() : start(); }
+
+    // A piece of 16 kHz mono sound, as the microphone gives it.
+    void hear(const QByteArray &pcm);
+    // The supervisor's sound that has come, in bytes.
+    qint64 audioReceived() const { return m_audioReceived; }
+    // Whether it's said the session can be resumed, and how often it has connected.
+    QString resumeHandle() const { return m_handle; }
+    int connections() const { return m_connections; }
+
+signals:
+    void stateChanged();
+    void mutedChanged();
+    void bargeInChanged();
+    void transcriptChanged();
+
+private:
+    QString key() const;
+    void connectNow();
+    void reconnect(bool now);
+    void dropSocket();
+    void sendSetup();
+    void send(const QJsonObject &message);
+    void received(const QByteArray &data);
+    void closed();
+    void toolCall(const QJsonObject &call);
+    void fail(const QString &reason);
+    void updateState();
+    void startInput();
+    void announce();
+    void note(const QString &who, const QString &text, bool append = false);
+    void endTurn();
+
+    VoiceAgents *m_agents;
+    VoiceTools m_tools;
+    VoiceAnnouncer m_announcer;
+    Options m_options;
+
+    QPointer<QWebSocket> m_socket;
+    QPointer<VoiceInput> m_input;
+    Speaker *m_speaker = nullptr;
+
+    QString m_state = QStringLiteral("off"), m_error;
+    bool m_on = false, m_ready = false, m_failed = false;
+    bool m_muted = false, m_bargeIn = false;
+    QString m_handle;
+    int m_backoff = 1, m_connections = 0;
+    QTimer m_retry, m_tick;
+
+    // Where the conversation is.
+    QSet<QString> m_calls;
+    bool m_modelTalking = false, m_awaitingReply = false, m_expectingReply = false;
+    qint64 m_lastHeard = 0, m_lastSpoke = 0, m_waitingSince = 0;
+    qint64 m_audioReceived = 0;
+
+    QVariantList m_transcript;
+    QString m_openWho;
+};

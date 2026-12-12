@@ -16,6 +16,8 @@
 #include <QSignalSpy>
 #include <QtQml/qqml.h>
 #include <QtTest>
+#include <QWebSocket>
+#include <QWebSocketServer>
 
 #include <csignal>
 
@@ -26,6 +28,8 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+#include "voice.h"
+#include "voiceaudio.h"
 #include "voicetools.h"
 
 namespace {
@@ -261,6 +265,39 @@ struct FakeAgents : VoiceAgents {
     }
     void focus(const QString &id) override { log << "focus " + id; }
     QString lastAsked() const override { return asked; }
+};
+
+// Gemini Live, as far as the tests need it: what the window sends, and
+// what it's sent back, as JSON in binary frames as Gemini does.
+struct FakeGemini : QObject {
+    QWebSocketServer server{QStringLiteral("gemini"), QWebSocketServer::NonSecureMode};
+    QPointer<QWebSocket> socket;
+    QList<QJsonObject> received;
+    QByteArray key;
+    QString path;
+    int connections = 0;
+
+    FakeGemini() {
+        server.listen(QHostAddress::LocalHost);
+        connect(&server, &QWebSocketServer::newConnection, this, [this] {
+            QWebSocket *next = server.nextPendingConnection();
+            ++connections;
+            socket = next;
+            key = next->request().rawHeader("x-goog-api-key");
+            path = next->requestUrl().toString();
+            connect(next, &QWebSocket::textMessageReceived, this, [this, next](const QString &text) {
+                if (next == socket)
+                    received << QJsonDocument::fromJson(text.toUtf8()).object();
+            });
+        });
+    }
+    QUrl url() const { return QUrl(QStringLiteral("ws://127.0.0.1:%1/ws").arg(server.serverPort())); }
+    void send(const QJsonObject &message) {
+        if (socket)
+            socket->sendBinaryMessage(QJsonDocument(message).toJson(QJsonDocument::Compact));
+    }
+    void drop() { socket->abort(); }
+    void refuse(const QString &reason) { socket->close(QWebSocketProtocol::CloseCodePolicyViolated, reason); }
 };
 
 } // namespace
@@ -1498,6 +1535,200 @@ private slots:
         crew.state = "done";
         announcer.update({crew, auneme}, 5000);
         QCOMPARE(announcer.take(), QString("[crew] crew is done"));
+    }
+
+    void voiceReadsWavsAtAnyRate() {
+        QTemporaryDir dir;
+        // A second of 440 Hz, 48 kHz stereo floats.
+        QByteArray wav, samples;
+        for (int i = 0; i < 48000; ++i) {
+            const float value = 0.5f * std::sin(2 * M_PI * 440 * i / 48000.0);
+            samples.append(reinterpret_cast<const char *>(&value), 4).append(reinterpret_cast<const char *>(&value), 4);
+        }
+        const auto u32 = [](quint32 v) { return QByteArray(reinterpret_cast<const char *>(&v), 4); };
+        const auto u16 = [](quint16 v) { return QByteArray(reinterpret_cast<const char *>(&v), 2); };
+        wav = "RIFF" + u32(36 + samples.size()) + "WAVE" + "fmt " + u32(16) + u16(3) + u16(2) + u32(48000)
+            + u32(48000 * 8) + u16(8) + u16(32) + "data" + u32(samples.size()) + samples;
+        QVERIFY(write(dir.path() + "/tone.wav", wav));
+        QString error;
+        const QVector<float> mono = voiceaudio::readWav(dir.path() + "/tone.wav", 16000, &error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(qAbs(mono.size() - 16000) <= 2);
+        float peak = 0;
+        for (float s : mono)
+            peak = qMax(peak, qAbs(s));
+        QVERIFY(peak > 0.4f && peak <= 0.51f);
+        QVERIFY(voiceaudio::readWav(dir.path() + "/missing.wav", 16000, &error).isEmpty());
+        QVERIFY(!error.isEmpty());
+
+        // In real time, 40 ms at a time, then silence.
+        WavInput input(dir.path() + "/tone.wav");
+        QList<QByteArray> chunks;
+        connect(&input, &VoiceInput::chunk, this, [&](const QByteArray &chunk) { chunks << chunk; });
+        QVERIFY(input.start());
+        QTest::qWait(300);
+        QVERIFY(chunks.size() >= 3 && chunks.size() <= 20);
+        QCOMPARE(chunks.first().size(), voiceaudio::chunkBytes);
+    }
+
+    void voiceTalksWithGeminiLive() {
+        FakeGemini gemini;
+        FakeAgents agents;
+        agents.list = {{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "idle", {}, true},
+                       {"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "working", {}, false}};
+        Voice::Options options;
+        options.url = gemini.url();
+        options.key = "test-key";
+        options.audio = false;
+        Voice voice(&agents, options);
+        QCOMPARE(voice.state(), QString("off"));
+        voice.start();
+        QCOMPARE(voice.state(), QString("connecting"));
+
+        // The setup first, with the key in a header and not the URL.
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QCOMPARE(gemini.key, QByteArray("test-key"));
+        QVERIFY(!gemini.path.contains("test-key"));
+        const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
+        QCOMPARE(setup.value("model").toString(), QString("models/gemini-4-live"));
+        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 5);
+        QVERIFY(setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
+                    .value("text").toString().contains("auneme (Codex, ~/Work/auneme, on omarchy): working"));
+        QVERIFY(setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray().contains("auneme"));
+        QCOMPARE(setup.value("sessionResumption").toObject(), QJsonObject());
+        QCOMPARE(setup.value("generationConfig").toObject().value("responseModalities").toArray(), QJsonArray({"AUDIO"}));
+
+        // No sound before it's ready.
+        voice.hear(QByteArray(voiceaudio::chunkBytes, '\0'));
+        gemini.send({{"setupComplete", QJsonObject()}});
+        gemini.send({{"sessionResumptionUpdate", QJsonObject{{"newHandle", "handle-1"}, {"resumable", true}}}});
+        gemini.send(QJsonObject());
+        QTRY_COMPARE(voice.state(), QString("listening"));
+        QCOMPARE(voice.resumeHandle(), QString("handle-1"));
+        QVERIFY(gemini.received.isEmpty());
+        voice.hear(QByteArray(voiceaudio::chunkBytes, '\1'));
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QJsonObject audio = gemini.received.takeFirst().value("realtimeInput").toObject().value("audio").toObject();
+        QCOMPARE(audio.value("mimeType").toString(), QString("audio/pcm;rate=16000"));
+        QCOMPARE(QByteArray::fromBase64(audio.value("data").toString().toLatin1()), QByteArray(voiceaudio::chunkBytes, '\1'));
+
+        // The person speaks; a tool runs and its answer goes back.
+        gemini.send({{"serverContent", QJsonObject{{"inputTranscription", QJsonObject{{"text", "Tell crew to"}}}}}});
+        gemini.send({{"serverContent", QJsonObject{{"inputTranscription", QJsonObject{{"text", " run ls"}}}}}});
+        QTRY_COMPARE(voice.state(), QString("thinking"));
+        gemini.send({{"toolCall", QJsonObject{{"functionCalls", QJsonArray{
+            QJsonObject{{"id", "call-1"}, {"name", "say"}, {"args", QJsonObject{{"agent", "crew"}, {"text", "run ls"}}}}}}}}});
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QCOMPARE(agents.log, QStringList({"say a1 run ls"}));
+        const QJsonObject reply = gemini.received.takeFirst().value("toolResponse").toObject()
+                                      .value("functionResponses").toArray().at(0).toObject();
+        QCOMPARE(reply.value("id").toString(), QString("call-1"));
+        QCOMPARE(reply.value("name").toString(), QString("say"));
+        QCOMPARE(reply.value("scheduling").toString(), QString("WHEN_IDLE"));
+        QVERIFY(reply.value("response").toObject().value("ok").toBool());
+        // The turn that ends before the reply isn't the end.
+        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
+        QTest::qWait(50);
+        QCOMPARE(voice.state(), QString("thinking"));
+
+        // A cancelled call gets no answer.
+        agents.screens["a2"] = QStringList{"busy"};
+        agents.later = true;
+        gemini.send({{"toolCall", QJsonObject{{"functionCalls", QJsonArray{
+            QJsonObject{{"id", "call-2"}, {"name", "read"}, {"args", QJsonObject{{"agent", "auneme"}}}}}}}}});
+        gemini.send({{"toolCallCancellation", QJsonObject{{"ids", QJsonArray{"call-2"}}}}});
+        QTest::qWait(100);
+        QVERIFY(gemini.received.isEmpty());
+
+        // It speaks; meanwhile the microphone isn't sent, as it would hear itself.
+        const QByteArray sound(4800, '\2');
+        gemini.send({{"serverContent", QJsonObject{
+            {"modelTurn", QJsonObject{{"parts", QJsonArray{QJsonObject{{"inlineData", QJsonObject{
+                {"mimeType", "audio/pcm;rate=24000"}, {"data", QString::fromLatin1(sound.toBase64())}}}}}}}},
+            {"outputTranscription", QJsonObject{{"text", "Sent."}}}}}});
+        QTRY_COMPARE(voice.state(), QString("speaking"));
+        QCOMPARE(voice.audioReceived(), qint64(sound.size()));
+        voice.hear(QByteArray(voiceaudio::chunkBytes, '\0'));
+        QTest::qWait(50);
+        QVERIFY(gemini.received.isEmpty());
+        // ... unless barge-in is on.
+        voice.setBargeIn(true);
+        voice.hear(QByteArray(voiceaudio::chunkBytes, '\0'));
+        QTRY_COMPARE(gemini.received.size(), 1);
+        gemini.received.clear();
+        voice.setBargeIn(false);
+        gemini.send({{"serverContent", QJsonObject{{"interrupted", true}}}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
+        // The transcript: who said what, and what was done.
+        QStringList lines;
+        for (const QVariant &entry : voice.transcript())
+            lines << entry.toMap().value("who").toString() + ": " + entry.toMap().value("text").toString();
+        QCOMPARE(lines, QStringList({"you: Tell crew to run ls", "action: sent crew: run ls", "crew: Sent."}));
+
+        // An agent that starts needing the person is told, once it's quiet.
+        agents.list[1].state = "needs you";
+        agents.list[1].question = "Allow Bash(npm test)?";
+        emit agents.changed();
+        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 4000);
+        const QJsonObject turn = gemini.received.takeFirst().value("clientContent").toObject();
+        QVERIFY(turn.value("turnComplete").toBool());
+        QCOMPARE(turn.value("turns").toArray().at(0).toObject().value("parts").toArray().at(0).toObject()
+                     .value("text").toString(), QString("[crew] auneme needs you: Allow Bash(npm test)?"));
+        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "auneme needs you."}}}}}});
+        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
+        // goAway: on again at once, resuming where it was.
+        gemini.send({{"goAway", QJsonObject{{"timeLeft", "10s"}}}});
+        QTRY_COMPARE(gemini.connections, 2);
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QCOMPARE(gemini.received.takeFirst().value("setup").toObject().value("sessionResumption").toObject()
+                     .value("handle").toString(), QString("handle-1"));
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
+        // A dropped connection: back in a second.
+        gemini.drop();
+        QTRY_COMPARE(voice.state(), QString("connecting"));
+        QVERIFY(!voice.error().isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(gemini.connections, 3, 4000);
+        QTRY_COMPARE(gemini.received.size(), 1);
+        gemini.received.clear();
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+        QVERIFY(voice.error().isEmpty());
+
+        voice.stop();
+        QCOMPARE(voice.state(), QString("off"));
+
+        // Turned down before it starts, as a bad key is: an error, not a retry.
+        voice.start();
+        QTRY_COMPARE(gemini.connections, 4);
+        gemini.refuse("API key not valid. Please pass a valid API key.");
+        QTRY_COMPARE(voice.state(), QString("error"));
+        QVERIFY(voice.error().contains("API key not valid"));
+        QVERIFY(!voice.on());
+    }
+
+    void voiceSaysWhereTheKeyGoes() {
+        QTemporaryDir dir;
+        const QByteArray saved = qgetenv("GEMINI_API_KEY");
+        qunsetenv("GEMINI_API_KEY");
+        FakeAgents agents;
+        Voice::Options options;
+        options.url = QUrl("ws://127.0.0.1:9");
+        options.keyFile = dir.path() + "/gemini.env";
+        options.audio = false;
+        Voice voice(&agents, options);
+        QVERIFY(!voice.hasKey());
+        voice.start();
+        QCOMPARE(voice.state(), QString("error"));
+        QVERIFY(voice.error().contains(QDir::toNativeSeparators(options.keyFile)));
+        QVERIFY(write(options.keyFile, "# mine\nexport GEMINI_API_KEY=\"from-file\"\n"));
+        QVERIFY(voice.hasKey());
+        if (!saved.isEmpty())
+            qputenv("GEMINI_API_KEY", saved);
     }
 
     void voiceToolsReachRealAgents() {

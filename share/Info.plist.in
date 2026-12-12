@@ -30,6 +30,8 @@
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Crew listens when you turn on voice, so you can talk to your agents.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

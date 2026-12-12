@@ -1,0 +1,499 @@
+#include "voice.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLoggingCategory>
+#include <QNetworkRequest>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QWebSocket>
+
+#if QT_CONFIG(permissions)
+#include <QPermissions>
+#endif
+
+#include "voiceaudio.h"
+
+// QT_LOGGING_RULES=crew.voice.debug=true shows the conversation and the
+// tools it calls; never the key.
+Q_LOGGING_CATEGORY(voiceLog, "crew.voice", QtInfoMsg)
+
+namespace {
+
+qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
+
+constexpr int transcriptLimit = 200;
+
+} // namespace
+
+Voice::Options Voice::fromEnvironment() {
+    Options options;
+    options.url = QUrl(qEnvironmentVariable(
+        "CREW_VOICE_URL",
+        QStringLiteral("wss://generativelanguage.googleapis.com/ws/"
+                       "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")));
+    const QString folder = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/crew";
+    options.keyFile = folder + "/gemini.env";
+    options.settingsFile = folder + "/voice.json";
+    options.inputFile = qEnvironmentVariable("CREW_VOICE_INPUT");
+    return options;
+}
+
+Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
+    : QObject(parent), m_agents(agents), m_tools(agents), m_options(options) {
+    if (!m_options.settingsFile.isEmpty()) {
+        QFile file(m_options.settingsFile);
+        if (file.open(QIODevice::ReadOnly))
+            m_bargeIn = QJsonDocument::fromJson(file.readAll()).object().value("bargeIn").toBool();
+    }
+    m_announcer.update(m_agents->agents(), now());
+    connect(m_agents, &VoiceAgents::changed, this, [this] {
+        m_announcer.update(m_agents->agents(), now());
+        if (!m_on)
+            m_announcer.clear();
+    });
+    connect(&m_tools, &VoiceTools::acted, this, [this](const QString &id) { m_announcer.acted(id, now()); });
+
+    m_retry.setSingleShot(true);
+    connect(&m_retry, &QTimer::timeout, this, &Voice::connectNow);
+    m_tick.setInterval(250);
+    connect(&m_tick, &QTimer::timeout, this, [this] {
+        // A reply that never came shouldn't leave it thinking for good.
+        if ((m_awaitingReply || m_expectingReply) && m_calls.isEmpty() && now() - m_waitingSince > 15000) {
+            m_awaitingReply = m_expectingReply = false;
+            updateState();
+        }
+        announce();
+    });
+}
+
+Voice::~Voice() {
+    m_on = false;
+    dropSocket();
+}
+
+QString Voice::key() const {
+    if (!m_options.key.isEmpty())
+        return m_options.key;
+    if (const QString fromEnvironment = qEnvironmentVariable("GEMINI_API_KEY").trimmed(); !fromEnvironment.isEmpty())
+        return fromEnvironment;
+    QFile file(m_options.keyFile);
+    if (m_options.keyFile.isEmpty() || !file.open(QIODevice::ReadOnly))
+        return {};
+    for (QString line : QString::fromUtf8(file.readAll()).split('\n')) {
+        line = line.trimmed();
+        if (line.startsWith(QLatin1String("export ")))
+            line = line.mid(7).trimmed();
+        if (!line.startsWith(QLatin1String("GEMINI_API_KEY=")))
+            continue;
+        QString value = line.mid(15).trimmed();
+        if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front())
+            value = value.mid(1, value.size() - 2);
+        return value;
+    }
+    return {};
+}
+
+void Voice::setMuted(bool muted) {
+    if (muted == m_muted)
+        return;
+    m_muted = muted;
+    if (muted && m_ready)
+        send({{"realtimeInput", QJsonObject{{"audioStreamEnd", true}}}});
+    emit mutedChanged();
+}
+
+void Voice::setBargeIn(bool bargeIn) {
+    if (bargeIn == m_bargeIn)
+        return;
+    m_bargeIn = bargeIn;
+    if (!m_options.settingsFile.isEmpty()) {
+        QDir().mkpath(QFileInfo(m_options.settingsFile).path());
+        QSaveFile file(m_options.settingsFile);
+        if (file.open(QIODevice::WriteOnly)) {
+            file.write(QJsonDocument(QJsonObject{{"bargeIn", bargeIn}}).toJson());
+            file.commit();
+        }
+    }
+    emit bargeInChanged();
+}
+
+void Voice::start() {
+    if (m_on)
+        return;
+    m_on = true;
+    m_failed = false;
+    m_error.clear();
+    m_handle.clear();
+    m_backoff = 1;
+    m_announcer.clear();
+    if (key().isEmpty()) {
+        fail(tr("Voice needs a Gemini API key. Put GEMINI_API_KEY=your-key in %1, or set it in the environment.")
+                 .arg(QDir::toNativeSeparators(m_options.keyFile)));
+        return;
+    }
+    if (m_options.audio && !m_speaker) {
+        m_speaker = new Speaker(this);
+        connect(m_speaker, &Speaker::playingChanged, this, &Voice::updateState);
+    }
+    m_tick.start();
+    connectNow();
+    startInput();
+    updateState();
+}
+
+void Voice::startInput() {
+    if (!m_on || m_input)
+        return;
+    VoiceInput *input = nullptr;
+    if (!m_options.inputFile.isEmpty()) {
+        input = new WavInput(m_options.inputFile, this);
+    } else if (m_options.audio) {
+#if QT_CONFIG(permissions)
+        QMicrophonePermission microphone;
+        switch (qApp->checkPermission(microphone)) {
+        case Qt::PermissionStatus::Undetermined:
+            qApp->requestPermission(microphone, this, [this](const QPermission &permission) {
+                if (permission.status() == Qt::PermissionStatus::Granted)
+                    startInput();
+                else if (m_on)
+                    fail(tr("Crew isn't allowed to use the microphone. Allow it in the system's privacy settings."));
+            });
+            return;
+        case Qt::PermissionStatus::Denied:
+            fail(tr("Crew isn't allowed to use the microphone. Allow it in the system's privacy settings."));
+            return;
+        case Qt::PermissionStatus::Granted:
+            break;
+        }
+#endif
+        input = new Microphone(this);
+    } else {
+        return;
+    }
+    connect(input, &VoiceInput::chunk, this, &Voice::hear);
+    if (!input->start()) {
+        const QString why = input->error();
+        delete input;
+        fail(why);
+        return;
+    }
+    m_input = input;
+}
+
+void Voice::stop() {
+    if (!m_on)
+        return;
+    m_on = false;
+    m_failed = false;
+    m_error.clear();
+    m_retry.stop();
+    m_tick.stop();
+    dropSocket();
+    if (m_input) {
+        m_input->stop();
+        m_input->deleteLater();
+    }
+    m_input = nullptr;
+    if (m_speaker)
+        m_speaker->flush();
+    m_calls.clear();
+    m_modelTalking = m_awaitingReply = m_expectingReply = false;
+    m_handle.clear();
+    endTurn();
+    updateState();
+}
+
+void Voice::fail(const QString &reason) {
+    m_failed = true;
+    m_error = reason;
+    m_retry.stop();
+    m_tick.stop();
+    dropSocket();
+    if (m_input) {
+        m_input->stop();
+        m_input->deleteLater();
+    }
+    m_input = nullptr;
+    if (m_speaker)
+        m_speaker->flush();
+    m_on = false;
+    updateState();
+}
+
+void Voice::dropSocket() {
+    m_ready = false;
+    if (!m_socket)
+        return;
+    QWebSocket *socket = m_socket;
+    m_socket = nullptr;
+    socket->disconnect(this);
+    socket->close();
+    socket->deleteLater();
+}
+
+void Voice::connectNow() {
+    if (!m_on)
+        return;
+    dropSocket();
+    auto *socket = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
+    m_socket = socket;
+    connect(socket, &QWebSocket::connected, this, &Voice::sendSetup);
+    connect(socket, &QWebSocket::textMessageReceived, this, [this](const QString &text) { received(text.toUtf8()); });
+    connect(socket, &QWebSocket::binaryMessageReceived, this, &Voice::received);
+    connect(socket, &QWebSocket::disconnected, this, &Voice::closed);
+    // The key goes in a header, so it's never part of a URL anyone logs.
+    QNetworkRequest request(m_options.url);
+    request.setRawHeader("x-goog-api-key", key().toUtf8());
+    socket->open(request);
+    updateState();
+}
+
+void Voice::reconnect(bool immediately) {
+    dropSocket();
+    m_calls.clear();
+    m_modelTalking = m_awaitingReply = m_expectingReply = false;
+    endTurn();
+    if (immediately) {
+        connectNow();
+    } else {
+        m_retry.start(m_backoff * 1000);
+        m_backoff = qMin(m_backoff * 2, 30);
+    }
+    updateState();
+}
+
+void Voice::closed() {
+    if (!m_on || !m_socket)
+        return;
+    const int code = m_socket->closeCode();
+    qCDebug(voiceLog) << "closed" << code << m_socket->closeReason();
+    const QString reason = m_socket->closeReason().isEmpty() ? m_socket->errorString() : m_socket->closeReason();
+    const bool wasReady = m_ready;
+    // Turned down before it began: a key, model or setup Gemini won't take.
+    // Trying again won't help, unless it was the old session it wouldn't resume.
+    if (!wasReady && (code == QWebSocketProtocol::CloseCodeWrongDatatype || code == QWebSocketProtocol::CloseCodePolicyViolated)) {
+        if (!m_handle.isEmpty()) {
+            m_handle.clear();
+            reconnect(true);
+            return;
+        }
+        fail(tr("Gemini turned the connection down: %1").arg(reason));
+        return;
+    }
+    m_error = tr("Lost the connection to Gemini (%1). Trying again…").arg(reason);
+    reconnect(false);
+}
+
+void Voice::sendSetup() {
+    const QList<voice::Agent> agents = m_agents->agents();
+    QJsonArray vocabulary;
+    for (const QString &word : voice::vocabulary(agents))
+        vocabulary.append(word);
+    QJsonArray declarations = voice::declarations();
+    QJsonObject resumption;
+    if (!m_handle.isEmpty())
+        resumption.insert("handle", m_handle);
+    const QJsonObject setup{
+        {"model", m_options.model},
+        {"generationConfig",
+         QJsonObject{{"responseModalities", QJsonArray{"AUDIO"}},
+                     {"speechConfig",
+                      QJsonObject{{"voiceConfig",
+                                   QJsonObject{{"prebuiltVoiceConfig",
+                                                QJsonObject{{"voiceName", m_options.voiceName}}}}}}}}},
+        {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents)}}}}}},
+        {"tools", QJsonArray{QJsonObject{{"functionDeclarations", declarations}}}},
+        {"inputAudioTranscription", QJsonObject{{"customVocabulary", vocabulary}}},
+        {"outputAudioTranscription", QJsonObject{}},
+        {"sessionResumption", resumption},
+        {"contextWindowCompression", QJsonObject{{"slidingWindow", QJsonObject{}}}},
+    };
+    send({{"setup", setup}});
+}
+
+void Voice::send(const QJsonObject &message) {
+    if (m_socket && m_socket->state() == QAbstractSocket::ConnectedState)
+        m_socket->sendTextMessage(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
+}
+
+void Voice::hear(const QByteArray &pcm) {
+    // A file waits while the supervisor answers, so what it says next
+    // doesn't talk over it.
+    if (m_input)
+        m_input->setHeld(!m_bargeIn && (m_state == "speaking" || !m_calls.isEmpty() || m_awaitingReply));
+    if (!m_ready || m_muted)
+        return;
+    // No echo cancellation: on speakers it would hear itself.
+    if (m_state == "speaking" && !m_bargeIn)
+        return;
+    send({{"realtimeInput",
+           QJsonObject{{"audio", QJsonObject{{"mimeType", "audio/pcm;rate=16000"},
+                                             {"data", QString::fromLatin1(pcm.toBase64())}}}}}});
+}
+
+void Voice::received(const QByteArray &data) {
+    const QJsonObject message = QJsonDocument::fromJson(data).object();
+    if (message.contains("setupComplete")) {
+        m_ready = true;
+        m_backoff = 1;
+        m_error.clear();
+        ++m_connections;
+    }
+    if (const QJsonObject update = message.value("sessionResumptionUpdate").toObject();
+        update.value("resumable").toBool() && !update.value("newHandle").toString().isEmpty())
+        m_handle = update.value("newHandle").toString();
+    if (message.contains("toolCall"))
+        toolCall(message.value("toolCall").toObject());
+    for (const QJsonValue &id : message.value("toolCallCancellation").toObject().value("ids").toArray())
+        m_calls.remove(id.toString());
+
+    const QJsonObject content = message.value("serverContent").toObject();
+    if (const QString heard = content.value("inputTranscription").toObject().value("text").toString(); !heard.isEmpty()) {
+        note("you", heard, true);
+        m_lastHeard = now();
+        if (!m_modelTalking) {
+            m_expectingReply = true;
+            m_waitingSince = now();
+        }
+    }
+    for (const QJsonValue &part : content.value("modelTurn").toObject().value("parts").toArray()) {
+        const QJsonObject inline_ = part.toObject().value("inlineData").toObject();
+        if (!inline_.value("mimeType").toString().startsWith(QLatin1String("audio/pcm")))
+            continue;
+        const QByteArray pcm = QByteArray::fromBase64(inline_.value("data").toString().toLatin1());
+        m_audioReceived += pcm.size();
+        m_modelTalking = true;
+        m_awaitingReply = m_expectingReply = false;
+        m_lastSpoke = now();
+        if (m_speaker)
+            m_speaker->play(pcm);
+    }
+    if (const QString said = content.value("outputTranscription").toObject().value("text").toString(); !said.isEmpty()) {
+        note("crew", said, true);
+        m_awaitingReply = m_expectingReply = false;
+        m_modelTalking = true;
+        m_lastSpoke = now();
+    }
+    if (content.value("interrupted").toBool()) {
+        qCDebug(voiceLog) << "interrupted";
+        if (m_speaker)
+            m_speaker->flush();
+        m_modelTalking = false;
+        endTurn();
+    }
+    // The turn before a tool's reply ends too; the reply comes as a new one.
+    if (content.value("turnComplete").toBool()) {
+        qCDebug(voiceLog) << "turn complete; sound received so far:" << m_audioReceived << "bytes";
+        m_modelTalking = false;
+        if (!m_awaitingReply) {
+            m_expectingReply = false;
+            endTurn();
+        }
+    }
+    updateState();
+
+    if (message.contains("goAway") && m_on)
+        reconnect(true);
+}
+
+void Voice::toolCall(const QJsonObject &call) {
+    for (const QJsonValue &value : call.value("functionCalls").toArray()) {
+        const QJsonObject function = value.toObject();
+        const QString id = function.value("id").toString(), name = function.value("name").toString();
+        m_calls.insert(id);
+        qCDebug(voiceLog).noquote() << "tool" << name
+                                    << QJsonDocument(function.value("args").toObject()).toJson(QJsonDocument::Compact);
+        QPointer<Voice> guard(this);
+        const QPointer<QWebSocket> socket = m_socket;
+        m_tools.call(name, function.value("args").toObject(),
+                     [this, guard, socket, id, name](const QJsonObject &response, const QString &action) {
+                         // Cancelled, or the connection it came on is gone.
+                         if (!guard || !m_calls.remove(id) || socket != m_socket)
+                             return;
+                         if (!action.isEmpty())
+                             note("action", action);
+                         qCDebug(voiceLog).noquote()
+                             << "response" << name
+                             << QString::fromUtf8(QJsonDocument(response).toJson(QJsonDocument::Compact)).left(300);
+                         send({{"toolResponse",
+                                QJsonObject{{"functionResponses",
+                                             QJsonArray{QJsonObject{{"id", id},
+                                                                    {"name", name},
+                                                                    {"response", response},
+                                                                    {"scheduling", "WHEN_IDLE"}}}}}}});
+                         m_awaitingReply = true;
+                         m_waitingSince = now();
+                         updateState();
+                     });
+    }
+    updateState();
+}
+
+// Tells the supervisor what changed, once nobody's talking.
+void Voice::announce() {
+    if (!m_ready || m_state != "listening" || !m_announcer.pending())
+        return;
+    if (now() - m_lastHeard < 1500 || now() - m_lastSpoke < 500)
+        return;
+    const QString text = m_announcer.take();
+    for (const QString &line : text.split('\n'))
+        note("note", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
+    send({{"clientContent",
+           QJsonObject{{"turns", QJsonArray{QJsonObject{{"role", "user"},
+                                                        {"parts", QJsonArray{QJsonObject{{"text", text}}}}}}},
+                       {"turnComplete", true}}}});
+    m_awaitingReply = true;
+    m_waitingSince = now();
+    updateState();
+}
+
+void Voice::note(const QString &who, const QString &text, bool append) {
+    if (append && m_openWho == who && !m_transcript.isEmpty()) {
+        QVariantMap last = m_transcript.last().toMap();
+        last["text"] = last.value("text").toString() + text;
+        m_transcript.last() = last;
+        emit transcriptChanged();
+        return;
+    }
+    endTurn();
+    const QString trimmed = append ? text.trimmed() : text;
+    if (trimmed.isEmpty())
+        return;
+    m_transcript.append(QVariantMap{{"who", who}, {"text", trimmed}});
+    if (m_transcript.size() > transcriptLimit)
+        m_transcript.removeFirst();
+    if (append)
+        m_openWho = who;
+    else
+        qCDebug(voiceLog).noquote() << who + ":" << trimmed;
+    emit transcriptChanged();
+}
+
+// The line being said is over; the next starts a new one.
+void Voice::endTurn() {
+    if (!m_openWho.isEmpty() && !m_transcript.isEmpty())
+        qCDebug(voiceLog).noquote() << m_openWho + ":" << m_transcript.last().toMap().value("text").toString();
+    m_openWho.clear();
+}
+
+void Voice::updateState() {
+    const bool speakerPlaying = m_speaker && m_speaker->playing();
+    const QString state = m_failed                                                     ? QStringLiteral("error")
+        : !m_on                                                                        ? QStringLiteral("off")
+        : !m_ready                                                                     ? QStringLiteral("connecting")
+        : speakerPlaying || m_modelTalking                                             ? QStringLiteral("speaking")
+        : !m_calls.isEmpty() || m_awaitingReply || m_expectingReply                    ? QStringLiteral("thinking")
+                                                                                       : QStringLiteral("listening");
+    if (state == m_state && !(state == "error" || state == "connecting"))
+        return;
+    if (state != m_state)
+        qCDebug(voiceLog).noquote() << "state" << state << m_error;
+    m_state = state;
+    emit stateChanged();
+}
