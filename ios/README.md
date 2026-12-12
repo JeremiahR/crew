@@ -4,6 +4,14 @@ Watch and answer your agents from your phone. The design is in
 [`docs/ios.md`](../docs/ios.md), the protocol in
 [`docs/protocol.md`](../docs/protocol.md).
 
+## Getting it
+
+The app is in beta on TestFlight. Every push to this branch that touches
+`ios/` builds it and uploads it there
+([`.github/workflows/testflight.yml`](../.github/workflows/testflight.yml)).
+To be added as a tester, [get in touch](https://github.com/mhudack). Or
+build it yourself, below.
+
 ```
 ios/
   CrewKit/     Swift package: crewd's protocol, and ssh. Builds and tests on Linux too.
@@ -28,8 +36,9 @@ open Crew.xcodeproj
 Then, in Xcode:
 
 1. Select the **Crew** target → **Signing & Capabilities**, and choose your
-   team. Change the bundle id from `com.example.crew` to one of yours (or
-   set both in `project.yml`, and run `xcodegen` again).
+   team. Change the bundle id from `com.hudack.crew` to one of yours (or set
+   `DEVELOPMENT_TEAM`, `bundleIdPrefix` and `PRODUCT_BUNDLE_IDENTIFIER` in
+   `project.yml`, and run `xcodegen` again).
 2. Pick a simulator or your phone, and Run. Xcode fetches SwiftNIO,
    SwiftNIO SSH and Swift Crypto the first time.
 
@@ -76,9 +85,5 @@ skipped; without `CREW_SSH_TEST` the ssh tests are.)
   rename, close, reconnecting, attention) and a real sshd (the exact
   command the window runs, host key pinning, a refused key, a missing
   crewd).
-- **The app's model** (`Crew/Model`) type-checks against CrewKit on Linux,
-  with a stand-in for the key.
-- **The SwiftUI views** and **PhoneKey** (Secure Enclave, keychain) have
-  only been parsed, not compiled: they need Apple's SDKs. Expect a few small
-  fixes the first time Xcode builds them.
-- No app icon yet: `Crew/Assets.xcassets/AppIcon.appiconset` is empty.
+- **The app** builds in CI with Xcode and runs on a phone from TestFlight.
+  It has no UI tests yet; what it does on screen is checked by hand.
