@@ -6,10 +6,13 @@
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
+#include <QVariantList>
 
 #include "host.h"
 #include "session.h"
 #include "sync.h"
+
+class QProcess;
 
 // The window's side: every computer's agents in one list down the sidebar,
 // which one is shown, and what the window remembers between runs. The agents
@@ -30,6 +33,9 @@ class Backend : public QObject {
     // True when synced and this computer's crewd id isn't in the directory yet.
     Q_PROPERTY(bool needsSelfAdd READ needsSelfAdd NOTIFY syncStateChanged)
     Q_PROPERTY(QString localCrewdId READ localCrewdId NOTIFY syncStateChanged)
+    // Online Tailscale peers not yet added to Crew; empty when Tailscale isn't
+    // available or running.
+    Q_PROPERTY(QVariantList tailscaleHosts READ tailscaleHosts NOTIFY tailscaleHostsChanged)
 
 public:
     // Tests and look mode reach this computer's crewd over its socket;
@@ -52,6 +58,8 @@ public:
     bool canMigrate() const { return m_canMigrate; }
     bool needsSelfAdd() const { return m_needsSelfAdd; }
     QString localCrewdId() const { return m_localCrewdId; }
+    QVariantList tailscaleHosts() const;
+    Q_INVOKABLE void refreshTailscaleHosts();
 
     // Starts an agent in a folder on a computer, and shows it once it's
     // there. `created` says what's wrong, or nothing when it started.
@@ -99,6 +107,7 @@ signals:
     void hostsChanged();
     void lastHostChanged();
     void syncStateChanged();
+    void tailscaleHostsChanged();
     void created(const QString &error);
     // An agent has just begun to wait for the user.
     void blocked(QObject *session);
@@ -140,4 +149,7 @@ private:
     // Other computers' agents as last seen, by computer: from window.json.
     QJsonObject m_seen;
     QTimer m_saveLater;
+    QVariantList m_tailscaleHosts;
+    QProcess *m_tailscaleProcess = nullptr;
+    QTimer m_tailscaleTimeout;
 };

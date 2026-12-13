@@ -9,11 +9,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUuid>
 
+#include "tailscale.h"
 #include "wire.h"
 
 namespace {
@@ -47,6 +49,13 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     connect(&m_localIdFallback, &QTimer::timeout, this, [this] {
         m_localIdTimedOut = true;
         reconcileDirectory();
+    });
+
+    m_tailscaleTimeout.setSingleShot(true);
+    m_tailscaleTimeout.setInterval(3000);
+    connect(&m_tailscaleTimeout, &QTimer::timeout, this, [this] {
+        if (m_tailscaleProcess && m_tailscaleProcess->state() != QProcess::NotRunning)
+            m_tailscaleProcess->kill();
     });
 
     readLocalCrewdIdFromDisk(stateDirectory);
@@ -113,6 +122,15 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
 }
 
 Backend::~Backend() {
+    if (m_tailscaleProcess) {
+        m_tailscaleProcess->disconnect(this);
+        if (m_tailscaleProcess->state() != QProcess::NotRunning) {
+            m_tailscaleProcess->kill();
+            m_tailscaleProcess->waitForFinished(500);
+        }
+        delete m_tailscaleProcess;
+        m_tailscaleProcess = nullptr;
+    }
     if (m_saveLater.isActive())
         save();
 }
@@ -197,6 +215,75 @@ QList<QObject *> Backend::hosts() const {
     for (Host *host : m_hosts)
         list << host;
     return list;
+}
+
+QVariantList Backend::tailscaleHosts() const {
+    auto matchesHost = [](const QString &raw, const QString &dest, const QString &ip) {
+        if (raw.isEmpty())
+            return false;
+        QString hostPart = raw.contains(QLatin1Char('@')) ? raw.section(QLatin1Char('@'), 1) : raw;
+        if (hostPart.contains(QLatin1Char(':')) && !hostPart.startsWith(QLatin1Char('['))
+            && hostPart.count(QLatin1Char(':')) == 1)
+            hostPart = hostPart.section(QLatin1Char(':'), 0, 0);
+        const QString shortHost = hostPart.section(QLatin1Char('.'), 0, 0);
+        return hostPart.compare(dest, Qt::CaseInsensitive) == 0
+            || (!dest.contains(QLatin1Char('.')) && shortHost.compare(dest, Qt::CaseInsensitive) == 0)
+            || (!ip.isEmpty() && hostPart.compare(ip, Qt::CaseInsensitive) == 0);
+    };
+    QVariantList available;
+    for (const QVariant &entry : m_tailscaleHosts) {
+        const QVariantMap peer = entry.toMap();
+        const QString dest = peer.value(QStringLiteral("destination")).toString();
+        const QString ip = peer.value(QStringLiteral("ip")).toString();
+        bool alreadyAdded = false;
+        for (Host *host : m_hosts) {
+            if (host->isLocal())
+                continue;
+            if (matchesHost(host->key(), dest, ip) || matchesHost(host->address(), dest, ip)) {
+                alreadyAdded = true;
+                break;
+            }
+        }
+        if (!alreadyAdded)
+            available.append(entry);
+    }
+    return available;
+}
+
+void Backend::refreshTailscaleHosts() {
+    if (m_tailscaleProcess)
+        return;
+    const QString program = tailscaleProgram();
+    if (program.isEmpty()) {
+        if (!m_tailscaleHosts.isEmpty()) {
+            m_tailscaleHosts.clear();
+            emit tailscaleHostsChanged();
+        }
+        return;
+    }
+    auto *process = new QProcess(this);
+    m_tailscaleProcess = process;
+    auto finish = [this, process](const QVariantList &hosts) {
+        if (m_tailscaleProcess != process)
+            return;
+        m_tailscaleTimeout.stop();
+        m_tailscaleProcess = nullptr;
+        process->deleteLater();
+        if (m_tailscaleHosts != hosts) {
+            m_tailscaleHosts = hosts;
+            emit tailscaleHostsChanged();
+        }
+    };
+    connect(process, &QProcess::finished, this, [finish, process](int code, QProcess::ExitStatus status) {
+        finish(status == QProcess::NormalExit && code == 0 ? parseTailscaleStatus(process->readAllStandardOutput())
+                                                           : QVariantList{});
+    });
+    connect(process, &QProcess::errorOccurred, this, [finish, process](QProcess::ProcessError) {
+        if (process->state() == QProcess::NotRunning)
+            finish({});
+    });
+    m_tailscaleTimeout.start();
+    process->start(program, {QStringLiteral("status"), QStringLiteral("--json")});
 }
 
 QList<QObject *> Backend::sessions() const {
@@ -404,6 +491,7 @@ QString Backend::addHost(const QString &destination) {
     if (!m_localConfigHosts.contains(key))
         m_localConfigHosts << key;
     emit hostsChanged();
+    emit tailscaleHostsChanged();
     m_saveLater.start();
     return {};
 }
@@ -430,6 +518,7 @@ void Backend::removeHost(const QString &key) {
         emit lastHostChanged();
     }
     emit hostsChanged();
+    emit tailscaleHostsChanged();
     rebuild();
     host->deleteLater();
     m_saveLater.start();
@@ -650,6 +739,7 @@ void Backend::reconcileDirectory() {
             emit lastHostChanged();
         }
         emit hostsChanged();
+        emit tailscaleHostsChanged();
         rebuild();
     }
     updateSyncFlags();
@@ -693,6 +783,7 @@ void Backend::restoreLocalHosts() {
             emit lastHostChanged();
         }
         emit hostsChanged();
+        emit tailscaleHostsChanged();
         rebuild();
     }
     updateSyncFlags();

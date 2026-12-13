@@ -75,6 +75,7 @@
   "Dots": "Dots",
   "Enter a valid http:// or https:// URL.": "Enter a valid http:// or https:// URL.",
   "Enter how ssh reaches this computer, such as user@host.": "Enter how ssh reaches this computer, such as user@host.",
+  "Enter manually…": "Enter manually…",
   "Enter your hub's URL.": "Enter your hub's URL.",
   "Every other key goes to the agent. Select with the mouse to copy; hold Shift when the agent has the mouse.": "Every other key goes to the agent. Select with the mouse to copy; hold Shift when the agent has the mouse.",
   "Exited · %1": "Exited · %1",

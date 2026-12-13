@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 
 // Which agent, on which computer, in which folder, and what to call it. Tab
@@ -22,6 +23,7 @@ Rectangle {
     property bool tabbing: false
     property bool starting: false
     property bool addingHost: false
+    readonly property bool hasTailscaleHosts: backend.tailscaleHosts.length > 0
 
     signal done()
 
@@ -37,6 +39,8 @@ Rectangle {
         starting = false
         tabbing = false
         addingHost = false
+        hostField.text = ""
+        backend.refreshTailscaleHosts()
         host = hostKey && backend.host(hostKey) ? hostKey
             : backend.host(backend.lastHost) ? backend.lastHost : "local"
         resetFolder()
@@ -71,17 +75,30 @@ Rectangle {
         folder.selectAll()
     }
 
-    function addHost() {
-        const typed = hostField.text.trim()
+    function addHostDestination(destination) {
+        const typed = destination.trim()
         const problem = backend.addHost(typed)
         if (problem.length) {
             error = problem
             return
         }
+        tailscaleMenu.close()
         addingHost = false
         const added = backend.host(typed)
         pickHost(added ? added.key : typed)
         hostField.text = ""
+    }
+
+    function addHost() {
+        addHostDestination(hostField.text)
+    }
+
+    function cancelAddHost() {
+        tailscaleMenu.close()
+        addingHost = false
+        hostField.text = ""
+        error = ""
+        folder.forceActiveFocus()
     }
 
     // Shift+Tab goes round them.
@@ -99,6 +116,7 @@ Rectangle {
     }
 
     function close() {
+        tailscaleMenu.close()
         visible = false
         done()
     }
@@ -137,6 +155,87 @@ Rectangle {
                 dialog.error = problem
             else
                 dialog.close()
+        }
+    }
+
+    Menu {
+        id: tailscaleMenu
+        objectName: "tailscaleMenu"
+        popupType: Popup.Item
+        padding: 4
+        implicitWidth: 260
+        onClosed: if (dialog.addingHost) hostField.forceActiveFocus()
+        background: Rectangle {
+            implicitWidth: 260
+            radius: Math.min(8, theme.radius)
+            color: win.raised
+            border.color: win.line
+        }
+
+        Repeater {
+            model: backend.tailscaleHosts.concat([{ manual: true }])
+            delegate: MenuItem {
+                id: choice
+                required property var modelData
+                readonly property bool isManual: !!modelData.manual
+                objectName: isManual ? "tailscaleManualEntry" : "tailscaleHost:" + modelData.destination
+                text: isManual ? qsTr("Enter manually…") : modelData.name
+                implicitHeight: isManual ? 36 : 30
+                topPadding: isManual ? 6 : 0
+                leftPadding: 10
+                rightPadding: 10
+                contentItem: RowLayout {
+                    spacing: 8
+                    Text {
+                        Layout.fillWidth: true
+                        text: choice.text
+                        color: win.ink
+                        font.pixelSize: 13
+                        font.family: choice.isManual ? win.font.family : theme.fixedFamily
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        visible: !choice.isManual && detail.length > 0
+                        readonly property string detail: choice.isManual ? ""
+                            : choice.modelData.name !== choice.modelData.destination ? choice.modelData.destination
+                            : (choice.modelData.os || "")
+                        text: detail
+                        color: win.faint
+                        font.pixelSize: 12
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+                background: Item {
+                    Rectangle {
+                        visible: choice.isManual
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 6
+                        anchors.rightMargin: 6
+                        y: 2
+                        height: 1
+                        color: win.line
+                    }
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        y: choice.topPadding
+                        height: parent.height - choice.topPadding
+                        radius: win.smallRadius
+                        color: choice.highlighted ? Qt.alpha(theme.accent, 0.14) : "transparent"
+                    }
+                }
+                onTriggered: {
+                    dialog.error = ""
+                    if (isManual) {
+                        dialog.addingHost = true
+                        Qt.callLater(() => hostField.forceActiveFocus())
+                    } else {
+                        dialog.addHostDestination(modelData.destination)
+                    }
+                }
+            }
         }
     }
 
@@ -274,10 +373,20 @@ Rectangle {
                     }
                 }
                 FlatButton {
+                    id: addHostButton
                     objectName: "addHostButton"
                     visible: !dialog.addingHost
-                    label: qsTr("Add a computer…")
-                    onClicked: { dialog.addingHost = true; dialog.error = ""; hostField.forceActiveFocus() }
+                    label: dialog.hasTailscaleHosts ? qsTr("Add a computer…") + "  ▾" : qsTr("Add a computer…")
+                    onClicked: {
+                        dialog.error = ""
+                        backend.refreshTailscaleHosts()
+                        if (dialog.hasTailscaleHosts) {
+                            tailscaleMenu.popup(addHostButton, 0, addHostButton.height + 4)
+                        } else {
+                            dialog.addingHost = true
+                            hostField.forceActiveFocus()
+                        }
+                    }
                 }
                 // Only a computer that runs no agents, so none are forgotten.
                 FlatButton {
@@ -318,7 +427,7 @@ Rectangle {
                         onTextEdited: dialog.error = ""
                         Keys.onReturnPressed: dialog.addHost()
                         Keys.onEnterPressed: dialog.addHost()
-                        Keys.onTabPressed: { dialog.addingHost = false; folder.forceActiveFocus() }
+                        Keys.onTabPressed: dialog.cancelAddHost()
                         Keys.onEscapePressed: dialog.close()
 
                         Text {
@@ -343,7 +452,7 @@ Rectangle {
                     objectName: "addHostCancel"
                     implicitHeight: 36
                     label: qsTr("Cancel")
-                    onClicked: { dialog.addingHost = false; hostField.text = ""; dialog.error = ""; folder.forceActiveFocus() }
+                    onClicked: dialog.cancelAddHost()
                 }
             }
 

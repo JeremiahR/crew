@@ -75,6 +75,7 @@
   "Dots": "Prikker",
   "Enter a valid http:// or https:// URL.": "Indtast en gyldig http://- eller https://-URL.",
   "Enter how ssh reaches this computer, such as user@host.": "Indtast, hvordan ssh når denne computer, f.eks. bruger@vært.",
+  "Enter manually…": "Indtast manuelt…",
   "Enter your hub's URL.": "Indtast URL'en til din hub.",
   "Every other key goes to the agent. Select with the mouse to copy; hold Shift when the agent has the mouse.": "Alle andre taster går til agenten. Markér med musen for at kopiere; hold Shift nede, når agenten bruger musen.",
   "Exited · %1": "Afsluttet · %1",

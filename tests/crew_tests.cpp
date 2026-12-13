@@ -29,6 +29,7 @@
 #include "embeddedcrewd.h"
 #include "rows.h"
 #include "sync.h"
+#include "tailscale.h"
 #include "wire.h"
 #include "terminalview.h"
 #include "theme.h"
@@ -2217,6 +2218,10 @@ private slots:
         // Voice with no key: it says where one goes.
         const QByteArray savedKey = qgetenv("GEMINI_API_KEY");
         qunsetenv("GEMINI_API_KEY");
+        // Test the manual-entry path without depending on the host's Tailscale.
+        const bool hadTailscale = qEnvironmentVariableIsSet("CREW_TAILSCALE");
+        const QByteArray savedTailscale = qgetenv("CREW_TAILSCALE");
+        qputenv("CREW_TAILSCALE", "");
         BackendAgents voiceAgents(&backend);
         Voice::Options voiceOptions;
         voiceOptions.keyFile = dir.path() + "/gemini.env";
@@ -2603,6 +2608,10 @@ private slots:
         QTRY_VERIFY(!settings->isVisible());
         if (!savedKey.isEmpty())
             qputenv("GEMINI_API_KEY", savedKey);
+        if (hadTailscale)
+            qputenv("CREW_TAILSCALE", savedTailscale);
+        else
+            qunsetenv("CREW_TAILSCALE");
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
@@ -2958,6 +2967,187 @@ private slots:
         stopCrewd(tools.path() + "/hetzner.sock");
         qunsetenv("CREW_SSH");
         qunsetenv("CREW_TAILSCALE");
+    }
+
+    void tailscaleStatusParsing() {
+        // Running with MagicDNS: online computers only, sorted, short MagicDNS
+        // names for peers on the same tailnet, FQDN for shared nodes.
+        const QByteArray running = R"({
+            "BackendState": "Running",
+            "MagicDNSSuffix": "tail123.ts.net",
+            "CurrentTailnet": { "MagicDNSSuffix": "tail123.ts.net", "MagicDNSEnabled": true },
+            "Self": { "HostName": "this-box", "DNSName": "this-box.tail123.ts.net.", "OS": "linux", "Online": true },
+            "Peer": {
+                "a": { "HostName": "zeta", "DNSName": "zeta.tail123.ts.net.", "OS": "linux", "Online": true,
+                       "TailscaleIPs": ["100.64.0.2", "fd7a::2"] },
+                "b": { "HostName": "alpha", "DNSName": "alpha.tail123.ts.net.", "OS": "macOS", "Online": true,
+                       "TailscaleIPs": ["100.64.0.3"] },
+                "c": { "HostName": "sleeping", "DNSName": "sleeping.tail123.ts.net.", "OS": "linux", "Online": false,
+                       "TailscaleIPs": ["100.64.0.4"] },
+                "d": { "HostName": "localhost", "DNSName": "my-iphone.tail123.ts.net.", "OS": "iOS", "Online": true,
+                       "TailscaleIPs": ["100.64.0.5"] },
+                "e": { "HostName": "apple-tv", "DNSName": "apple-tv.tail123.ts.net.", "OS": "tvOS", "Online": true,
+                       "TailscaleIPs": ["100.64.0.6"] },
+                "f": { "HostName": "pixel", "DNSName": "pixel.tail123.ts.net.", "OS": "android", "Online": true,
+                       "TailscaleIPs": ["100.64.0.7"] },
+                "g": { "HostName": "shared", "DNSName": "shared.other999.ts.net.", "OS": "linux", "Online": true,
+                       "TailscaleIPs": ["100.64.0.8"] }
+            }
+        })";
+        const QVariantList peers = parseTailscaleStatus(running);
+        QCOMPARE(peers.size(), 3);
+        QCOMPARE(peers[0].toMap().value("name").toString(), QString("alpha"));
+        QCOMPARE(peers[0].toMap().value("destination").toString(), QString("alpha"));
+        QCOMPARE(peers[0].toMap().value("os").toString(), QString("macOS"));
+        QCOMPARE(peers[1].toMap().value("name").toString(), QString("shared.other999.ts.net"));
+        QCOMPARE(peers[1].toMap().value("destination").toString(), QString("shared.other999.ts.net"));
+        QCOMPARE(peers[2].toMap().value("name").toString(), QString("zeta"));
+        QCOMPARE(peers[2].toMap().value("destination").toString(), QString("zeta"));
+        QCOMPARE(peers[2].toMap().value("ip").toString(), QString("100.64.0.2"));
+
+        // Without MagicDNS, destinations fall back to the Tailscale IPv4.
+        const QByteArray noMagic = R"({
+            "BackendState": "Running",
+            "CurrentTailnet": { "MagicDNSSuffix": "tail123.ts.net", "MagicDNSEnabled": false },
+            "Peer": {
+                "a": { "HostName": "devbox", "DNSName": "devbox.tail123.ts.net.", "OS": "linux", "Online": true,
+                       "TailscaleIPs": ["fd7a::9", "100.64.0.9"] }
+            }
+        })";
+        const QVariantList ipPeers = parseTailscaleStatus(noMagic);
+        QCOMPARE(ipPeers.size(), 1);
+        QCOMPARE(ipPeers[0].toMap().value("name").toString(), QString("devbox"));
+        QCOMPARE(ipPeers[0].toMap().value("destination").toString(), QString("100.64.0.9"));
+
+        // Stopped or invalid status yields nothing.
+        QVERIFY(parseTailscaleStatus(R"({"BackendState": "Stopped", "Peer": {"a": {"HostName": "x", "Online": true, "TailscaleIPs": ["100.64.0.1"]}}})").isEmpty());
+        QVERIFY(parseTailscaleStatus("not json").isEmpty());
+    }
+
+    void tailscaleDropdownInAddComputer() {
+        QTemporaryDir dir;
+        const QString fakeTs = dir.path() + "/tailscale";
+        QVERIFY(write(fakeTs, R"(#!/bin/sh
+cat <<'JSON'
+{
+  "BackendState": "Running",
+  "MagicDNSSuffix": "tail123.ts.net",
+  "CurrentTailnet": { "MagicDNSSuffix": "tail123.ts.net", "MagicDNSEnabled": true },
+  "Peer": {
+    "p1": { "HostName": "devbox", "DNSName": "devbox.tail123.ts.net.", "OS": "linux", "Online": true, "TailscaleIPs": ["100.64.0.10"] },
+    "p2": { "HostName": "macbook", "DNSName": "macbook.tail123.ts.net.", "OS": "macOS", "Online": true, "TailscaleIPs": ["100.64.0.11"] },
+    "p3": { "HostName": "offline-box", "DNSName": "offline-box.tail123.ts.net.", "OS": "linux", "Online": false, "TailscaleIPs": ["100.64.0.12"] }
+  }
+}
+JSON
+)"));
+        QFile::setPermissions(fakeTs, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QString fakeSshCmd = dir.path() + "/ssh";
+        QVERIFY(write(fakeSshCmd, "#!/bin/sh\nexit 255\n"));
+        QFile::setPermissions(fakeSshCmd, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const bool hadTailscale = qEnvironmentVariableIsSet("CREW_TAILSCALE");
+        const QByteArray savedTailscale = qgetenv("CREW_TAILSCALE");
+        const bool hadSsh = qEnvironmentVariableIsSet("CREW_SSH");
+        const QByteArray savedSsh = qgetenv("CREW_SSH");
+        qputenv("CREW_TAILSCALE", fakeTs.toLocal8Bit());
+        qputenv("CREW_SSH", fakeSshCmd.toLocal8Bit());
+        auto restoreEnv = qScopeGuard([&] {
+            if (hadTailscale) qputenv("CREW_TAILSCALE", savedTailscale);
+            else qunsetenv("CREW_TAILSCALE");
+            if (hadSsh) qputenv("CREW_SSH", savedSsh);
+            else qunsetenv("CREW_SSH");
+        });
+
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+        Theme theme(dir.path());
+        Rig rig({{"claude", {"/bin/sh", "-c", "cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.keyFile = dir.path() + "/gemini.env";
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // Open New agent dialog: Tailscale hosts load asynchronously.
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier | Qt::ShiftModifier);
+        auto *dialog = item(window->contentItem(), "newSession");
+        QTRY_VERIFY(dialog->isVisible());
+        QTRY_COMPARE(backend.tailscaleHosts().size(), 2);
+
+        // Clicking "Add a computer…" opens the Tailscale dropdown menu instead
+        // of the manual text box.
+        QObject *menu = window->findChild<QObject *>("tailscaleMenu");
+        QVERIFY(menu);
+        QMetaObject::invokeMethod(item(window->contentItem(), "addHostButton"), "clicked");
+        auto *hostField = item(window->contentItem(), "hostField");
+        auto *addHost = item(window->contentItem(), "addHostConfirm");
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(!hostField->isVisible());
+        QCOMPARE(menu->property("count").toInt(), 3);
+
+        auto triggerMenuItem = [&](const QString &name) {
+            QQuickItem *choice = nullptr;
+            for (int i = 0; i < menu->property("count").toInt() && !choice; ++i) {
+                QQuickItem *at = nullptr;
+                QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, at), Q_ARG(int, i));
+                if (at && at->objectName() == name)
+                    choice = at;
+            }
+            QVERIFY2(choice, qPrintable("missing menu item: " + name));
+            QMetaObject::invokeMethod(menu, "dismiss");
+            QMetaObject::invokeMethod(choice, "triggered");
+            QTRY_VERIFY(!menu->property("visible").toBool());
+        };
+
+        // Picking "devbox" adds and selects it right away.
+        triggerMenuItem("tailscaleHost:devbox");
+        QVERIFY(backend.host("devbox") != nullptr);
+        QCOMPARE(dialog->property("host").toString(), QString("devbox"));
+        // Once added, devbox drops off the available Tailscale list.
+        QCOMPARE(backend.tailscaleHosts().size(), 1);
+        QCOMPARE(menu->property("count").toInt(), 2);
+
+        // Opening "Add a computer…" again still offers the remaining Tailscale
+        // host; choosing "Enter manually…" switches to the ssh text input.
+        QMetaObject::invokeMethod(item(window->contentItem(), "addHostButton"), "clicked");
+        QTRY_VERIFY(menu->property("opened").toBool());
+        triggerMenuItem("tailscaleManualEntry");
+        QTRY_VERIFY(hostField->isVisible() && hostField->hasActiveFocus());
+        QVERIFY(!addHost->isEnabled());
+        hostField->setProperty("text", "user@custom-host");
+        QVERIFY(addHost->isEnabled());
+        QMetaObject::invokeMethod(item(window->contentItem(), "addHostCancel"), "clicked");
+        QTRY_VERIFY(!hostField->isVisible());
+
+        // Removing devbox makes it available in the Tailscale list again.
+        backend.removeHost("devbox");
+        QCOMPARE(backend.tailscaleHosts().size(), 2);
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 };
 
