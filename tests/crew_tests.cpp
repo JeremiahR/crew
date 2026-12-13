@@ -2599,6 +2599,15 @@ private slots:
         QVERIFY(keyFile.open(QIODevice::ReadOnly));
         QCOMPARE(keyFile.readAll(), QByteArray("GEMINI_API_KEY=test-key-123\n"));
         QCOMPARE(keyFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+        // Switch to the Sync tab, verify its panel is shown and Voice's is hidden,
+        // then switch to the Text tab for terminal font size controls.
+        click("settingsTab:sync");
+        QVERIFY(item(window->contentItem(), "settingsPanel:sync")->isVisible());
+        QVERIFY(!item(window->contentItem(), "settingsPanel:voice")->isVisible());
+        QVERIFY(item(window->contentItem(), "hubUrlField")->isVisible());
+        click("settingsTab:text");
+        QVERIFY(item(window->contentItem(), "settingsPanel:text")->isVisible());
+        QVERIFY(!item(window->contentItem(), "settingsPanel:sync")->isVisible());
         const int size = backend.fontSize();
         click("larger");
         QCOMPARE(backend.fontSize(), size + 1);
