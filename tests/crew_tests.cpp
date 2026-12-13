@@ -252,13 +252,16 @@ void stopCrewd(const QString &socket) {
 // Agents for the voice supervisor's tools, which note what's done to them.
 struct FakeAgents : VoiceAgents {
     QList<voice::Agent> list;
+    QList<voice::Computer> hosts;
     QHash<QString, QStringList> screens;
     QString asked;
     QStringList log;
+    QString createError;
     // Screens that come a moment later, as an agent not yet shown has.
     bool later = false;
 
     QList<voice::Agent> agents() const override { return list; }
+    QList<voice::Computer> computers() const override { return hosts; }
     void screen(const QString &id, std::function<void(const QStringList &)> done) override {
         if (later)
             QTimer::singleShot(20, this, [this, id, done] { done(screens.value(id)); });
@@ -271,6 +274,18 @@ struct FakeAgents : VoiceAgents {
     }
     void focus(const QString &id) override { log << "focus " + id; }
     void close(const QString &id) override { log << "close " + id; }
+    void create(const QString &computerKey, const QString &agent, const QString &folder, const QString &name,
+                bool skipPermissions,
+                std::function<void(const QString &error, const QString &createdName)> done) override {
+        log << QStringLiteral("create %1 %2 %3 name=%4 skip=%5")
+                   .arg(computerKey, agent, folder.isEmpty() ? "~" : folder, name, skipPermissions ? "1" : "0");
+        if (!createError.isEmpty()) {
+            done(createError, {});
+            return;
+        }
+        const QString effective = !name.isEmpty() ? name : QFileInfo(folder).fileName();
+        done({}, effective);
+    }
     QString lastAsked() const override { return asked; }
 };
 
@@ -1635,7 +1650,7 @@ private slots:
             names << value.toObject().value("name").toString();
             QCOMPARE(value.toObject().value("behavior").toString(), QString("NON_BLOCKING"));
         }
-        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus", "close"}));
+        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus", "close", "create"}));
 
         voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true};
         voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "needs you", "Allow Bash(rm -rf build)?", false};
@@ -1695,6 +1710,34 @@ private slots:
         QVERIFY(agents.log.isEmpty());
         QVERIFY(call("close", {{"agent", "monorepo on devbox"}, {"confirmed", true}}).value("ok").toBool());
         QCOMPARE(agents.log.takeFirst(), QString("close a6"));
+
+        // Creating a new agent resolves computer, recent folder basename, name, and skip_permissions safety.
+        agents.hosts = {{"local", "omarchy", true, {"~/Work/crew", "~/Work/auneme"}},
+                        {"devbox", "devbox", true, {"~/Projects/FullDNA"}},
+                        {"mini", "mini", false, {}}};
+        QCOMPARE(call("list_agents", {}).value("computers").toArray().size(), 3);
+        // Defaults to focused agent's computer (omarchy) and resolves bare folder "auneme" -> "~/Work/auneme".
+        QVERIFY(call("create", {{"agent", "Claude Code"}, {"folder", "auneme"}, {"name", "web"}}).value("ok").toBool());
+        QCOMPARE(response.value("name").toString(), QString("web"));
+        QCOMPARE(response.value("folder").toString(), QString("~/Work/auneme"));
+        QCOMPARE(response.value("computer").toString(), QString("omarchy"));
+        QCOMPARE(agents.log.takeFirst(), QString("create local claude ~/Work/auneme name=web skip=0"));
+        // Explicit computer + bare folder resolved from recent.
+        QVERIFY(call("create", {{"agent", "codex"}, {"folder", "FullDNA"}, {"computer", "devbox"}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("create devbox codex ~/Projects/FullDNA name= skip=0"));
+        // Offline computer is rejected cleanly.
+        QCOMPARE(call("create", {{"agent", "claude"}, {"computer", "mini"}}).value("error").toString(),
+                 QString("mini can't be reached right now"));
+        // skip_permissions requires confirmation first.
+        QVERIFY(call("create", {{"agent", "agy"}, {"computer", "devbox"}, {"skip_permissions", true}})
+                    .value("needs_confirmation")
+                    .toBool());
+        QVERIFY(agents.log.isEmpty());
+        QVERIFY(call("create",
+                     {{"agent", "agy"}, {"computer", "devbox"}, {"skip_permissions", true}, {"confirmed", true}})
+                    .value("ok")
+                    .toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("create devbox agy ~ name= skip=1"));
 
         // Instructions go as typed; destructive ones need a yes first.
         QVERIFY(call("say", {{"agent", "the crew agent"}, {"text", "run the tests"}}).value("ok").toBool());
@@ -1843,7 +1886,7 @@ private slots:
         QVERIFY(!gemini.path.contains("test-key"));
         const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
         QCOMPARE(setup.value("model").toString(), QString("models/gemini-4-live"));
-        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 6);
+        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 7);
         QVERIFY(setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
                     .value("text").toString().contains("auneme (Codex, ~/Work/auneme, on omarchy): working"));
         QVERIFY(setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray().contains("auneme"));

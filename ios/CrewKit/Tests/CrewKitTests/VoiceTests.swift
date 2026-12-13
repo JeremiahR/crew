@@ -63,7 +63,7 @@ final class VoiceCasesTests: XCTestCase {
         XCTAssertEqual(GeminiLive.toolDeclarations, block)
         XCTAssertEqual(GeminiLive.declarations(fromSpec: spec), block)
         XCTAssertNil(GeminiLive.declarations(fromSpec: "no block"))
-        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus", "close"])
+        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus", "close", "create"])
         for tool in block.array { XCTAssertEqual(tool["behavior"], "NON_BLOCKING") }
     }
 
@@ -92,7 +92,7 @@ final class GeminiLiveTests: XCTestCase {
         XCTAssertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
         XCTAssertEqual(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore")
         XCTAssertEqual(setup["systemInstruction"]["parts"][0]["text"], "prompt\n\nAgents right now: none.")
-        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 6)
+        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 7)
         XCTAssertEqual(setup["inputAudioTranscription"]["customVocabulary"], ["crew", "auneme"])
         XCTAssertEqual(setup["outputAudioTranscription"], [:])
         XCTAssertEqual(setup["sessionResumption"], [:])
@@ -172,12 +172,15 @@ final class FakeSocket: VoiceSocket {
 
 class FakeAgents: VoiceAgentSource {
     var voiceAgents: [VoiceAgent] = []
+    var voiceComputers: [VoiceComputer] = []
     var focusedAgent: String?
     var screens: [String: [String]] = [:]
     var typed: [(String, String)] = []
     var pressed: [(String, AnswerInput)] = []
     var focused: [String] = []
     var closed: [String] = []
+    var created: [(computerId: String, agent: String, folder: String, name: String, skip: Bool)] = []
+    var createError: String?
 
     func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) { completion(screens[id]) }
     func type(_ id: String, _ text: String) { typed.append((id, text)) }
@@ -187,6 +190,13 @@ class FakeAgents: VoiceAgentSource {
         focusedAgent = id
     }
     func close(_ id: String) { closed.append(id) }
+    func createAgent(computerId: String, agent: String, folder: String, name: String, skipPermissions: Bool,
+                     completion: @escaping (VoiceCreateResult) -> Void) {
+        created.append((computerId, agent, folder, name, skipPermissions))
+        if let createError { return completion(.failed(createError)) }
+        let effective = name.isEmpty ? NameMatcher.basename(folder.isEmpty ? "~" : folder) : name
+        completion(.created(effective))
+    }
 
     func set(_ id: String, _ state: VoiceAgent.State, question: String = "") {
         let index = voiceAgents.firstIndex { $0.id == id }!
@@ -348,6 +358,45 @@ final class VoiceToolsTests: XCTestCase {
         XCTAssertEqual(agents.closed, [])
         XCTAssertEqual(run("close", ["agent": "auneme", "confirmed": true]), ["ok": true])
         XCTAssertEqual(agents.closed, ["o/2"])
+    }
+
+    func testCreateResolvesComputerFolderAndChecksSafety() {
+        agents.voiceComputers = [
+            VoiceComputer(id: "c-omarchy", name: "omarchy", connected: true, recent: ["~/Work/crew", "~/Work/auneme"]),
+            VoiceComputer(id: "c-devbox", name: "devbox", connected: true, recent: ["~/Projects/FullDNA"]),
+            VoiceComputer(id: "c-mini", name: "mini", connected: false, recent: []),
+        ]
+        agents.focusedAgent = "o/1"
+        XCTAssertEqual(run("list_agents")["computers"].array.count, 3)
+
+        // Defaults to focused agent's computer and matches bare folder name from recent.
+        let r1 = run("create", ["agent": "Claude Code", "folder": "auneme", "name": "web"])
+        XCTAssertEqual(r1["ok"], true)
+        XCTAssertEqual(r1["name"], "web")
+        XCTAssertEqual(r1["folder"], "~/Work/auneme")
+        XCTAssertEqual(r1["computer"], "omarchy")
+        XCTAssertEqual(agents.created.last?.computerId, "c-omarchy")
+        XCTAssertEqual(agents.created.last?.agent, "claude")
+        XCTAssertEqual(agents.created.last?.folder, "~/Work/auneme")
+        XCTAssertEqual(agents.created.last?.name, "web")
+        XCTAssertEqual(agents.created.last?.skip, false)
+
+        // Explicit computer + bare folder resolved from recent.
+        let r2 = run("create", ["agent": "codex", "folder": "FullDNA", "computer": "devbox"])
+        XCTAssertEqual(r2["ok"], true)
+        XCTAssertEqual(agents.created.last?.computerId, "c-devbox")
+        XCTAssertEqual(agents.created.last?.folder, "~/Projects/FullDNA")
+
+        // Offline computer rejected.
+        XCTAssertEqual(run("create", ["agent": "claude", "computer": "mini"])["error"], "mini can't be reached right now")
+
+        // skip_permissions requires confirmation.
+        let countBefore = agents.created.count
+        XCTAssertEqual(run("create", ["agent": "agy", "computer": "devbox", "skip_permissions": true])["needs_confirmation"], true)
+        XCTAssertEqual(agents.created.count, countBefore)
+        let r3 = run("create", ["agent": "agy", "computer": "devbox", "skip_permissions": true, "confirmed": true])
+        XCTAssertEqual(r3["ok"], true)
+        XCTAssertEqual(agents.created.last?.skip, true)
     }
 
     func testAnnouncements() {

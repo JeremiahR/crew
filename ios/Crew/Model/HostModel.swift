@@ -195,9 +195,9 @@ final class HostModel {
     func close(_ id: String) { connection.close(id) }
     func rename(_ id: String, to name: String) { connection.rename(id, to: name) }
 
-    func create(agent: String, directory: String, skipPermissions: Bool) async -> Result<String, CreateProblem> {
+    func create(agent: String, directory: String, name: String = "", skipPermissions: Bool) async -> Result<String, CreateProblem> {
         await withCheckedContinuation { continuation in
-            connection.create(agent: agent, directory: directory, skipPermissions: skipPermissions) {
+            connection.create(agent: agent, directory: directory, name: name, skipPermissions: skipPermissions) {
                 continuation.resume(returning: $0)
             }
         }

@@ -36,7 +36,7 @@ activity/kind/msg) and already send (input bytes).
   "generationConfig": {"responseModalities": ["AUDIO"],
     "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}}}},
   "systemInstruction": {"parts": [{"text": "<prompt.md>\n\n<agent roster, see below>"}]},
-  "tools": [{"functionDeclarations": [ …the six tools below, each with "behavior": "NON_BLOCKING"… ]}],
+  "tools": [{"functionDeclarations": [ …the seven tools below, each with "behavior": "NON_BLOCKING"… ]}],
   "inputAudioTranscription": {"customVocabulary": ["crew", "auneme", …]},
   "outputAudioTranscription": {},
   "sessionResumption": {},
@@ -100,7 +100,7 @@ All take agent references as spoken: resolve them with the matching rules
 below. On no match return `{"error": "no agent called X", "agents": [names]}`;
 on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "monorepo on devbox"]}`.
 
-1. `list_agents()` → `{"agents": [{"name", "agent" ("Claude Code"|"Codex"|"agy"), "folder", "computer", "state", "question"?, "focused": bool}]}`.
+1. `list_agents()` → `{"agents": [{"name", "agent" ("Claude Code"|"Codex"|"agy"), "folder", "computer", "state", "question"?, "focused": bool}], "computers": [{"name", "connected": bool, "recent": [paths]}]}`.
    `state` is one of `needs you`, `working`, `done`, `idle`, `not started`,
    `exited`, `unreachable`, from the session's phase/activity. `question` is
    the activity message when it needs you.
@@ -124,17 +124,26 @@ on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "mon
    Always destructive: unless `confirmed` is true, close nothing and return
    `{"needs_confirmation": true, "readback": "Close <name> on <computer>? It stops the agent and takes it off the list."}`.
    Returns `{"ok": true}`.
+7. `create(agent, folder?, computer?, name?, skip_permissions?, confirmed?)` →
+   starts a new agent (`claude`, `codex`, or `agy`) in `folder` on `computer`
+   (omitted: focused agent's computer if connected, else the only connected
+   computer). Bare project names in `folder` match against that computer's
+   `recent` folders; empty is home. If `skip_permissions` is true and
+   `confirmed` isn't true, start nothing and return
+   `{"needs_confirmation": true, "readback": "Start <Agent> in <folder> on <computer> with permission prompts off?"}`.
+   Returns `{"ok": true, "name", "agent", "folder", "computer"}`.
 
 Declarations, given to the model verbatim (both apps):
 
 ```json
 [
- {"name": "list_agents", "behavior": "NON_BLOCKING", "description": "List every agent Crew can see, on every computer, with its state and any question it's waiting on.", "parameters": {"type": "OBJECT", "properties": {}}},
+ {"name": "list_agents", "behavior": "NON_BLOCKING", "description": "List every agent Crew can see, on every computer, with its state and any question it's waiting on, plus connected computers and their recent folders.", "parameters": {"type": "OBJECT", "properties": {}}},
  {"name": "read", "behavior": "NON_BLOCKING", "description": "Read the end of an agent's terminal screen, to see what it is doing or asking.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "The agent, as the person said it."}, "lines": {"type": "INTEGER", "description": "How many lines from the bottom, default 40."}}, "required": ["agent"]}},
  {"name": "say", "behavior": "NON_BLOCKING", "description": "Send an instruction or message to an agent, as if typed and submitted.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "text": {"type": "STRING", "description": "What to send, in the person's words."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive instruction."}}, "required": ["agent", "text"]}},
  {"name": "answer", "behavior": "NON_BLOCKING", "description": "Answer the question or permission prompt an agent is waiting on.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "Omit for the agent that asked most recently."}, "choice": {"type": "STRING", "description": "1-9 for a numbered option, yes, no, enter or esc."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive action."}}, "required": ["choice"]}},
  {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}},
- {"name": "close", "behavior": "NON_BLOCKING", "description": "Close an agent: stop it and take it off the list. Always read it back and wait for a yes first.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back."}}, "required": ["agent"]}}
+ {"name": "close", "behavior": "NON_BLOCKING", "description": "Close an agent: stop it and take it off the list. Always read it back and wait for a yes first.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back."}}, "required": ["agent"]}},
+ {"name": "create", "behavior": "NON_BLOCKING", "description": "Start a new agent (claude, codex, or agy) in a folder on a computer.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "claude (Claude Code), codex (Codex), or agy (Antigravity)."}, "folder": {"type": "STRING", "description": "Folder path on that computer (e.g. ~/Work/crew), or a project name from its recent folders; empty for home."}, "computer": {"type": "STRING", "description": "Computer name; omit to use the focused or only connected computer."}, "name": {"type": "STRING", "description": "Optional display name for the agent; defaults to the folder's name."}, "skip_permissions": {"type": "BOOLEAN", "description": "Run without permission prompts. Only set true after the person confirms your read-back."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of starting with skip_permissions."}}, "required": ["agent"]}}
 ]
 ```
 

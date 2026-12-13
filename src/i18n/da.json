@@ -252,5 +252,6 @@
   "read %1": "læste %1",
   "sent %1: %2": "sendte til %1: %2",
   "showed %1": "viste %1",
+  "started %1 on %2": "startede %1 på %2",
   "user@host": "bruger@vært"
 }

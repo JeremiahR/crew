@@ -8,6 +8,8 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include <functional>
+
 #include "host.h"
 #include "session.h"
 #include "sync.h"
@@ -65,6 +67,9 @@ public:
     // there. `created` says what's wrong, or nothing when it started.
     Q_INVOKABLE void create(const QString &host, const QString &agent, const QString &directory,
                             const QString &name = {}, bool skipPermissions = false);
+    // Same as `create`, with a direct completion callback (for the Supervisor).
+    void createAgent(const QString &host, const QString &agent, const QString &directory, const QString &name,
+                     bool skipPermissions, std::function<void(const QString &error, const QString &createdName)> done);
     // Asks for the folders a partly typed path could go on to; `completed`
     // brings them.
     Q_INVOKABLE void complete(const QString &host, const QString &partial);

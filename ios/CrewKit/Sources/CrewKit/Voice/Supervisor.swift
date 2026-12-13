@@ -1,5 +1,20 @@
 import Foundation
 
+/// A computer as the voice supervisor sees it.
+public struct VoiceComputer: Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var connected: Bool
+    public var recent: [String]
+
+    public init(id: String, name: String, connected: Bool, recent: [String] = []) {
+        self.id = id
+        self.name = name
+        self.connected = connected
+        self.recent = recent
+    }
+}
+
 /// An agent as the voice supervisor sees it, on any computer.
 public struct VoiceAgent: Equatable, Sendable {
     /// SPEC.md's states, as list_agents says them.
@@ -82,6 +97,12 @@ public enum AnswerInput: Equatable, Sendable {
     case escape
 }
 
+/// Outcome of creating an agent via the supervisor.
+public enum VoiceCreateResult: Equatable, Sendable {
+    case created(String)
+    case failed(String)
+}
+
 /// What the supervisor's tools act on: every agent on every computer. The
 /// app implements it over its connections; tests, over a fake.
 public protocol VoiceAgentSource: AnyObject {
@@ -98,6 +119,19 @@ public protocol VoiceAgentSource: AnyObject {
     func focus(_ id: String)
     /// Stops it and takes it off the list.
     func close(_ id: String)
+    /// Computers Crew knows about, with their recent folders.
+    var voiceComputers: [VoiceComputer] { get }
+    /// Starts a new agent on a computer.
+    func createAgent(computerId: String, agent: String, folder: String, name: String, skipPermissions: Bool,
+                     completion: @escaping (VoiceCreateResult) -> Void)
+}
+
+public extension VoiceAgentSource {
+    var voiceComputers: [VoiceComputer] { [] }
+    func createAgent(computerId: String, agent: String, folder: String, name: String, skipPermissions: Bool,
+                     completion: @escaping (VoiceCreateResult) -> Void) {
+        completion(.failed("creating agents isn't available"))
+    }
 }
 
 /// Something to tell the person, unasked.
@@ -230,6 +264,7 @@ public final class VoiceTools {
         case "answer": answer(args, completion: completion)
         case "focus": completion(focus(args))
         case "close": completion(close(args))
+        case "create": create(args, completion: completion)
         default: completion(["error": .string("there's no tool called \(name)")])
         }
     }
@@ -238,7 +273,7 @@ public final class VoiceTools {
         let all = agents
         let focused = source?.focusedAgent
         onAction?("Looked at the agents")
-        return ["agents": .array(all.map { agent in
+        var response: [String: JSON] = ["agents": .array(all.map { agent in
             var entry: [String: JSON] = [
                 "name": .string(agent.name), "agent": .string(agent.agent), "folder": .string(agent.folder),
                 "computer": .string(agent.computer), "state": .string(agent.state.rawValue),
@@ -247,6 +282,17 @@ public final class VoiceTools {
             if agent.state == .needsYou, !agent.questionText.isEmpty { entry["question"] = .string(agent.questionText) }
             return .object(entry)
         })]
+        let computers = source?.voiceComputers ?? []
+        if !computers.isEmpty {
+            response["computers"] = .array(computers.map { comp in
+                .object([
+                    "name": .string(comp.name),
+                    "connected": .bool(comp.connected),
+                    "recent": JSON(comp.recent),
+                ])
+            })
+        }
+        return .object(response)
     }
 
     /// The agent a tool's `agent` argument means, or the error to give back.
@@ -452,6 +498,123 @@ public final class VoiceTools {
             return ["ok": true]
         case .failure(let failure):
             return failure.response
+        }
+    }
+
+    private func create(_ args: JSON, completion: @escaping (JSON) -> Void) {
+        let rawAgent = NameMatcher.normalize(args["agent"].string ?? "")
+        let kind: String
+        let label: String
+        switch rawAgent {
+        case "claude", "claudecode":
+            kind = "claude"
+            label = "Claude Code"
+        case "codex":
+            kind = "codex"
+            label = "Codex"
+        case "agy", "antigravity":
+            kind = "agy"
+            label = "Antigravity"
+        default:
+            return completion(["error": "Crew runs Claude Code, Codex, or agy."])
+        }
+
+        guard let source else { return completion(["error": "Crew isn't ready"]) }
+        let computers = source.voiceComputers
+        let all = agents
+        let spokenComputer = (args["computer"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let comp: VoiceComputer
+        if !spokenComputer.isEmpty {
+            let want = NameMatcher.normalize(spokenComputer)
+            var hits = computers.filter {
+                $0.name.compare(spokenComputer, options: .caseInsensitive) == .orderedSame
+                    || $0.id.compare(spokenComputer, options: .caseInsensitive) == .orderedSame
+                    || NameMatcher.normalize($0.name) == want
+            }
+            if hits.isEmpty {
+                hits = computers.filter { NameMatcher.normalize($0.name).contains(want) }
+            }
+            if hits.count == 1 {
+                comp = hits[0]
+            } else if hits.isEmpty {
+                return completion(["error": .string("no computer called \(spokenComputer)"),
+                                   "computers": JSON(computers.map(\.name))])
+            } else {
+                return completion(["error": "which computer?", "candidates": JSON(hits.map(\.name))])
+            }
+        } else {
+            var chosen: VoiceComputer?
+            if let focusedId = source.focusedAgent,
+               let focusedAgent = all.first(where: { $0.id == focusedId }) {
+                chosen = computers.first(where: { $0.connected && $0.name == focusedAgent.computer })
+            }
+            if let chosen {
+                comp = chosen
+            } else {
+                let connected = computers.filter(\.connected)
+                if connected.count == 1 {
+                    comp = connected[0]
+                } else if connected.isEmpty {
+                    return completion(["error": "no computer is connected"])
+                } else {
+                    return completion(["error": "which computer?", "computers": JSON(connected.map(\.name))])
+                }
+            }
+        }
+
+        guard comp.connected else {
+            return completion(["error": .string("\(comp.name) can't be reached right now")])
+        }
+
+        // Resolve bare project names (e.g. "FullDNA") against recent folders
+        // first, then existing agents on this computer.
+        var folder = (args["folder"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !folder.isEmpty && !folder.hasPrefix("~") && !folder.hasPrefix("/") && !folder.contains("/") {
+            let want = NameMatcher.normalize(folder)
+            let matches: ([String]) -> [String] = { pool in
+                pool.filter { path in
+                    let base = NameMatcher.basename(path)
+                    return !base.isEmpty && NameMatcher.normalize(base) == want
+                }
+            }
+            let recentHits = matches(comp.recent)
+            if recentHits.count == 1 {
+                folder = recentHits[0]
+            } else if recentHits.isEmpty {
+                var agentFolders: [String] = []
+                for agent in all where agent.computer == comp.name && !agent.folder.isEmpty && !agentFolders.contains(agent.folder) {
+                    agentFolders.append(agent.folder)
+                }
+                let agentHits = matches(agentFolders)
+                if agentHits.count == 1 { folder = agentHits[0] }
+            }
+        }
+
+        let displayName = (args["name"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let skip = args["skip_permissions"].bool == true
+        let shownFolder = folder.isEmpty ? "~" : folder
+        if skip && args["confirmed"].bool != true {
+            let readback = "Start \(label) in \(shownFolder) on \(comp.name) with permission prompts off?"
+            onAction?("Asked to confirm: \(readback)")
+            return completion(["needs_confirmation": true, "readback": .string(readback)])
+        }
+
+        source.createAgent(computerId: comp.id, agent: kind, folder: folder, name: displayName, skipPermissions: skip) { [weak self] result in
+            switch result {
+            case .failed(let message):
+                completion(["error": .string(message)])
+            case .created(let createdName):
+                let finalName = createdName.isEmpty ? label : createdName
+                self?.onAction?("Started \(finalName) on \(comp.name)")
+                completion([
+                    "ok": true,
+                    "name": .string(finalName),
+                    "agent": .string(label),
+                    "folder": .string(shownFolder),
+                    "computer": .string(comp.name),
+                ])
+            }
         }
     }
 }

@@ -363,29 +363,38 @@ void Backend::setFontSize(int size) {
 
 void Backend::create(const QString &hostKey, const QString &agent, const QString &directory, const QString &name,
                      bool skipPermissions) {
+    createAgent(hostKey, agent, directory, name, skipPermissions,
+                [this](const QString &error, const QString &) { emit created(error); });
+}
+
+void Backend::createAgent(const QString &hostKey, const QString &agent, const QString &directory, const QString &name,
+                          bool skipPermissions,
+                          std::function<void(const QString &error, const QString &createdName)> done) {
     Host *host = hostByKey(hostKey);
     if (!knownAgent(agent)) {
-        emit created(tr("Crew runs Claude Code, Antigravity or Codex."));
+        done(tr("Crew runs Claude Code, Antigravity or Codex."), {});
         return;
     }
     if (!host || !host->connected()) {
-        emit created(host && !host->error().isEmpty() ? host->error()
-                                                      : tr("Can't reach %1 just now.").arg(host ? host->name() : hostKey));
+        done(host && !host->error().isEmpty() ? host->error()
+                                              : tr("Can't reach %1 just now.").arg(host ? host->name() : hostKey),
+             {});
         return;
     }
     QPointer<Host> guard(host);
     host->request({{"t", "create"}, {"agent", agent}, {"dir", directory}, {"name", name}, {"skip", skipPermissions}},
-                  [this, guard, agent, hostKey](const QCborMap &reply) {
+                  [this, guard, agent, hostKey, name, directory, done](const QCborMap &reply) {
                       if (reply.value("lost").toBool()) {
-                          emit created(tr("Lost the connection to %1.").arg(guard ? guard->name() : hostKey));
+                          done(tr("Lost the connection to %1.").arg(guard ? guard->name() : hostKey), {});
                           return;
                       }
                       if (reply.contains(QStringLiteral("problem"))) {
                           const QCborMap problem = reply.value("problem").toMap();
                           const QString code = problem.value("code").toString(), arg = problem.value("arg").toString();
-                          emit created(code == "missing" ? tr("There's no folder at %1.").arg(arg)
-                                       : code == "file"  ? tr("%1 is a file, not a folder.").arg(arg)
-                                                         : tr("Crew runs Claude Code, Antigravity or Codex."));
+                          done(code == "missing" ? tr("There's no folder at %1.").arg(arg)
+                               : code == "file"  ? tr("%1 is a file, not a folder.").arg(arg)
+                                                 : tr("Crew runs Claude Code, Antigravity or Codex."),
+                               {});
                           return;
                       }
                       if (m_lastAgent != agent) {
@@ -397,14 +406,20 @@ void Backend::create(const QString &hostKey, const QString &agent, const QString
                           emit lastHostChanged();
                       }
                       m_saveLater.start();
+                      const QString id = reply.value("id").toString();
+                      QString createdName = name.trimmed();
                       // The list with it in has already arrived.
-                      if (Session *session = guard ? guard->session(reply.value("id").toString()) : nullptr)
+                      if (Session *session = guard ? guard->session(id) : nullptr) {
                           select(session);
-                      else {
+                          if (!session->name().isEmpty())
+                              createdName = session->name();
+                      } else {
                           m_pendingHost = hostKey;
-                          m_pendingId = reply.value("id").toString();
+                          m_pendingId = id;
                       }
-                      emit created({});
+                      if (createdName.isEmpty())
+                          createdName = QFileInfo(directory).fileName();
+                      done({}, createdName);
                   });
 }
 

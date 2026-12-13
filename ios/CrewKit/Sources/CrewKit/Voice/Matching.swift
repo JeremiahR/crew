@@ -33,7 +33,7 @@ public enum NameMatcher {
         return String(text.filter { !" -_.\t".contains($0) })
     }
 
-    static func basename(_ folder: String) -> String {
+    public static func basename(_ folder: String) -> String {
         var path = folder
         while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
         return path.split(separator: "/").last.map(String.init) ?? path

@@ -358,4 +358,33 @@ final class AppAgents: VoiceAgentSource {
             if app?.path.last?.agent == agent { app?.path = [] }
         }
     }
+
+    var voiceComputers: [VoiceComputer] {
+        MainActor.assumeIsolated {
+            guard let app else { return [] }
+            return app.orderedHosts.map { host in
+                VoiceComputer(id: host.computer.id, name: host.name, connected: host.state == .connected,
+                              recent: host.recent.map(host.displayPath))
+            }
+        }
+    }
+
+    func createAgent(computerId: String, agent: String, folder: String, name: String, skipPermissions: Bool,
+                     completion: @escaping (VoiceCreateResult) -> Void) {
+        Task { @MainActor in
+            guard let app, let host = app.host(computerId) else {
+                completion(.failed("That computer isn't connected."))
+                return
+            }
+            let result = await host.create(agent: agent, directory: folder, name: name, skipPermissions: skipPermissions)
+            switch result {
+            case .success(let id):
+                let created = host.agents.first(where: { $0.id == id })?.name
+                    ?? (name.isEmpty ? NameMatcher.basename(folder.isEmpty ? "~" : folder) : name)
+                completion(.created(created))
+            case .failure(let problem):
+                completion(.failed(problem.message))
+            }
+        }
+    }
 }

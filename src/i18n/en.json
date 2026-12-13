@@ -252,5 +252,6 @@
   "read %1": "read %1",
   "sent %1: %2": "sent %1: %2",
   "showed %1": "showed %1",
+  "started %1 on %2": "started %1 on %2",
   "user@host": "user@host"
 }

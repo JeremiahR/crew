@@ -301,6 +301,21 @@ void BackendAgents::close(const QString &id) {
         m_backend->close(int(m_backend->sessions().indexOf(session)));
 }
 
+QList<voice::Computer> BackendAgents::computers() const {
+    QList<voice::Computer> list;
+    for (QObject *object : m_backend->hosts()) {
+        const auto *host = static_cast<Host *>(object);
+        list << voice::Computer{host->key(), host->name(), host->connected(), host->recentDirectories()};
+    }
+    return list;
+}
+
+void BackendAgents::create(const QString &computerKey, const QString &agent, const QString &folder, const QString &name,
+                           bool skipPermissions,
+                           std::function<void(const QString &error, const QString &createdName)> done) {
+    m_backend->createAgent(computerKey, agent, folder, name, skipPermissions, std::move(done));
+}
+
 QString BackendAgents::lastAsked() const {
     QString best;
     qint64 latest = -1;
@@ -344,7 +359,17 @@ void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &
                 entry.insert("question", agent.question);
             list.append(entry);
         }
-        done({{"agents", list}}, tr("listed the agents"));
+        QJsonArray computers;
+        for (const voice::Computer &comp : m_agents->computers()) {
+            QJsonArray recent;
+            for (const QString &path : comp.recent)
+                recent.append(path);
+            computers.append(QJsonObject{{"name", comp.name}, {"connected", comp.connected}, {"recent", recent}});
+        }
+        QJsonObject response{{"agents", list}};
+        if (!computers.isEmpty())
+            response.insert("computers", computers);
+        done(response, tr("listed the agents"));
     } else if (name == "read") {
         read(args, done);
     } else if (name == "say") {
@@ -363,6 +388,8 @@ void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &
         done({{"ok", true}}, tr("showed %1").arg(agents[index].name));
     } else if (name == "close") {
         close(args, done);
+    } else if (name == "create") {
+        create(args, done);
     } else {
         done({{"error", QStringLiteral("no tool called %1").arg(name)}}, {});
     }
@@ -386,6 +413,150 @@ void VoiceTools::close(const QJsonObject &args, const Done &done) {
     }
     m_agents->close(agent.id);
     done({{"ok", true}}, tr("closed %1").arg(agent.name));
+}
+
+void VoiceTools::create(const QJsonObject &args, const Done &done) {
+    const QString rawAgent = voice::normalize(args.value("agent").toString());
+    QString kind, label;
+    if (rawAgent == "claude" || rawAgent == "claudecode") {
+        kind = QStringLiteral("claude");
+        label = QStringLiteral("Claude Code");
+    } else if (rawAgent == "codex") {
+        kind = QStringLiteral("codex");
+        label = QStringLiteral("Codex");
+    } else if (rawAgent == "agy" || rawAgent == "antigravity") {
+        kind = QStringLiteral("agy");
+        label = QStringLiteral("Antigravity");
+    } else {
+        done({{"error", QStringLiteral("Crew runs Claude Code, Codex, or agy.")}}, {});
+        return;
+    }
+
+    const QList<voice::Computer> computers = m_agents->computers();
+    const QList<voice::Agent> agents = m_agents->agents();
+    const QString spokenComputer = args.value("computer").toString().trimmed();
+    int compIndex = -1;
+    if (!spokenComputer.isEmpty()) {
+        const QString want = voice::normalize(spokenComputer);
+        QList<int> hits;
+        for (int i = 0; i < computers.size(); ++i)
+            if (computers[i].name.compare(spokenComputer, Qt::CaseInsensitive) == 0
+                || computers[i].key.compare(spokenComputer, Qt::CaseInsensitive) == 0
+                || voice::normalize(computers[i].name) == want)
+                hits << i;
+        if (hits.isEmpty())
+            for (int i = 0; i < computers.size(); ++i)
+                if (voice::normalize(computers[i].name).contains(want))
+                    hits << i;
+        if (hits.size() == 1) {
+            compIndex = hits.first();
+        } else if (hits.isEmpty()) {
+            QJsonArray names;
+            for (const voice::Computer &c : computers)
+                names.append(c.name);
+            done({{"error", QStringLiteral("no computer called %1").arg(spokenComputer)}, {"computers", names}}, {});
+            return;
+        } else {
+            QJsonArray candidates;
+            for (int i : hits)
+                candidates.append(computers[i].name);
+            done({{"error", QStringLiteral("which computer?")}, {"candidates", candidates}}, {});
+            return;
+        }
+    } else {
+        // Default to the focused agent's computer if connected, else the only
+        // connected computer.
+        for (const voice::Agent &a : agents) {
+            if (!a.focused)
+                continue;
+            for (int i = 0; i < computers.size(); ++i)
+                if (computers[i].connected && computers[i].name == a.computer)
+                    compIndex = i;
+            break;
+        }
+        if (compIndex < 0) {
+            QList<int> connected;
+            for (int i = 0; i < computers.size(); ++i)
+                if (computers[i].connected)
+                    connected << i;
+            if (connected.size() == 1) {
+                compIndex = connected.first();
+            } else if (connected.isEmpty()) {
+                done({{"error", QStringLiteral("no computer is connected")}}, {});
+                return;
+            } else {
+                QJsonArray names;
+                for (int i : connected)
+                    names.append(computers[i].name);
+                done({{"error", QStringLiteral("which computer?")}, {"computers", names}}, {});
+                return;
+            }
+        }
+    }
+
+    const voice::Computer comp = computers[compIndex];
+    if (!comp.connected) {
+        done({{"error", QStringLiteral("%1 can't be reached right now").arg(comp.name)}}, {});
+        return;
+    }
+
+    // Match bare project names against recent folders first, then existing
+    // agents on this computer, so saying "FullDNA" resolves to "~/Projects/FullDNA".
+    QString folder = args.value("folder").toString().trimmed();
+    if (!folder.isEmpty() && !folder.startsWith('~') && !folder.startsWith('/') && !folder.contains('/')) {
+        const QString want = voice::normalize(folder);
+        const auto matchBasename = [&](const QStringList &pool) {
+            QStringList matched;
+            for (const QString &path : pool) {
+                QString base = path;
+                while (base.size() > 1 && base.endsWith('/'))
+                    base.chop(1);
+                const int slash = base.lastIndexOf('/');
+                if (slash >= 0)
+                    base = base.mid(slash + 1);
+                if (!base.isEmpty() && voice::normalize(base) == want)
+                    matched << path;
+            }
+            return matched;
+        };
+        const QStringList recentHits = matchBasename(comp.recent);
+        if (recentHits.size() == 1) {
+            folder = recentHits.first();
+        } else if (recentHits.isEmpty()) {
+            QStringList agentFolders;
+            for (const voice::Agent &a : agents)
+                if (a.computer == comp.name && !a.folder.isEmpty() && !agentFolders.contains(a.folder))
+                    agentFolders << a.folder;
+            const QStringList agentHits = matchBasename(agentFolders);
+            if (agentHits.size() == 1)
+                folder = agentHits.first();
+        }
+    }
+
+    const QString displayName = args.value("name").toString().trimmed();
+    const bool skip = args.value("skip_permissions").toBool();
+    const QString shownFolder = folder.isEmpty() ? QStringLiteral("~") : folder;
+    if (skip && !args.value("confirmed").toBool()) {
+        const QString readback = QStringLiteral("Start %1 in %2 on %3 with permission prompts off?")
+                                     .arg(label, shownFolder, comp.name);
+        done({{"needs_confirmation", true}, {"readback", readback}}, tr("asked to confirm: %1").arg(readback));
+        return;
+    }
+
+    m_agents->create(comp.key, kind, folder, displayName, skip,
+                     [label, shownFolder, comp, done](const QString &error, const QString &createdName) {
+                         if (!error.isEmpty()) {
+                             done({{"error", error}}, {});
+                             return;
+                         }
+                         const QString finalName = createdName.isEmpty() ? label : createdName;
+                         done({{"ok", true},
+                               {"name", finalName},
+                               {"agent", label},
+                               {"folder", shownFolder},
+                               {"computer", comp.name}},
+                              tr("started %1 on %2").arg(finalName, comp.name));
+                     });
 }
 
 void VoiceTools::read(const QJsonObject &args, const Done &done) {

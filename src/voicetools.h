@@ -18,6 +18,13 @@ class Session;
 // iPhone app keeps too.
 namespace voice {
 
+// One computer as the supervisor sees it.
+struct Computer {
+    QString key, name;
+    bool connected = false;
+    QStringList recent;
+};
+
 // One agent as the supervisor sees it.
 struct Agent {
     QString id, name, agent, folder, computer;
@@ -67,6 +74,19 @@ public:
     virtual void focus(const QString &id) = 0;
     // Stops it and takes it off the list.
     virtual void close(const QString &id) = 0;
+    // Computers Crew knows about, with their recent folders.
+    virtual QList<voice::Computer> computers() const { return {}; }
+    // Starts a new agent on a computer.
+    virtual void create(const QString &computerKey, const QString &agent, const QString &folder, const QString &name,
+                        bool skipPermissions,
+                        std::function<void(const QString &error, const QString &createdName)> done) {
+        Q_UNUSED(computerKey)
+        Q_UNUSED(agent)
+        Q_UNUSED(folder)
+        Q_UNUSED(name)
+        Q_UNUSED(skipPermissions)
+        done(QStringLiteral("creating agents isn't available"), {});
+    }
     // The agent that most recently began to need the person, if any still does.
     virtual QString lastAsked() const = 0;
 
@@ -86,6 +106,10 @@ public:
     void press(const QString &id, const QByteArray &keys) override;
     void focus(const QString &id) override;
     void close(const QString &id) override;
+    QList<voice::Computer> computers() const override;
+    void create(const QString &computerKey, const QString &agent, const QString &folder, const QString &name,
+                bool skipPermissions,
+                std::function<void(const QString &error, const QString &createdName)> done) override;
     QString lastAsked() const override;
 
 private:
@@ -121,6 +145,7 @@ private:
     void say(const QJsonObject &args, const Done &done);
     void answer(const QJsonObject &args, const Done &done);
     void close(const QJsonObject &args, const Done &done);
+    void create(const QJsonObject &args, const Done &done);
 
     VoiceAgents *m_agents;
     QString m_actedOn;

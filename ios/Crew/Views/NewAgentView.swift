@@ -9,6 +9,7 @@ struct NewAgentView: View {
     @AppStorage("lastComputer") private var lastComputer = ""
     @State private var computer: String?
     @State private var folder = ""
+    @State private var name = ""
     @State private var skipPermissions = false
     @State private var suggestions: [String] = []
     @State private var error: String?
@@ -52,6 +53,16 @@ struct NewAgentView: View {
                     }
                 }
                 Section {
+                    TextField(defaultNamePlaceholder, text: $name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit(create)
+                } header: {
+                    Text("Name")
+                } footer: {
+                    Text("Optional. Defaults to the folder's name.")
+                }
+                Section {
                     Toggle("Skip permission prompts", isOn: $skipPermissions)
                 } footer: {
                     Text("The agent then acts without asking first.")
@@ -78,6 +89,13 @@ struct NewAgentView: View {
 
     private var host: HostModel? { computer.flatMap { model.host($0) } }
 
+    private var defaultNamePlaceholder: String {
+        var path = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path.isEmpty || path == "~" { return "Optional name" }
+        return path.split(separator: "/").last.map(String.init) ?? "Optional name"
+    }
+
     /// Recent folders while the field is empty; then what it could go on to.
     private func suggest() async {
         guard let host else { return }
@@ -96,7 +114,8 @@ struct NewAgentView: View {
         creating = true
         error = nil
         Task {
-            let result = await host.create(agent: agentKind, directory: folder, skipPermissions: skipPermissions)
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let result = await host.create(agent: agentKind, directory: folder, name: trimmedName, skipPermissions: skipPermissions)
             creating = false
             switch result {
             case .success(let id):
