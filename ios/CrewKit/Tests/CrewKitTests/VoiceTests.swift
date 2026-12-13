@@ -100,6 +100,16 @@ final class GeminiLiveTests: XCTestCase {
         let resumed = GeminiLive.setup(instruction: "", voice: "", vocabulary: [], handle: "h1")["setup"]
         XCTAssertEqual(resumed["sessionResumption"], ["handle": "h1"])
         XCTAssertEqual(resumed["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck")
+        let danish = GeminiLive.setup(instruction: "", voice: "", vocabulary: [], handle: nil, language: "da-DK")["setup"]
+        XCTAssertEqual(danish["generationConfig"]["speechConfig"]["languageCode"], "da-DK")
+        XCTAssertEqual(danish["inputAudioTranscription"]["languageCodes"], ["da-DK"])
+    }
+
+    func testChosenLanguage() {
+        XCTAssertEqual(GeminiLive.language(code: "da-DK").name, "Danish")
+        XCTAssertEqual(GeminiLive.language(code: "en-GB").code, "en-GB")
+        XCTAssertEqual(GeminiLive.language(Locale(identifier: "pt_BR")).code, "pt-BR")
+        XCTAssertTrue(GeminiLive.languages.contains("en-US"))
     }
 
     func testClientMessages() {

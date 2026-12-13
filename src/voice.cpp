@@ -1,5 +1,8 @@
 #include "voice.h"
 
+#include <algorithm>
+#include <utility>
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -31,6 +34,19 @@ qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 
 constexpr int transcriptLimit = 200;
 
+bool validLanguage(const QString &code) {
+    static const QRegularExpression withCountry("^[a-z]{2,3}-[A-Z]{2}$");
+    return withCountry.match(code).hasMatch();
+}
+
+// The ones Gemini Live speaks, and Danish, Crew's other language.
+const char *const spokenLanguages[] = {
+    "ar-EG", "bn-IN", "da-DK", "de-DE", "en-AU", "en-GB", "en-IN", "en-US", "es-ES", "es-US",
+    "fi-FI", "fr-CA", "fr-FR", "gu-IN", "hi-IN", "id-ID", "it-IT", "ja-JP", "kn-IN", "ko-KR",
+    "ml-IN", "mr-IN", "nb-NO", "nl-NL", "pl-PL", "pt-BR", "ru-RU", "sv-SE", "ta-IN", "te-IN",
+    "th-TH", "tr-TR", "uk-UA", "vi-VN", "zh-CN",
+};
+
 } // namespace
 
 Voice::Options Voice::fromEnvironment() {
@@ -55,8 +71,12 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
             m_bargeIn = settings.value("bargeIn").toBool();
             if (const QString name = settings.value("voice").toString(); voices().contains(name))
                 m_options.voiceName = name;
+            if (const QString code = settings.value("language").toString(); validLanguage(code))
+                m_language = code;
         }
     }
+    m_automatic = spokenLanguage(m_options.systemLanguages.isEmpty() ? QLocale::system().uiLanguages()
+                                                                     : m_options.systemLanguages);
     m_announcer.update(m_agents->agents(), now());
     connect(m_agents, &VoiceAgents::changed, this, [this] {
         m_announcer.update(m_agents->agents(), now());
@@ -136,11 +156,107 @@ void Voice::setVoiceName(const QString &name) {
         return;
     // The voice is part of the setup, so it takes a new connection, which
     // picks the conversation up where it was.
-    m_introduce = true;
+    m_introduce = QStringLiteral("[crew] The person just gave you a new voice. Say hello in one short sentence, so "
+                                 "they can hear it. Don't use any tools.");
     m_retry.stop();
     if (m_speaker)
         m_speaker->flush();
     reconnect(true);
+}
+
+void Voice::setLanguage(const QString &code) {
+    if (code == m_language || (!code.isEmpty() && !validLanguage(code)))
+        return;
+    const QString before = speaks();
+    m_language = code;
+    saveSettings();
+    emit languageChanged();
+    if (!m_on || speaks() == before)
+        return;
+    m_introduce = QStringLiteral("[crew] The person just changed the language. Say hello in it in one short "
+                                 "sentence. Don't use any tools.");
+    m_retry.stop();
+    if (m_speaker)
+        m_speaker->flush();
+    reconnect(true);
+}
+
+QString Voice::languageName(const QString &code) {
+    const QLocale locale(code);
+    if (locale.language() == QLocale::C)
+        return code;
+    // Qt calls every English "American English", which says the country
+    // twice, or wrongly.
+    QString language = locale.language() == QLocale::English ? QStringLiteral("English")
+                                                              : QLocale(locale.language()).nativeLanguageName();
+    if (!language.isEmpty())
+        language[0] = language[0].toUpper();
+    return QStringLiteral("%1 (%2)").arg(language, locale.nativeTerritoryName());
+}
+
+QVariantList Voice::languages() const {
+    QStringList codes;
+    for (const char *code : spokenLanguages)
+        codes.append(QString::fromLatin1(code));
+    for (const QString &code : {m_automatic, m_language})
+        if (!code.isEmpty() && !codes.contains(code))
+            codes.append(code);
+    QList<QPair<QString, QString>> named;
+    for (const QString &code : codes)
+        named.append({languageName(code), code});
+    std::sort(named.begin(), named.end(), [](const auto &a, const auto &b) {
+        return QString::localeAwareCompare(a.first, b.first) < 0;
+    });
+    QVariantList list;
+    for (const auto &[name, code] : named)
+        list.append(QVariantMap{{"code", code}, {"name", name}});
+    return list;
+}
+
+QString Voice::keySource() const {
+    if (!m_options.key.isEmpty() || !qEnvironmentVariable("GEMINI_API_KEY").trimmed().isEmpty())
+        return QStringLiteral("environment");
+    return key().isEmpty() ? QString() : QStringLiteral("file");
+}
+
+QString Voice::saveKey(const QString &typed) {
+    const QString key = typed.trimmed();
+    if (key.isEmpty() || key.contains(QRegularExpression("\\s")))
+        return tr("That doesn't look like a key.");
+    if (m_options.keyFile.isEmpty())
+        return tr("There's nowhere to keep it.");
+    // Other settings in the file stay; only the key's line changes.
+    QStringList lines;
+    QFile old(m_options.keyFile);
+    if (old.open(QIODevice::ReadOnly)) {
+        for (const QString &line : QString::fromUtf8(old.readAll()).split('\n')) {
+            const QString bare = line.trimmed().startsWith(QLatin1String("export "))
+                                     ? line.trimmed().mid(7).trimmed() : line.trimmed();
+            if (!bare.startsWith(QLatin1String("GEMINI_API_KEY=")))
+                lines.append(line);
+        }
+        old.close();
+    }
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+        lines.removeLast();
+    lines.append(QStringLiteral("GEMINI_API_KEY=") + key);
+    QDir().mkpath(QFileInfo(m_options.keyFile).path());
+    QSaveFile file(m_options.keyFile);
+    if (!file.open(QIODevice::WriteOnly))
+        return tr("Couldn't write %1.").arg(QDir::toNativeSeparators(m_options.keyFile));
+    file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    file.write((lines.join('\n') + '\n').toUtf8());
+    if (!file.commit())
+        return tr("Couldn't write %1.").arg(QDir::toNativeSeparators(m_options.keyFile));
+    QFile::setPermissions(m_options.keyFile, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    // A conversation that couldn't start for want of one is cleared.
+    if (m_failed && !m_on) {
+        m_failed = false;
+        m_error.clear();
+    }
+    updateState();
+    emit stateChanged();
+    return {};
 }
 
 void Voice::saveSettings() const {
@@ -149,7 +265,10 @@ void Voice::saveSettings() const {
     QDir().mkpath(QFileInfo(m_options.settingsFile).path());
     QSaveFile file(m_options.settingsFile);
     if (file.open(QIODevice::WriteOnly)) {
-        file.write(QJsonDocument(QJsonObject{{"bargeIn", m_bargeIn}, {"voice", m_options.voiceName}}).toJson());
+        QJsonObject settings{{"bargeIn", m_bargeIn}, {"voice", m_options.voiceName}};
+        if (!m_language.isEmpty())
+            settings.insert("language", m_language);
+        file.write(QJsonDocument(settings).toJson());
         file.commit();
     }
 }
@@ -161,7 +280,7 @@ void Voice::start() {
     m_failed = false;
     m_error.clear();
     m_handle.clear();
-    m_introduce = false;
+    m_introduce.clear();
     m_backoff = 1;
     m_announcer.clear();
     if (key().isEmpty()) {
@@ -324,9 +443,8 @@ void Voice::closed() {
 }
 
 QString Voice::spokenLanguage(const QStringList &languages) {
-    static const QRegularExpression withCountry("^[a-z]{2,3}-[A-Z]{2}$");
     for (const QString &language : languages)
-        if (withCountry.match(language).hasMatch())
+        if (validLanguage(language))
             return language;
     return QStringLiteral("en-US");
 }
@@ -342,7 +460,7 @@ void Voice::sendSetup() {
         resumption.insert("handle", m_handle);
     // Say the language outright: left to guess from a quiet microphone,
     // Gemini has answered in Korean.
-    const QString language = spokenLanguage(QLocale::system().uiLanguages());
+    const QString language = speaks();
     const QString speak = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
                               .arg(QLocale::languageToString(QLocale(language).language()), language);
     const QJsonObject setup{
@@ -392,11 +510,8 @@ void Voice::received(const QByteArray &data) {
         m_backoff = 1;
         m_error.clear();
         ++m_connections;
-        if (m_introduce) {
-            m_introduce = false;
-            tell(QStringLiteral("[crew] The person just gave you a new voice. Say hello in one short sentence, so they "
-                                "can hear it. Don't use any tools."));
-        }
+        if (!m_introduce.isEmpty())
+            tell(std::exchange(m_introduce, QString()));
     }
     if (const QJsonObject update = message.value("sessionResumptionUpdate").toObject();
         update.value("resumable").toBool() && !update.value("newHandle").toString().isEmpty())

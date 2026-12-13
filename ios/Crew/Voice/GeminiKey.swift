@@ -58,4 +58,12 @@ enum VoiceSettings {
         get { UserDefaults.standard.string(forKey: voiceKey) ?? "Puck" }
         set { UserDefaults.standard.set(newValue, forKey: voiceKey) }
     }
+
+    private static let languageKey = "voiceLanguage"
+
+    /// What it speaks and listens for: empty follows the phone's language.
+    static var language: String {
+        get { UserDefaults.standard.string(forKey: languageKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: languageKey) }
+    }
 }

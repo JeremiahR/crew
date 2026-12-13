@@ -1708,11 +1708,28 @@ private slots:
         gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
         QTRY_COMPARE(voice.state(), QString("listening"));
 
+        // Another language: spoken and heard, in the same conversation.
+        voice.setLanguage("da-DK");
+        QTRY_COMPARE(gemini.connections, 4);
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QJsonObject relanguaged = gemini.received.takeFirst().value("setup").toObject();
+        QCOMPARE(relanguaged.value("generationConfig").toObject().value("speechConfig").toObject()
+                     .value("languageCode").toString(), QString("da-DK"));
+        QCOMPARE(relanguaged.value("inputAudioTranscription").toObject().value("languageCodes").toArray().at(0).toString(),
+                 QString("da-DK"));
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QVERIFY(gemini.received.takeFirst().value("clientContent").toObject().value("turns").toArray().at(0).toObject()
+                    .value("parts").toArray().at(0).toObject().value("text").toString().contains("language"));
+        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Hej."}}}}}});
+        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
         // A dropped connection: back in a second.
         gemini.drop();
         QTRY_COMPARE(voice.state(), QString("connecting"));
         QVERIFY(!voice.error().isEmpty());
-        QTRY_COMPARE_WITH_TIMEOUT(gemini.connections, 4, 4000);
+        QTRY_COMPARE_WITH_TIMEOUT(gemini.connections, 5, 4000);
         QTRY_COMPARE(gemini.received.size(), 1);
         gemini.received.clear();
         gemini.send({{"setupComplete", QJsonObject()}});
@@ -1724,7 +1741,7 @@ private slots:
 
         // Turned down before it starts, as a bad key is: an error, not a retry.
         voice.start();
-        QTRY_COMPARE(gemini.connections, 5);
+        QTRY_COMPARE(gemini.connections, 6);
         gemini.refuse("API key not valid. Please pass a valid API key.");
         QTRY_COMPARE(voice.state(), QString("error"));
         QVERIFY(voice.error().contains("API key not valid"));
@@ -1756,10 +1773,33 @@ private slots:
             QCOMPARE(voice.voiceName(), QString("Charon"));
             QVERIFY(voice.bargeIn());
         }
-        // A voice there isn't leaves the usual one.
-        QVERIFY(write(options.settingsFile, R"({"bargeIn": true, "voice": "Nobody"})"));
+        // The language: the computer's until another is chosen.
+        options.systemLanguages = {"en-Latn-GB", "en-GB", "en"};
+        {
+            Voice voice(&agents, options);
+            QCOMPARE(voice.automaticLanguage(), QString("en-GB"));
+            QCOMPARE(voice.speaks(), QString("en-GB"));
+            voice.setLanguage("klingon");
+            QVERIFY(voice.language().isEmpty());
+            voice.setLanguage("pt-BR");
+            QCOMPARE(voice.speaks(), QString("pt-BR"));
+        }
+        {
+            Voice voice(&agents, options);
+            QCOMPARE(voice.language(), QString("pt-BR"));
+            QCOMPARE(Voice::languageName("pt-BR"), QString("Português (Brasil)"));
+            QCOMPARE(Voice::languageName("en-GB"), QString("English (United Kingdom)"));
+            bool listed = false;
+            for (const QVariant &entry : voice.languages())
+                listed = listed || entry.toMap().value("code") == "en-GB";
+            QVERIFY(listed);
+            voice.setLanguage({});
+        }
+        // A voice or language there isn't leaves the usual one.
+        QVERIFY(write(options.settingsFile, R"({"bargeIn": true, "voice": "Nobody", "language": "x"})"));
         Voice voice(&agents, options);
         QCOMPARE(voice.voiceName(), QString("Puck"));
+        QVERIFY(voice.language().isEmpty());
         QVERIFY(voice.bargeIn());
     }
 
@@ -2114,6 +2154,71 @@ private slots:
         QTRY_VERIFY(!voiceMenu->property("visible").toBool());
         QCOMPARE(voice.voiceName(), QString("Charon"));
         QVERIFY(voiceName->property("label").toString().startsWith("Charon"));
+
+        // Settings: Ctrl+, (Cmd+, on macOS, which Qt calls Ctrl too).
+        auto *settings = item(window->contentItem(), "settings");
+        QVERIFY(settings && !settings->isVisible());
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settings->isVisible());
+        const auto click = [&](const char *name) {
+            auto *target = item(window->contentItem(), name);
+            QVERIFY2(target && target->isVisible(), name);
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
+        };
+        click("voice:Kore");
+        QCOMPARE(voice.voiceName(), QString("Kore"));
+        click("bargeInOn");
+        QVERIFY(voice.bargeIn());
+        click("bargeInOff");
+        QVERIFY(!voice.bargeIn());
+        // A language from the menu, then back to the computer's.
+        QObject *languageMenu = window->findChild<QObject *>("languageMenu");
+        QVERIFY(languageMenu);
+        QCOMPARE(languageMenu->property("count").toInt(), int(voice.languages().size()) + 1);
+        const auto pickLanguage = [&](const QString &code) {
+            click("languageButton");
+            QTRY_VERIFY(languageMenu->property("opened").toBool());
+            QQuickItem *choice = nullptr;
+            for (int i = 0; i < languageMenu->property("count").toInt() && !choice; ++i) {
+                QQuickItem *at = nullptr;
+                QMetaObject::invokeMethod(languageMenu, "itemAt", Q_RETURN_ARG(QQuickItem *, at), Q_ARG(int, i));
+                if (at && at->objectName() == "language:" + code)
+                    choice = at;
+            }
+            QVERIFY(choice);
+            QMetaObject::invokeMethod(languageMenu, "dismiss");
+            QMetaObject::invokeMethod(choice, "triggered");
+            QTRY_VERIFY(!languageMenu->property("visible").toBool());
+        };
+        pickLanguage("da-DK");
+        QCOMPARE(voice.language(), QString("da-DK"));
+        QCOMPARE(voice.speaks(), QString("da-DK"));
+        QVERIFY(item(window->contentItem(), "languageButton")->property("label").toString().startsWith("Dansk (Danmark)"));
+        pickLanguage("");
+        QVERIFY(voice.language().isEmpty());
+        QCOMPARE(voice.speaks(), voice.automaticLanguage());
+        // A key pasted in is kept for the person alone, and clears the error
+        // that asked for one.
+        QCOMPARE(voice.keySource(), QString());
+        click("keyField");
+        for (const char c : QByteArray("test-key-123"))
+            QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(voice.keySource(), QString("file"));
+        QVERIFY(voice.hasKey());
+        QCOMPARE(voice.state(), QString("off"));
+        QFile keyFile(voiceOptions.keyFile);
+        QVERIFY(keyFile.open(QIODevice::ReadOnly));
+        QCOMPARE(keyFile.readAll(), QByteArray("GEMINI_API_KEY=test-key-123\n"));
+        QCOMPARE(keyFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+        const int size = backend.fontSize();
+        click("larger");
+        QCOMPARE(backend.fontSize(), size + 1);
+        click("smaller");
+        QCOMPARE(backend.fontSize(), size);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settings->isVisible());
         if (!savedKey.isEmpty())
             qputenv("GEMINI_API_KEY", savedKey);
 

@@ -217,6 +217,7 @@ struct VoiceSettingsView: View {
     @State private var replacing = false
     @State private var saveFailed = false
     @State private var voiceName = VoiceSettings.voice
+    @State private var language = VoiceSettings.language
     @FocusState private var keyFocused: Bool
 
     var body: some View {
@@ -256,8 +257,13 @@ struct VoiceSettingsView: View {
                         ForEach(GeminiLive.voices, id: \.self) { Text($0).tag($0) }
                     }
                     .onChange(of: voiceName) { _, name in VoiceSettings.voice = name }
+                    Picker("Language", selection: $language) {
+                        Text("Automatic: \(Self.name(GeminiLive.language().code))").tag("")
+                        ForEach(Self.languages, id: \.self) { Text(Self.name($0)).tag($0) }
+                    }
+                    .onChange(of: language) { _, code in VoiceSettings.language = code }
                 } footer: {
-                    Text("A new voice is used the next time you start talking.")
+                    Text("It speaks the language, with its accent, and listens for it. Automatic follows the phone's. Changes take effect the next time you start talking.")
                 }
 
                 Section("How it works") {
@@ -271,6 +277,13 @@ struct VoiceSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { if !voice.hasKey { keyFocused = true } }
     }
+
+    /// "English (United Kingdom)", in the phone's language.
+    private static func name(_ code: String) -> String {
+        Locale.current.localizedString(forIdentifier: code.replacingOccurrences(of: "-", with: "_")) ?? code
+    }
+
+    private static let languages = GeminiLive.languages.sorted { name($0).localizedCompare(name($1)) == .orderedAscending }
 
     private func save() {
         guard !GeminiKey.clean(key).isEmpty else { return }

@@ -53,12 +53,15 @@ public final class VoiceSession {
         public var prompt: String
         /// The tools, from SPEC.md; nil for the copy built in.
         public var declarations: JSON?
+        /// BCP-47, such as "en-GB"; nil follows the device's.
+        public var language: String?
 
-        public init(apiKey: String, voice: String, prompt: String, declarations: JSON? = nil) {
+        public init(apiKey: String, voice: String, prompt: String, declarations: JSON? = nil, language: String? = nil) {
             self.apiKey = apiKey
             self.voice = voice
             self.prompt = prompt
             self.declarations = declarations
+            self.language = language
         }
     }
 
@@ -181,7 +184,7 @@ public final class VoiceSession {
             onMessage: { [weak self] data in self?.onQueue { $0.received(data, generation: current) } },
             onClose: { [weak self] code, reason in self?.onQueue { $0.closed(code: code, reason: reason, generation: current) } })
         usedHandle = handle != nil
-        let language = GeminiLive.language()
+        let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
         let instruction = configuration.prompt + "\n\n" + tools.roster()
             + "\n\nAlways speak \(language.name) (\(language.code)), and expect the person to speak it too."
         send(GeminiLive.setup(instruction: instruction, voice: configuration.voice,

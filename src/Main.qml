@@ -76,6 +76,7 @@ ApplicationWindow {
     // quitting sends to the window is let through.
     property bool leaving: false
     readonly property bool overlayOpen: helpVisible || newDialog.visible || confirmClose || commandPalette.visible
+                                         || settingsSheet.visible
 
     // A shortcut as this computer writes it: on macOS, Cmd stands where Ctrl
     // does on Linux, written as the Mac does.
@@ -91,6 +92,8 @@ ApplicationWindow {
         if (!overlayOpen && sidebar.renaming < 0)
             terminal.forceActiveFocus()
     }
+
+    function openSettings() { settingsSheet.open() }
 
     function newSession(agent) { newDialog.open(agent || backend.lastAgent) }
 
@@ -122,6 +125,7 @@ ApplicationWindow {
     function dismiss() {
         if (commandPalette.visible) commandPalette.back()
         else if (helpVisible) helpVisible = false
+        else if (settingsSheet.visible) settingsSheet.visible = false
         else if (newDialog.visible) newDialog.close()
         else if (confirmClose) confirmClose = false
         focusTerminal()
@@ -166,6 +170,12 @@ ApplicationWindow {
         sequence: win.paletteKeys
         enabled: !win.overlayOpen || commandPalette.visible
         onActivated: commandPalette.visible ? commandPalette.close() : commandPalette.open()
+    }
+    // Cmd+, on macOS, as every Mac app has it.
+    Shortcut {
+        sequence: "Ctrl+,"
+        enabled: !win.overlayOpen || settingsSheet.visible
+        onActivated: settingsSheet.visible ? win.dismiss() : win.openSettings()
     }
     Shortcut { sequence: "F1"; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Ctrl+?"; onActivated: win.helpVisible = !win.helpVisible }
@@ -428,6 +438,12 @@ ApplicationWindow {
         HelpOverlay {
             anchors.fill: parent
             visible: win.helpVisible
+        }
+
+        Settings {
+            id: settingsSheet
+            anchors.fill: parent
+            visible: false
         }
 
         NewSession {

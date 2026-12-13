@@ -22,6 +22,7 @@ Rectangle {
         [qsTr("Larger or smaller text"), "Ctrl+= / Ctrl+-"],
         [qsTr("Show or hide the sidebar"), "Ctrl+\\"],
         [qsTr("Talk to your agents"), "Ctrl+Shift+Space"],
+        [qsTr("Settings"), "Ctrl+,"],
         [qsTr("This sheet"), "F1"],
         [qsTr("Quit"), "Ctrl+Q"],
     ]

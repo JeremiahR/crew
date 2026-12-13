@@ -154,6 +154,7 @@ Every key not listed here goes to the agent.
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Larger, smaller, or default text |
 | `Ctrl+\` | Show or hide the sidebar |
 | `Ctrl+Shift+Space` | Talk to your agents (voice on or off) |
+| `Ctrl+,` | Settings (`⌘,` on macOS) |
 | `F1` | Every shortcut |
 | `Ctrl+Q` | Quit (the agents keep running) |
 
@@ -171,8 +172,9 @@ anything that deletes, overwrites, force-pushes or publishes, it reads it
 back and waits for a yes.
 
 It's a Gemini Live conversation, with your own key (get one at
-aistudio.google.com/apikey), so what you say goes to Google. Put the key in
-`~/.config/crew/gemini.env`:
+aistudio.google.com/apikey), so what you say goes to Google. Paste it in
+Settings (`Ctrl+,`, `⌘,` on a Mac), which keeps it in
+`~/.config/crew/gemini.env`, readable by you alone; or put it there yourself:
 
 ```sh
 GEMINI_API_KEY=your-key
@@ -184,8 +186,11 @@ Qt doesn't cancel echo, so on speakers Crew stops listening while the
 supervisor talks, or it would hear itself. With headphones, turn on
 Headphones in the panel and you can talk over it to interrupt.
 
-Pick another voice under Speaks as in the panel. In a conversation, it goes
-on in the new voice, which says hello.
+Settings also picks the voice (or Speaks as, in the panel) and the language
+and accent it speaks and listens for. That's the computer's first language
+until you choose another: English (United Kingdom), say, or Dansk. In a
+conversation, a new voice or language takes at once and says hello. The
+iPhone app has the same choices in its voice settings.
 
 `CREW_VOICE_INPUT=/path/to/file.wav` plays a recording in place of the
 microphone, and `QT_LOGGING_RULES=crew.voice.debug=true` logs the

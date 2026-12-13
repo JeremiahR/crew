@@ -103,7 +103,8 @@ final class VoiceModel {
             }
             // Keep connections to the computers while talking, even locked.
             app.connectAll()
-            session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations))
+            session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations,
+                                language: VoiceSettings.language.isEmpty ? nil : VoiceSettings.language))
             ticker?.invalidate()
             ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {

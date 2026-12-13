@@ -35,6 +35,14 @@ class Voice : public QObject {
     // The voice the supervisor speaks with, and the ones to choose from.
     Q_PROPERTY(QString voiceName READ voiceName WRITE setVoiceName NOTIFY voiceNameChanged)
     Q_PROPERTY(QStringList voices READ voices CONSTANT)
+    // The language it speaks and hears, as BCP-47: empty follows the
+    // computer's, which is automaticLanguage. languages: [{code, name}].
+    Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY languageChanged)
+    Q_PROPERTY(QString automaticLanguage READ automaticLanguage CONSTANT)
+    Q_PROPERTY(QString speaks READ speaks NOTIFY languageChanged)
+    Q_PROPERTY(QVariantList languages READ languages CONSTANT)
+    // Where the key comes from: environment, file, or nowhere yet (empty).
+    Q_PROPERTY(QString keySource READ keySource NOTIFY stateChanged)
     // What was said, by whom, and what was done: [{who: you|crew|action|note, text}].
     Q_PROPERTY(QVariantList transcript READ transcript NOTIFY transcriptChanged)
 
@@ -51,8 +59,11 @@ public:
         bool audio = true;
         // A WAV to hear in place of the microphone.
         QString inputFile;
-        // Where barge-in and the voice are remembered; nowhere when empty.
+        // Where barge-in, the voice and the language are remembered; nowhere
+        // when empty.
         QString settingsFile;
+        // The computer's languages, best first: the system's when empty.
+        QStringList systemLanguages;
     };
     // As the app runs it: the real endpoint, the key where SPEC.md puts it,
     // CREW_VOICE_INPUT and CREW_VOICE_URL.
@@ -78,6 +89,19 @@ public:
     // What to speak, as BCP-47, from the computer's languages, best first.
     // Not from its region: American English in the UK is still American.
     static QString spokenLanguage(const QStringList &languages);
+    QString language() const { return m_language; }
+    // In a conversation, it goes on in the new language.
+    void setLanguage(const QString &code);
+    QString automaticLanguage() const { return m_automatic; }
+    // What it speaks now.
+    QString speaks() const { return m_language.isEmpty() ? m_automatic : m_language; }
+    QVariantList languages() const;
+    // A language as people say it, in itself: "English (United States)".
+    Q_INVOKABLE static QString languageName(const QString &code);
+    QString keySource() const;
+    // Keeps the key in the key file, readable by the person only. An error,
+    // or empty when it's saved.
+    Q_INVOKABLE QString saveKey(const QString &key);
     QVariantList transcript() const { return m_transcript; }
 
     Q_INVOKABLE void start();
@@ -97,6 +121,7 @@ signals:
     void mutedChanged();
     void bargeInChanged();
     void voiceNameChanged();
+    void languageChanged();
     void transcriptChanged();
 
 private:
@@ -130,8 +155,10 @@ private:
     QString m_state = QStringLiteral("off"), m_error;
     bool m_on = false, m_ready = false, m_failed = false;
     bool m_muted = false, m_bargeIn = false;
-    // The voice changed: let it be heard once connected.
-    bool m_introduce = false;
+    // The voice or language changed: what to tell it once connected, so
+    // it's heard.
+    QString m_introduce;
+    QString m_language, m_automatic;
     QString m_handle;
     int m_backoff = 1, m_connections = 0;
     QTimer m_retry, m_tick;

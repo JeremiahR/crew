@@ -65,9 +65,23 @@ public enum GeminiLive {
     public static func language(_ locale: Locale = .current) -> (code: String, name: String) {
         guard let language = locale.language.languageCode?.identifier,
               let region = locale.region?.identifier else { return ("en-US", "English") }
-        let name = Locale(identifier: "en").localizedString(forLanguageCode: language) ?? "English"
-        return ("\(language)-\(region)", name)
+        return Self.language(code: "\(language)-\(region)")
     }
+
+    /// A chosen language, such as "da-DK", with its name in English.
+    public static func language(code: String) -> (code: String, name: String) {
+        let language = String(code.prefix { $0 != "-" })
+        return (code, Locale(identifier: "en").localizedString(forLanguageCode: language) ?? "English")
+    }
+
+    /// The languages to choose from, as the desktop offers them: the ones
+    /// Gemini Live speaks, and Danish.
+    public static let languages = [
+        "ar-EG", "bn-IN", "da-DK", "de-DE", "en-AU", "en-GB", "en-IN", "en-US", "es-ES", "es-US",
+        "fi-FI", "fr-CA", "fr-FR", "gu-IN", "hi-IN", "id-ID", "it-IT", "ja-JP", "kn-IN", "ko-KR",
+        "ml-IN", "mr-IN", "nb-NO", "nl-NL", "pl-PL", "pt-BR", "ru-RU", "sv-SE", "ta-IN", "te-IN",
+        "th-TH", "tr-TR", "uk-UA", "vi-VN", "zh-CN",
+    ]
 
     /// 16 kHz mono s16le PCM from the microphone.
     public static func audio(_ pcm: Data) -> JSON {
