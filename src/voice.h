@@ -41,6 +41,8 @@ class Voice : public QObject {
     Q_PROPERTY(QString automaticLanguage READ automaticLanguage CONSTANT)
     Q_PROPERTY(QString speaks READ speaks NOTIFY languageChanged)
     Q_PROPERTY(QVariantList languages READ languages CONSTANT)
+    // The voice whose sample is being fetched or played; empty when none.
+    Q_PROPERTY(QString previewing READ previewing NOTIFY previewingChanged)
     // Where the key comes from: environment, file, or nowhere yet (empty).
     Q_PROPERTY(QString keySource READ keySource NOTIFY stateChanged)
     // What was said, by whom, and what was done: [{who: you|crew|action|note, text}].
@@ -64,6 +66,8 @@ public:
         QString settingsFile;
         // The computer's languages, best first: the system's when empty.
         QStringList systemLanguages;
+        // Where voice samples are kept, once fetched; nowhere when empty.
+        QString cacheFolder;
     };
     // As the app runs it: the real endpoint, the key where SPEC.md puts it,
     // CREW_VOICE_INPUT and CREW_VOICE_URL.
@@ -102,6 +106,13 @@ public:
     // Keeps the key in the key file, readable by the person only. An error,
     // or empty when it's saved.
     Q_INVOKABLE QString saveKey(const QString &key);
+    // Says a sentence in `name`, the language it speaks, so it can be heard
+    // before a conversation: from Gemini the first time, kept after. In a
+    // conversation, the voice says hello itself instead.
+    Q_INVOKABLE void preview(const QString &name);
+    QString previewing() const { return m_previewing; }
+    // The sound of the last sample, as it came.
+    QByteArray previewAudio() const { return m_previewAudio; }
     QVariantList transcript() const { return m_transcript; }
 
     Q_INVOKABLE void start();
@@ -122,10 +133,14 @@ signals:
     void bargeInChanged();
     void voiceNameChanged();
     void languageChanged();
+    void previewingChanged();
     void transcriptChanged();
 
 private:
     QString key() const;
+    void stopPreview();
+    void setPreviewing(const QString &name);
+    QString previewFile(const QString &name) const;
     void saveSettings() const;
     void connectNow();
     void reconnect(bool now);
@@ -159,6 +174,12 @@ private:
     // it's heard.
     QString m_introduce;
     QString m_language, m_automatic;
+    // The sample: its own short connection, and what's come of it.
+    QPointer<QWebSocket> m_preview;
+    QString m_previewing;
+    QByteArray m_previewAudio;
+    QHash<QString, QByteArray> m_samples;
+    QTimer m_previewTimeout;
     QString m_handle;
     int m_backoff = 1, m_connections = 0;
     QTimer m_retry, m_tick;

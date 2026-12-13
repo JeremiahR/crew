@@ -149,13 +149,16 @@ Rectangle {
                         delegate: FlatButton {
                             required property string modelData
                             objectName: "voice:" + modelData
-                            label: modelData
+                            label: voice.previewing === modelData ? "♪ " + modelData : modelData
                             checked: voice.voiceName === modelData
-                            onClicked: voice.voiceName = modelData
+                            // Choosing one plays its sample; the chosen one
+                            // plays it again.
+                            onClicked: voice.voiceName === modelData ? voice.preview(modelData)
+                                                                     : voice.voiceName = modelData
                         }
                     }
                 }
-                Hint { text: qsTr("In a conversation, the new voice says hello so you can hear it.") }
+                Hint { text: qsTr("Choosing one plays a sample. In a conversation, the new voice says hello instead.") }
 
                 FieldLabel { text: qsTr("Language and accent") }
                 FlatButton {

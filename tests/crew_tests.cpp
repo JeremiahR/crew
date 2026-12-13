@@ -1837,6 +1837,51 @@ private slots:
         QVERIFY(!voice.on());
     }
 
+    void voicePlaysASampleOfAVoice() {
+        FakeGemini gemini;
+        FakeAgents agents;
+        QTemporaryDir dir;
+        Voice::Options options;
+        options.url = gemini.url();
+        options.key = "test-key";
+        options.audio = false;
+        options.cacheFolder = dir.path() + "/voices";
+        options.systemLanguages = {"en-GB"};
+        Voice voice(&agents, options);
+
+        // Choosing a voice asks for a sample in it, in its language.
+        voice.setVoiceName("Kore");
+        QCOMPARE(voice.previewing(), QString("Kore"));
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
+        const QJsonObject speech = setup.value("generationConfig").toObject().value("speechConfig").toObject();
+        QCOMPARE(speech.value("voiceConfig").toObject().value("prebuiltVoiceConfig").toObject()
+                     .value("voiceName").toString(), QString("Kore"));
+        QCOMPARE(speech.value("languageCode").toString(), QString("en-GB"));
+        QVERIFY(!setup.contains("tools"));
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QVERIFY(gemini.received.takeFirst().contains("clientContent"));
+        const QByteArray pcm(4800, '\x01');
+        gemini.send({{"serverContent",
+                      QJsonObject{{"modelTurn",
+                                   QJsonObject{{"parts", QJsonArray{QJsonObject{
+                                                             {"inlineData", QJsonObject{{"mimeType", "audio/pcm;rate=24000"},
+                                                                                        {"data", QString::fromLatin1(pcm.toBase64())}}}}}}}}}}});
+        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
+        QTRY_VERIFY(voice.previewing().isEmpty());
+        QCOMPARE(voice.previewAudio(), pcm);
+        QVERIFY(QFile::exists(dir.path() + "/voices/Kore-en-GB.pcm"));
+
+        // Kept: the next time, Gemini isn't asked again.
+        const int connections = gemini.connections;
+        Voice again(&agents, options);
+        again.preview("Kore");
+        QCOMPARE(again.previewAudio(), pcm);
+        QTest::qWait(200);
+        QCOMPARE(gemini.connections, connections);
+    }
+
     void voiceSpeaksTheLanguageNotTheRegion() {
         // As Qt gives them on a Mac in American English, with its region the UK.
         QCOMPARE(Voice::spokenLanguage({"en-Latn-US", "en-US", "en-Latn", "en", "en-Latn-GB", "en-GB"}), QString("en-US"));

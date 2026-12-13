@@ -58,6 +58,7 @@ Voice::Options Voice::fromEnvironment() {
     const QString folder = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/crew";
     options.keyFile = folder + "/gemini.env";
     options.settingsFile = folder + "/voice.json";
+    options.cacheFolder = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/crew/voices";
     options.inputFile = qEnvironmentVariable("CREW_VOICE_INPUT");
     return options;
 }
@@ -84,6 +85,11 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
             m_announcer.clear();
     });
     connect(&m_tools, &VoiceTools::acted, this, [this](const QString &id) { m_announcer.acted(id, now()); });
+
+    // A sample that never comes stops waiting.
+    m_previewTimeout.setSingleShot(true);
+    m_previewTimeout.setInterval(15000);
+    connect(&m_previewTimeout, &QTimer::timeout, this, &Voice::stopPreview);
 
     m_retry.setSingleShot(true);
     connect(&m_retry, &QTimer::timeout, this, &Voice::connectNow);
@@ -152,8 +158,10 @@ void Voice::setVoiceName(const QString &name) {
     m_options.voiceName = name;
     saveSettings();
     emit voiceNameChanged();
-    if (!m_on)
+    if (!m_on) {
+        preview(name);
         return;
+    }
     // The voice is part of the setup, so it takes a new connection, which
     // picks the conversation up where it was.
     m_introduce = QStringLiteral("[crew] The person just gave you a new voice. Say hello in one short sentence, so "
@@ -259,6 +267,135 @@ QString Voice::saveKey(const QString &typed) {
     return {};
 }
 
+QString Voice::previewFile(const QString &name) const {
+    if (m_options.cacheFolder.isEmpty())
+        return {};
+    return m_options.cacheFolder + "/" + name + "-" + speaks() + ".pcm";
+}
+
+void Voice::setPreviewing(const QString &name) {
+    if (name == m_previewing)
+        return;
+    m_previewing = name;
+    emit previewingChanged();
+}
+
+void Voice::stopPreview() {
+    m_previewTimeout.stop();
+    if (m_preview) {
+        m_preview->disconnect(this);
+        m_preview->abort();
+        m_preview->deleteLater();
+    }
+    m_preview = nullptr;
+    if (!m_speaker || !m_speaker->playing())
+        setPreviewing({});
+}
+
+void Voice::preview(const QString &name) {
+    if (m_on || !voices().contains(name))
+        return;
+    stopPreview();
+    if (m_speaker)
+        m_speaker->flush();
+    if (m_options.audio && !m_speaker) {
+        m_speaker = new Speaker(this);
+        connect(m_speaker, &Speaker::playingChanged, this, [this] {
+            if (!m_on && !m_speaker->playing() && !m_preview)
+                setPreviewing({});
+            updateState();
+        });
+    }
+    const QString sampleKey = name + "-" + speaks();
+    QByteArray sample = m_samples.value(sampleKey);
+    if (sample.isEmpty()) {
+        QFile file(previewFile(name));
+        if (!file.fileName().isEmpty() && file.open(QIODevice::ReadOnly))
+            sample = file.readAll();
+    }
+    if (!sample.isEmpty()) {
+        m_samples.insert(sampleKey, sample);
+        m_previewAudio = sample;
+        if (m_speaker) {
+            setPreviewing(name);
+            m_speaker->play(sample);
+        }
+        return;
+    }
+    if (key().isEmpty())
+        return;
+
+    setPreviewing(name);
+    m_previewAudio.clear();
+    auto *socket = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
+    m_preview = socket;
+    const QString language = speaks();
+    connect(socket, &QWebSocket::connected, this, [this, socket, name, language] {
+        const QString instruction =
+            QStringLiteral("You give a short sample of your voice. When asked, say one friendly sentence of about "
+                           "fifteen words introducing yourself as %1, the voice that will tell the person what their "
+                           "coding agents are doing. Say nothing else. Speak %2 (%3).")
+                .arg(name, QLocale::languageToString(QLocale(language).language()), language);
+        const QJsonObject setup{
+            {"model", m_options.model},
+            {"generationConfig",
+             QJsonObject{{"responseModalities", QJsonArray{"AUDIO"}},
+                         {"speechConfig",
+                          QJsonObject{{"languageCode", language},
+                                      {"voiceConfig",
+                                       QJsonObject{{"prebuiltVoiceConfig", QJsonObject{{"voiceName", name}}}}}}}}},
+            {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", instruction}}}}}},
+        };
+        socket->sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{{"setup", setup}}).toJson(QJsonDocument::Compact)));
+    });
+    const auto received = [this, socket, sampleKey, name](const QByteArray &data) {
+        const QJsonObject message = QJsonDocument::fromJson(data).object();
+        if (message.contains("setupComplete")) {
+            const QJsonObject turn{{"turns", QJsonArray{QJsonObject{
+                                                 {"role", "user"},
+                                                 {"parts", QJsonArray{QJsonObject{{"text", "Introduce yourself."}}}}}}},
+                                   {"turnComplete", true}};
+            socket->sendTextMessage(
+                QString::fromUtf8(QJsonDocument(QJsonObject{{"clientContent", turn}}).toJson(QJsonDocument::Compact)));
+            return;
+        }
+        const QJsonObject content = message.value("serverContent").toObject();
+        for (const QJsonValue &part : content.value("modelTurn").toObject().value("parts").toArray()) {
+            const QJsonObject inline_ = part.toObject().value("inlineData").toObject();
+            if (!inline_.value("mimeType").toString().startsWith(QLatin1String("audio/pcm")))
+                continue;
+            const QByteArray pcm = QByteArray::fromBase64(inline_.value("data").toString().toLatin1());
+            m_previewAudio += pcm;
+            if (m_speaker)
+                m_speaker->play(pcm);
+        }
+        if (content.value("turnComplete").toBool()) {
+            if (!m_previewAudio.isEmpty()) {
+                m_samples.insert(sampleKey, m_previewAudio);
+                if (const QString path = previewFile(name); !path.isEmpty()) {
+                    QDir().mkpath(QFileInfo(path).path());
+                    QSaveFile file(path);
+                    if (file.open(QIODevice::WriteOnly)) {
+                        file.write(m_previewAudio);
+                        file.commit();
+                    }
+                }
+            }
+            stopPreview();
+        }
+    };
+    connect(socket, &QWebSocket::textMessageReceived, this, [received](const QString &text) { received(text.toUtf8()); });
+    connect(socket, &QWebSocket::binaryMessageReceived, this, received);
+    connect(socket, &QWebSocket::disconnected, this, [this, socket] {
+        if (m_preview == socket)
+            stopPreview();
+    });
+    QNetworkRequest request(m_options.url);
+    request.setRawHeader("x-goog-api-key", key().toUtf8());
+    socket->open(request);
+    m_previewTimeout.start();
+}
+
 void Voice::saveSettings() const {
     if (m_options.settingsFile.isEmpty())
         return;
@@ -280,6 +417,11 @@ void Voice::start() {
     m_failed = false;
     m_error.clear();
     m_handle.clear();
+    // A sample stops for the conversation.
+    stopPreview();
+    if (m_speaker)
+        m_speaker->flush();
+    setPreviewing({});
     m_introduce.clear();
     m_backoff = 1;
     m_announcer.clear();
