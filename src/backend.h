@@ -66,6 +66,8 @@ public:
     Q_INVOKABLE QObject *host(const QString &key) const;
     // The command that reaches crewd on another computer.
     static QStringList sshCommand(const QString &destination);
+    // What sshCommand runs there, in the person's login shell.
+    static QString remoteCommand();
     // ssh to it, for a command of the caller's.
     static QStringList ssh(const QString &destination);
 

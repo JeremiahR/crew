@@ -1053,6 +1053,38 @@ private slots:
         qunsetenv("CREW_PROGRAM_CLAUDE");
     }
 
+    void remoteCommandSurvivesABrokenProfile() {
+        // What ssh runs there, run here by the login shell ssh would use, in
+        // a home of its own: a crewd that says what PATH it got.
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath(".local/bin") && QDir(home.path()).mkpath("tools"));
+        QVERIFY(write(home.path() + "/.local/bin/crewd", "#!/bin/sh\necho \"crewd $* PATH=$PATH\"\n"));
+        QFile::setPermissions(home.path() + "/.local/bin/crewd", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const auto run = [&](const QByteArray &profile) {
+            write(home.path() + "/.profile", profile);
+            QProcess shell;
+            QProcessEnvironment environment;
+            environment.insert("HOME", home.path());
+            environment.insert("SHELL", "/bin/sh");
+            environment.insert("PATH", "/usr/bin:/bin");
+            shell.setProcessEnvironment(environment);
+            shell.start("/bin/sh", {"-c", Backend::remoteCommand()});
+            shell.closeWriteChannel();
+            shell.waitForFinished(10000);
+            return QString::fromUtf8(shell.readAllStandardOutput()).trimmed();
+        };
+        // The profile's PATH is used, even when it talks.
+        QString said = run("echo hello from the profile\nPATH=\"$HOME/tools:$PATH\"; export PATH\n");
+        QVERIFY2(said.startsWith("crewd --stdio PATH="), qPrintable(said));
+        QVERIFY2(said.contains(home.path() + "/tools:"), qPrintable(said));
+        QVERIFY2(said.contains(home.path() + "/.local/bin:"), qPrintable(said));
+        QVERIFY2(!said.contains("hello"), qPrintable(said));
+        // One that fails part way, as swiftly's bash-only env.sh does in
+        // dash, still reaches crewd.
+        said = run(". \"$HOME/no-such-file\"\nfoo=${PATH//:/ }\nexit 3\n");
+        QVERIFY2(said.startsWith("crewd --stdio PATH=" + home.path() + "/.local/bin:"), qPrintable(said));
+    }
+
     void hostSaysWhyItCantConnect() {
         Rig rig;
         QTemporaryDir far;

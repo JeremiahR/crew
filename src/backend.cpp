@@ -81,9 +81,20 @@ QStringList Backend::ssh(const QString &destination) {
 }
 
 QStringList Backend::sshCommand(const QString &destination) {
-    // A login shell, so crewd is found where the user's profile puts it,
-    // with ~/.local/bin for a crewd installed there.
-    return ssh(destination) << QStringLiteral("sh -lc 'PATH=\"$HOME/.local/bin:$PATH\" exec crewd --stdio'");
+    return ssh(destination) << remoteCommand();
+}
+
+QString Backend::remoteCommand() {
+    // crewd is found where the person's own login shell ($SHELL, as a
+    // terminal there would be) puts it on PATH, and in ~/.local/bin, where
+    // Crew installs it. The login shell is asked only for PATH, and only as
+    // a hint: a profile that fails, as one written for bash fails in dash,
+    // or prints things, mustn't keep the computer out of reach. The agents
+    // get their environment from crewd, which starts each in a login shell.
+    // This runs in sh whatever the login shell is, fish included.
+    return QStringLiteral(
+        "sh -c 'p=$(\"${SHELL:-sh}\" -lc env </dev/null 2>/dev/null | sed -n \"s/^PATH=//p\" | tail -n 1); "
+        "[ -n \"$p\" ] && PATH=$p; PATH=\"$HOME/.local/bin:$PATH\"; export PATH; exec crewd --stdio'");
 }
 
 Host *Backend::addHostObject(Host *host) {
