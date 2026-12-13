@@ -78,7 +78,7 @@ Column {
                 Text {
                     id: kind
                     anchors.baseline: parent.children[0].baseline
-                    text: header.host ? header.host.key : ""
+                    text: !header.host ? "" : header.host.address.length ? header.host.address : header.host.key
                     color: win.faint
                     font.pixelSize: 11
                     font.family: theme.fixedFamily

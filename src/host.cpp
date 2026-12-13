@@ -18,7 +18,8 @@ constexpr int retryLongest = 30 * 1000;
 } // namespace
 
 Host::Host(const QString &key, const QStringList &command, const QStringList &installCommand, QObject *parent)
-    : QObject(parent), m_key(key), m_command(command), m_installCommand(installCommand) {
+    : QObject(parent), m_key(key), m_local(key == QLatin1String("local")), m_command(command),
+      m_installCommand(installCommand) {
     m_retry.setSingleShot(true);
     connect(&m_retry, &QTimer::timeout, this, &Host::connectTo);
 }
@@ -149,9 +150,35 @@ void Host::installFinished(int exitCode) {
 }
 
 QString Host::name() const {
+    if (!m_displayName.isEmpty())
+        return m_displayName;
     if (!isLocal())
-        return m_key;
+        return !m_address.isEmpty() ? m_address : m_key;
     return m_hostName.isEmpty() ? tr("This computer") : m_hostName;
+}
+
+void Host::setDisplayName(const QString &name) {
+    const QString trimmed = name.trimmed();
+    if (trimmed == m_displayName)
+        return;
+    m_displayName = trimmed;
+    emit nameChanged();
+}
+
+void Host::setAddress(const QString &address) {
+    if (address == m_address)
+        return;
+    m_address = address;
+    emit addressChanged();
+    if (m_displayName.isEmpty())
+        emit nameChanged();
+}
+
+void Host::setDirectoryId(const QString &id) {
+    if (id == m_directoryId)
+        return;
+    m_directoryId = id;
+    emit directoryIdChanged();
 }
 
 QStringList Host::recentDirectories() const {
@@ -356,8 +383,13 @@ void Host::received(const QCborMap &message) {
     if (type == "welcome") {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
+        const QString crewdId = message.value("id").toString();
         m_retryDelay = 500;
         m_missing = false;
+        if (crewdId != m_crewdId) {
+            m_crewdId = crewdId;
+            emit crewdIdChanged();
+        }
         emit nameChanged();
         setStatus(QStringLiteral("connected"));
         for (Session *session : std::as_const(m_sessions))

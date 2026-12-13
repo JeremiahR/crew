@@ -176,7 +176,7 @@ Rectangle {
             { title: qsTr("Usual text size"), words: "font size zoom reset actual", keys: "Ctrl+0",
               run: () => { backend.fontSize = 14 } },
             { title: qsTr("Settings…"), keys: "Ctrl+,",
-              words: "settings preferences options voice language accent speaks interrupt gemini api key text size",
+              words: "settings preferences options voice language accent speaks interrupt gemini api key text size sync hub sign in",
               run: () => win.openSettings() },
             { title: qsTr("Keyboard shortcuts"), words: "help keys shortcuts", keys: "F1",
               run: () => { win.helpVisible = true } },

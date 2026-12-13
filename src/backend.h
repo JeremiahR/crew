@@ -3,11 +3,13 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QStringList>
 #include <QTimer>
 
 #include "host.h"
 #include "session.h"
+#include "sync.h"
 
 // The window's side: every computer's agents in one list down the sidebar,
 // which one is shown, and what the window remembers between runs. The agents
@@ -23,6 +25,11 @@ class Backend : public QObject {
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
     // The computer the last agent was started on.
     Q_PROPERTY(QString lastHost READ lastHost NOTIFY lastHostChanged)
+    // True when synced to an empty hub (version 0) and local computers exist to upload.
+    Q_PROPERTY(bool canMigrate READ canMigrate NOTIFY syncStateChanged)
+    // True when synced and this computer's crewd id isn't in the directory yet.
+    Q_PROPERTY(bool needsSelfAdd READ needsSelfAdd NOTIFY syncStateChanged)
+    Q_PROPERTY(QString localCrewdId READ localCrewdId NOTIFY syncStateChanged)
 
 public:
     // Tests and look mode reach this computer's crewd over its socket;
@@ -41,6 +48,10 @@ public:
     QString lastAgent() const { return m_lastAgent; }
     QList<QObject *> hosts() const;
     QString lastHost() const { return m_lastHost; }
+    SyncClient *sync() const { return m_sync; }
+    bool canMigrate() const { return m_canMigrate; }
+    bool needsSelfAdd() const { return m_needsSelfAdd; }
+    QString localCrewdId() const { return m_localCrewdId; }
 
     // Starts an agent in a folder on a computer, and shows it once it's
     // there. `created` says what's wrong, or nothing when it started.
@@ -63,6 +74,12 @@ public:
     // user@host. Returns what's wrong, or nothing.
     Q_INVOKABLE QString addHost(const QString &destination);
     Q_INVOKABLE void removeHost(const QString &key);
+    Q_INVOKABLE void renameHost(const QString &key, const QString &name);
+    Q_INVOKABLE void moveHost(const QString &key, int to);
+    Q_INVOKABLE QString addThisComputer(const QString &name, const QString &address);
+    Q_INVOKABLE QString migrateLocalHosts();
+    Q_INVOKABLE QString suggestSelfAddress() const;
+    Q_INVOKABLE QString defaultComputerName() const;
     Q_INVOKABLE QObject *host(const QString &key) const;
     // The command that reaches crewd on another computer.
     static QStringList sshCommand(const QString &destination);
@@ -81,6 +98,7 @@ signals:
     void lastAgentChanged();
     void hostsChanged();
     void lastHostChanged();
+    void syncStateChanged();
     void created(const QString &error);
     // An agent has just begun to wait for the user.
     void blocked(QObject *session);
@@ -89,12 +107,26 @@ signals:
 private:
     Host *addHostObject(Host *host);
     Host *hostByKey(const QString &key) const;
+    void connectHostSignals(Host *host);
     void rebuild();
     void load();
     void save();
     void select(Session *session);
+    void reconcileDirectory();
+    void restoreLocalHosts();
+    void updateSyncFlags();
+    void readLocalCrewdIdFromDisk(const QString &stateDirectory);
 
     QString m_stateFile, m_legacyFile;
+    SyncClient *m_sync = nullptr;
+    Host *m_localHost = nullptr;
+    QString m_localCrewdId;
+    bool m_localIdTimedOut = false;
+    QTimer m_localIdFallback;
+    bool m_canMigrate = false;
+    bool m_needsSelfAdd = false;
+    QStringList m_localConfigHosts;
+    QSet<QString> m_justAddedIds;
     QList<Host *> m_hosts;
     QList<Session *> m_sessions;
     int m_current = -1;

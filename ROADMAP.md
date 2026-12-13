@@ -75,8 +75,7 @@ Two rules from the start:
   confirmed first: "Approving rm -rf build on api-server: confirm?" Agents
   that skip permissions get the same care for what they're told to do.
 - **Opt in, with your own key.** Audio goes to whichever service hears
-  it, so voice is off until you turn it on, and the key is yours, or
-  comes from a Crew subscription (4).
+  it, so voice is off until you turn it on, and the key is yours.
 
 The agents' own voice modes still work at your desk, for an agent on the
 computer you're at; Crew doesn't get in their way.
@@ -84,42 +83,17 @@ computer you're at; Crew doesn't get in their way.
 ## 3. Sync across devices
 
 The same computers, agents and state on every window and phone, without
-setting each one up by hand. This needs a small service, the hub. Run it
-yourself, or use ours with a subscription (4); it's the same software
-either way.
+setting each one up by hand. This needs a small service, the hub, which
+you run yourself: a Cloudflare Worker and a D1 database.
 
 - Sign in once; your computers and their order follow you
-- A relay, so a phone reaches a computer that isn't on the internet,
-  without Tailscale (bad for battery), end-to-end encrypted between device
-  and crewd
-- Push notifications, from the agents' status signals
+- Never in the path: the hub carries no terminal traffic, holds nothing
+  from a terminal, and can't connect to one. Devices reach computers
+  directly over ssh, as today, over Tailscale or a public address. No
+  relay, no hole-punching. Plan in [`docs/sync.md`](docs/sync.md).
+- Crew never touches `authorized_keys`: SSH access stays with SSH and
+  Tailscale
+- Wake-up pushes with nothing in them: the phone wakes, asks crewd
+  directly, and writes the notification itself
 - Later, for teams: watch each other's agents, with roles (owner,
   collaborator, viewer), and identity from Tailscale or the hub's sign-in
-
-## 4. Crew accounts: run it yourself, or subscribe
-
-Everything works with your own setup: your own Gemini key, your own hub.
-Or pay a few dollars a month and voice and sync just work, with nothing to
-set up. Crew stays free and MIT; the subscription pays for the services
-and the hosting.
-
-- **Voice without a key.** A small Crew account service checks that you
-  subscribe and gives your app a short-lived voice token (Gemini's
-  ephemeral tokens: minutes long, voice only). The app still talks to
-  Google directly, as with your own key. No key of Crew's is ever built
-  into an app, where it could be pulled out.
-- **Where credentials come from.** The window and the phone ask one place
-  for voice credentials: your own key if you've set one, otherwise your
-  Crew account. Nothing else in voice changes.
-- **Usage that fits the price.** Hours of talking a day cost more than a
-  few dollars, so the subscription includes an allowance of voice time,
-  with a clear meter and a cap, not a surprise. Priced from real usage
-  and Gemini Live's cost per hour.
-- **Hosted hub.** The same hub as in 3, run by us. Sync is end-to-end
-  encrypted, so the hub can't read your agents' screens, which can hold
-  code and secrets, and ours is as safe to use as your own.
-- **Paying.** On the web, with sign-in from the apps; in the iPhone app
-  through Apple's in-app purchase (which takes 15–30%), or a link out
-  where Apple allows it. Decide before pricing.
-- **Accounts.** Sign in with Apple, Google or email; one account across
-  your windows and phones; easy to cancel, and your data goes with you.

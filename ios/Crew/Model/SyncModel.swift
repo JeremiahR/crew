@@ -1,0 +1,380 @@
+import AuthenticationServices
+import CrewKit
+import Foundation
+import Observation
+import Security
+import UIKit
+
+/// Keeps the phone's computer list in sync with a Crew hub (docs/sync.md).
+@MainActor
+@Observable
+final class SyncModel {
+    static let callbackScheme = "crew"
+    static let redirectURI = "crew://auth"
+    static let pollInterval: Duration = .seconds(180)
+
+    var hubURLText: String
+    private(set) var isSignedIn: Bool
+    private(set) var email: String
+    private(set) var isSyncing = false
+    private(set) var isAuthenticating = false
+    private(set) var lastSyncedAt: Date?
+    private(set) var lastError: String?
+    private(set) var remoteDirectory: Directory?
+
+    @ObservationIgnored private weak var app: AppModel?
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var mutationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingMutations: [@Sendable ([DirectoryComputer]) -> [DirectoryComputer]] = []
+    @ObservationIgnored private var lastPollAttempt: Date?
+    @ObservationIgnored private var authSession: ASWebAuthenticationSession?
+    @ObservationIgnored private var authContext: WebAuthPresentationContext?
+
+    init(app: AppModel) {
+        self.app = app
+        hubURLText = SyncStore.hubURL
+        email = SyncStore.email
+        remoteDirectory = SyncStore.loadDirectory()
+        isSignedIn = SyncClient.parseHubURL(SyncStore.hubURL) != nil && SyncStore.loadToken() != nil
+    }
+
+    var parsedHubURL: URL? { SyncClient.parseHubURL(hubURLText) }
+
+    /// True when signed in to a brand-new empty hub while this phone already
+    /// has local computers ready to upload.
+    var canUploadExisting: Bool {
+        guard isSignedIn, let remote = remoteDirectory, let app else { return false }
+        return remote.version == 0 && remote.computers.isEmpty && !app.computers.isEmpty
+    }
+
+    private var client: SyncClient? {
+        guard let url = SyncClient.parseHubURL(SyncStore.hubURL),
+              let token = SyncStore.loadToken() else {
+            return nil
+        }
+        return SyncClient(hubURL: url, token: token)
+    }
+
+    // MARK: Auth
+
+    func signInWithBrowser() {
+        guard !isAuthenticating else { return }
+        guard let url = SyncClient.parseHubURL(hubURLText) else {
+            lastError = "Enter a valid hub URL, such as https://hub.example.com."
+            return
+        }
+        hubURLText = url.absoluteString
+        SyncStore.hubURL = url.absoluteString
+
+        let state = Self.randomState()
+        let loginURL = SyncClient(hubURL: url).loginURL(redirectURI: Self.redirectURI, state: state)
+        isAuthenticating = true
+        lastError = nil
+
+        let context = WebAuthPresentationContext()
+        let session = ASWebAuthenticationSession(url: loginURL, callbackURLScheme: Self.callbackScheme) { [weak self] callbackURL, error in
+            Task { @MainActor [weak self] in
+                self?.handleAuthCallback(hubURL: url, expectedState: state, callbackURL: callbackURL, error: error)
+            }
+        }
+        session.presentationContextProvider = context
+        session.prefersEphemeralWebBrowserSession = false
+
+        authContext = context
+        authSession = session
+        if !session.start() {
+            authSession = nil
+            authContext = nil
+            isAuthenticating = false
+            lastError = "Couldn't open the browser to sign in."
+        }
+    }
+
+    private func handleAuthCallback(hubURL: URL, expectedState: String, callbackURL: URL?, error: Error?) {
+        authSession = nil
+        authContext = nil
+
+        if let error {
+            isAuthenticating = false
+            if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                return
+            }
+            lastError = error.localizedDescription
+            return
+        }
+
+        guard let callbackURL,
+              let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
+            isAuthenticating = false
+            lastError = "Sign-in didn't return a valid callback URL."
+            return
+        }
+
+        let items = components.queryItems ?? []
+        if let err = items.first(where: { $0.name == "error" })?.value, !err.isEmpty {
+            isAuthenticating = false
+            lastError = err
+            return
+        }
+
+        let returnedState = items.first(where: { $0.name == "state" })?.value
+        guard returnedState == expectedState else {
+            isAuthenticating = false
+            lastError = "Sign-in state didn't match. Try again."
+            return
+        }
+
+        guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+            isAuthenticating = false
+            lastError = "Sign-in didn't include an exchange code."
+            return
+        }
+
+        let label = UIDevice.current.name
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isAuthenticating = false }
+            do {
+                let result = try await SyncClient(hubURL: hubURL).exchangeCode(code, label: label)
+                guard SyncStore.saveToken(result.token) else {
+                    self.lastError = "The keychain didn't accept the sync token."
+                    return
+                }
+                SyncStore.hubURL = hubURL.absoluteString
+                SyncStore.email = result.email
+                SyncStore.saveDirectory(nil)
+                self.hubURLText = hubURL.absoluteString
+                self.email = result.email
+                self.remoteDirectory = nil
+                self.isSignedIn = true
+                self.lastError = nil
+                self.becameActive(force: true)
+            } catch {
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Connects directly with a pasted bearer token (for v0 bootstrap).
+    func connectWithToken(_ rawToken: String) {
+        guard let url = SyncClient.parseHubURL(hubURLText) else {
+            lastError = "Enter a valid hub URL, such as https://hub.example.com."
+            return
+        }
+        let token = SyncStore.cleanToken(rawToken)
+        guard !token.isEmpty else {
+            lastError = "Paste a bearer token."
+            return
+        }
+        guard SyncStore.saveToken(token) else {
+            lastError = "The keychain didn't accept the sync token."
+            return
+        }
+        hubURLText = url.absoluteString
+        SyncStore.hubURL = url.absoluteString
+        SyncStore.email = ""
+        SyncStore.saveDirectory(nil)
+        email = ""
+        remoteDirectory = nil
+        isSignedIn = true
+        lastError = nil
+        becameActive(force: true)
+    }
+
+    func signOut() {
+        pollTask?.cancel()
+        pollTask = nil
+        mutationTask?.cancel()
+        mutationTask = nil
+        pendingMutations.removeAll()
+
+        let existingClient = client
+        SyncStore.deleteToken()
+        SyncStore.email = ""
+        SyncStore.saveDirectory(nil)
+
+        isSignedIn = false
+        email = ""
+        remoteDirectory = nil
+        lastSyncedAt = nil
+        lastError = nil
+
+        if let existingClient {
+            Task { await existingClient.logout() }
+        }
+    }
+
+    // MARK: Polling & Reconciliation
+
+    func becameActive(force: Bool = false) {
+        guard isSignedIn else { return }
+        if !force, pollTask != nil, let last = lastPollAttempt, Date().timeIntervalSince(last) < 2 {
+            return
+        }
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            await self?.syncNow()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.pollInterval)
+                guard !Task.isCancelled, let self, self.isSignedIn else { break }
+                await self.syncNow()
+            }
+        }
+    }
+
+    func wentToBackground() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    func syncNow() async {
+        guard isSignedIn, let client else { return }
+        guard !isSyncing, mutationTask == nil else { return }
+
+        lastPollAttempt = Date()
+        isSyncing = true
+        defer { isSyncing = false }
+
+        do {
+            let directory = try await client.fetchDirectory()
+            applyRemoteDirectory(directory)
+            lastSyncedAt = Date()
+            lastError = nil
+        } catch SyncError.unauthorized {
+            lastError = SyncError.unauthorized.localizedDescription
+            pollTask?.cancel()
+            pollTask = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func applyRemoteDirectory(_ directory: Directory) {
+        remoteDirectory = directory
+        SyncStore.saveDirectory(directory)
+        guard let app else { return }
+        // Don't wipe pre-existing local computers when signing into an empty
+        // hub; offer "Upload existing computers" instead.
+        if directory.version == 0 && directory.computers.isEmpty && !app.computers.isEmpty {
+            return
+        }
+        app.reconcile(directory.computers)
+    }
+
+    // MARK: Mutations
+
+    func uploadExistingComputers() {
+        guard isSignedIn, let client, let app, !app.computers.isEmpty else { return }
+        let localEntries = app.computers.map {
+            DirectoryComputer(id: $0.id, name: $0.name, address: $0.address)
+        }
+        let initial = remoteDirectory ?? Directory()
+
+        Task { [weak self] in
+            guard let self else { return }
+            self.isSyncing = true
+            defer { self.isSyncing = false }
+            do {
+                let updated = try await client.mutateDirectory(initial: initial) { current in
+                    var merged = current
+                    var seenIDs = Set(current.map(\.id))
+                    var seenAddresses = Set(current.map(\.address))
+                    for entry in localEntries where !seenIDs.contains(entry.id) && !seenAddresses.contains(entry.address) {
+                        merged.append(entry)
+                        seenIDs.insert(entry.id)
+                        seenAddresses.insert(entry.address)
+                    }
+                    return merged
+                }
+                self.applyRemoteDirectory(updated)
+                self.lastSyncedAt = Date()
+                self.lastError = nil
+            } catch SyncError.unauthorized {
+                self.lastError = SyncError.unauthorized.localizedDescription
+                self.pollTask?.cancel()
+                self.pollTask = nil
+            } catch {
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    func enqueueMutation(_ transform: @escaping @Sendable ([DirectoryComputer]) -> [DirectoryComputer]) {
+        guard isSignedIn, !canUploadExisting else { return }
+        pendingMutations.append(transform)
+        if mutationTask == nil {
+            mutationTask = Task { [weak self] in
+                await self?.drainMutations()
+            }
+        }
+    }
+
+    private func drainMutations() async {
+        defer { mutationTask = nil }
+        while !pendingMutations.isEmpty {
+            guard isSignedIn, let client else {
+                pendingMutations.removeAll()
+                return
+            }
+            let batch = pendingMutations
+            pendingMutations.removeAll()
+
+            isSyncing = true
+            do {
+                let initial: Directory
+                if let remoteDirectory {
+                    initial = remoteDirectory
+                } else {
+                    initial = try await client.fetchDirectory()
+                }
+                let updated = try await client.mutateDirectory(initial: initial) { current in
+                    batch.reduce(current) { list, transform in transform(list) }
+                }
+                remoteDirectory = updated
+                SyncStore.saveDirectory(updated)
+                lastSyncedAt = Date()
+                lastError = nil
+                if pendingMutations.isEmpty {
+                    app?.reconcile(updated.computers)
+                }
+            } catch SyncError.unauthorized {
+                lastError = SyncError.unauthorized.localizedDescription
+                pollTask?.cancel()
+                pollTask = nil
+                pendingMutations.removeAll()
+            } catch SyncError.conflict(let latest) {
+                applyRemoteDirectory(latest)
+                lastError = SyncError.conflict(latest).localizedDescription
+            } catch {
+                lastError = error.localizedDescription
+            }
+            isSyncing = false
+        }
+    }
+
+    private static func randomState() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+}
+
+@MainActor
+private final class WebAuthPresentationContext: NSObject, ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        if let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) {
+            return keyWindow
+        }
+        if let firstWindow = activeScene?.windows.first {
+            return firstWindow
+        }
+        if let activeScene {
+            return UIWindow(windowScene: activeScene)
+        }
+        return ASPresentationAnchor()
+    }
+}

@@ -33,6 +33,8 @@ public:
     // another crewd already does.
     bool listen(std::string *error = nullptr);
     const std::string &socketPath() const { return m_socketPath; }
+    // Persistent random UUID identifying this computer's crewd.
+    const std::string &id() const { return m_id; }
 
     // crewd's own program, which Claude Code's hooks run as `crewd --hook`
     // to say what the agent is doing. Without it, they aren't set up.
@@ -127,6 +129,7 @@ private:
     void flush();
     void checkIdle();
 
+    void loadId();
     void load();
     void save();
     void saveLater();
@@ -135,6 +138,8 @@ private:
     bool codexConversationExists(const std::string &id) const;
 
     std::string m_stateFile;
+    std::string m_idFile;
+    std::string m_id;
     std::string m_socketPath;
     std::string m_hookProgram;
     std::map<std::string, Strings> m_programs;

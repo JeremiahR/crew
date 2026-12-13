@@ -32,6 +32,17 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Crew listens when you turn on voice, so you can talk to your agents.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.hudack.crew.auth</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>crew</string>
+            </array>
+        </dict>
+    </array>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

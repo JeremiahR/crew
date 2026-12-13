@@ -15,8 +15,9 @@ public protocol Transport: AnyObject {
 /// window runs it (Backend::remoteCommand in src/backend.cpp; a test there
 /// checks they match): crewd on the PATH the person's own login shell gives,
 /// as a hint only, so a profile that fails can't keep the computer out of
-/// reach, and in ~/.local/bin, where the window installs it.
-public let crewdRemoteCommand = #"sh -c 'p=$("${SHELL:-sh}" -lc env </dev/null 2>/dev/null | sed -n "s/^PATH=//p" | tail -n 1); [ -n "$p" ] && PATH=$p; PATH="$HOME/.local/bin:$PATH"; export PATH; exec crewd --stdio'"#
+/// reach, in ~/.local/bin, where the window installs it, and inside
+/// Crew.app on macOS.
+public let crewdRemoteCommand = #"sh -c 'p=$("${SHELL:-sh}" -lc env </dev/null 2>/dev/null | sed -n "s/^PATH=//p" | tail -n 1); [ -n "$p" ] && PATH=$p; PATH="$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH"; export PATH; exec crewd --stdio'"#
 
 /// Tells, from what a failed connection wrote on stderr, that crewd isn't
 /// installed there.

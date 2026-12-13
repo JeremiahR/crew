@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QUuid>
 
 #include "wire.h"
 
@@ -41,19 +42,59 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     m_saveLater.setInterval(200);
     connect(&m_saveLater, &QTimer::timeout, this, &Backend::save);
 
-    addHostObject(localSocket.isEmpty() ? new Host("local", {crewdProgram(), "--stdio"}, {}, this)
-                                        : Host::overSocket("local", localSocket, this));
-    const QStringList remotes = [&] {
+    m_localIdFallback.setSingleShot(true);
+    m_localIdFallback.setInterval(1500);
+    connect(&m_localIdFallback, &QTimer::timeout, this, [this] {
+        m_localIdTimedOut = true;
+        reconcileDirectory();
+    });
+
+    readLocalCrewdIdFromDisk(stateDirectory);
+    m_sync = new SyncClient(directory + "/sync.json", this);
+    connect(m_sync, &SyncClient::directoryChanged, this, &Backend::reconcileDirectory);
+    connect(m_sync, &SyncClient::stateChanged, this, &Backend::updateSyncFlags);
+    connect(m_sync, &SyncClient::signedOut, this, &Backend::restoreLocalHosts);
+
+    m_localHost = addHostObject(localSocket.isEmpty() ? new Host("local", {crewdProgram(), "--stdio"}, {}, this)
+                                                      : Host::overSocket("local", localSocket, this));
+    connect(m_localHost, &Host::crewdIdChanged, this, [this] {
+        if (!m_localHost->crewdId().isEmpty() && m_localHost->crewdId() != m_localCrewdId) {
+            m_localCrewdId = m_localHost->crewdId();
+            m_localIdFallback.stop();
+            reconcileDirectory();
+            updateSyncFlags();
+        }
+    });
+    connect(m_localHost, &Host::stateChanged, this, [this] {
+        if (m_localHost->connected() && !m_localHost->crewdId().isEmpty()) {
+            if (m_localHost->crewdId() != m_localCrewdId)
+                m_localCrewdId = m_localHost->crewdId();
+            m_localIdFallback.stop();
+            reconcileDirectory();
+        } else if (m_localHost->status() == QLatin1String("offline") && m_localCrewdId.isEmpty()
+                   && m_sync->isSignedIn()) {
+            m_localIdTimedOut = true;
+            m_localIdFallback.stop();
+            reconcileDirectory();
+        }
+    });
+
+    m_localConfigHosts = [&] {
         QFile file(m_stateFile);
         QStringList keys;
         if (file.open(QIODevice::ReadOnly))
             for (const QJsonValue &value : QJsonDocument::fromJson(file.readAll()).object().value("hosts").toArray())
-                keys << value.toString();
+                if (const QString k = value.toString(); !k.isEmpty() && !keys.contains(k))
+                    keys << k;
         return keys;
     }();
-    for (const QString &key : remotes)
-        if (!key.isEmpty() && !hostByKey(key))
-            addHostObject(new Host(key, sshCommand(key), ssh(key), this));
+
+    const bool hasSyncedDirectory = m_sync->isSignedIn() && (m_sync->version() > 0 || !m_sync->computers().isEmpty());
+    if (!hasSyncedDirectory) {
+        for (const QString &key : std::as_const(m_localConfigHosts))
+            if (!hostByKey(key))
+                addHostObject(new Host(key, sshCommand(key), ssh(key), this));
+    }
     load();
     for (Host *host : std::as_const(m_hosts))
         host->start();
@@ -62,6 +103,13 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     for (Host *host : std::as_const(m_hosts))
         if (!host->isLocal())
             host->seed(QCborArray::fromJsonArray(m_seen.value(host->key()).toArray()));
+
+    if (m_sync->isSignedIn()) {
+        if (m_localCrewdId.isEmpty())
+            m_localIdFallback.start();
+        reconcileDirectory();
+    }
+    updateSyncFlags();
 }
 
 Backend::~Backend() {
@@ -70,14 +118,35 @@ Backend::~Backend() {
 }
 
 QStringList Backend::ssh(const QString &destination) {
+    // Support user@host:port and user@[ipv6]:port from synced directories.
+    QString target = destination;
+    QString port;
+    static const QRegularExpression bracketedPort(QStringLiteral("^(.*@)?\\[([^\\]]+)\\]:(\\d+)$"));
+    static const QRegularExpression hostPort(QStringLiteral("^([^:]+):(\\d+)$"));
+    if (const QRegularExpressionMatch m = bracketedPort.match(destination); m.hasMatch()) {
+        const int p = m.captured(3).toInt();
+        if (p > 0 && p <= 65535) {
+            target = m.captured(1) + m.captured(2);
+            port = m.captured(3);
+        }
+    } else if (const QRegularExpressionMatch m = hostPort.match(destination); m.hasMatch()) {
+        const int p = m.captured(2).toInt();
+        if (p > 0 && p <= 65535) {
+            target = m.captured(1);
+            port = m.captured(2);
+        }
+    }
     // Tests stand in for ssh.
-    return {qEnvironmentVariable("CREW_SSH", "ssh"),
-            "-T",
-            "-o", "BatchMode=yes",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3",
-            "--",
-            destination};
+    QStringList args{qEnvironmentVariable("CREW_SSH", "ssh"),
+                     "-T",
+                     "-o", "BatchMode=yes",
+                     "-o", "StrictHostKeyChecking=accept-new",
+                     "-o", "ServerAliveInterval=15",
+                     "-o", "ServerAliveCountMax=3"};
+    if (!port.isEmpty())
+        args << "-p" << port;
+    args << "--" << target;
+    return args;
 }
 
 QStringList Backend::sshCommand(const QString &destination) {
@@ -86,28 +155,37 @@ QStringList Backend::sshCommand(const QString &destination) {
 
 QString Backend::remoteCommand() {
     // crewd is found where the person's own login shell ($SHELL, as a
-    // terminal there would be) puts it on PATH, and in ~/.local/bin, where
-    // Crew installs it. The login shell is asked only for PATH, and only as
-    // a hint: a profile that fails, as one written for bash fails in dash,
-    // or prints things, mustn't keep the computer out of reach. The agents
-    // get their environment from crewd, which starts each in a login shell.
-    // This runs in sh whatever the login shell is, fish included.
+    // terminal there would be) puts it on PATH, in ~/.local/bin where Crew
+    // installs it, and inside /Applications/Crew.app on macOS. The login shell
+    // is asked only for PATH, and only as a hint: a profile that fails, as one
+    // written for bash fails in dash, or prints things, mustn't keep the
+    // computer out of reach. The agents get their environment from crewd,
+    // which starts each in a login shell. This runs in sh whatever the login
+    // shell is, fish included.
     return QStringLiteral(
         "sh -c 'p=$(\"${SHELL:-sh}\" -lc env </dev/null 2>/dev/null | sed -n \"s/^PATH=//p\" | tail -n 1); "
-        "[ -n \"$p\" ] && PATH=$p; PATH=\"$HOME/.local/bin:$PATH\"; export PATH; exec crewd --stdio'");
+        "[ -n \"$p\" ] && PATH=$p; PATH=\"$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH\"; export PATH; exec crewd --stdio'");
+}
+
+void Backend::connectHostSignals(Host *host) {
+    connect(host, &Host::sessionsChanged, this, &Backend::rebuild);
+    connect(host, &Host::sessionChanged, this, &Backend::runningChanged);
+    connect(host, &Host::sessionBlocked, this, &Backend::blocked);
 }
 
 Host *Backend::addHostObject(Host *host) {
     m_hosts << host;
-    connect(host, &Host::sessionsChanged, this, &Backend::rebuild);
-    connect(host, &Host::sessionChanged, this, &Backend::runningChanged);
-    connect(host, &Host::sessionBlocked, this, &Backend::blocked);
+    connectHostSignals(host);
     return host;
 }
 
 Host *Backend::hostByKey(const QString &key) const {
     for (Host *host : m_hosts)
         if (host->key() == key)
+            return host;
+    for (Host *host : m_hosts)
+        if ((!host->directoryId().isEmpty() && host->directoryId() == key)
+            || (!host->address().isEmpty() && host->address() == key))
             return host;
     return nullptr;
 }
@@ -148,7 +226,7 @@ void Backend::rebuild() {
             m_pendingId.clear();
         }
     }
-    if (index < 0 && m_pendingIndex >= 0 && hostByKey("local")->sessionCount() > 0) {
+    if (index < 0 && m_pendingIndex >= 0 && m_localHost && m_localHost->sessionCount() > 0) {
         index = qMin(m_pendingIndex, int(m_sessions.size()) - 1);
         m_pendingIndex = -1;
     }
@@ -307,10 +385,24 @@ QString Backend::addHost(const QString &destination) {
         return tr("That isn't something ssh can reach.");
     if (hostByKey(key))
         return tr("%1 is already on the list.").arg(key);
+    if (m_sync->isSignedIn()) {
+        for (const QJsonValue &val : m_sync->computers()) {
+            const QJsonObject obj = val.toObject();
+            if (obj.value(QStringLiteral("address")).toString() == key
+                || obj.value(QStringLiteral("id")).toString() == key)
+                return tr("%1 is already on the list.").arg(key);
+        }
+        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        m_justAddedIds.insert(id);
+        m_sync->addComputer(id, SyncClient::derivedComputerName(key), key);
+        return {};
+    }
     // Just added, so crewd goes in there by itself if it isn't there yet.
     Host *host = addHostObject(new Host(key, sshCommand(key), ssh(key), this));
     host->setInstallWhenMissing(true);
     host->start();
+    if (!m_localConfigHosts.contains(key))
+        m_localConfigHosts << key;
     emit hostsChanged();
     m_saveLater.start();
     return {};
@@ -318,10 +410,22 @@ QString Backend::addHost(const QString &destination) {
 
 void Backend::removeHost(const QString &key) {
     Host *host = hostByKey(key);
-    if (!host || host->isLocal())
+    if (!host)
         return;
+    if (m_sync->isSignedIn()) {
+        const QString dirId = host->directoryId();
+        if (!dirId.isEmpty()) {
+            m_sync->removeComputer(dirId);
+            return;
+        }
+        if (host->isLocal())
+            return;
+    } else if (host->isLocal()) {
+        return;
+    }
     m_hosts.removeOne(host);
-    if (m_lastHost == key) {
+    m_localConfigHosts.removeAll(host->key());
+    if (m_lastHost == host->key() || m_lastHost == key) {
         m_lastHost = QStringLiteral("local");
         emit lastHostChanged();
     }
@@ -329,6 +433,291 @@ void Backend::removeHost(const QString &key) {
     rebuild();
     host->deleteLater();
     m_saveLater.start();
+}
+
+void Backend::renameHost(const QString &key, const QString &name) {
+    const QString trimmed = name.trimmed();
+    Host *host = hostByKey(key);
+    if (!host || trimmed.isEmpty())
+        return;
+    if (m_sync->isSignedIn() && !host->directoryId().isEmpty()) {
+        m_sync->renameComputer(host->directoryId(), trimmed);
+    } else {
+        host->setDisplayName(trimmed);
+    }
+}
+
+void Backend::moveHost(const QString &key, int to) {
+    Host *host = hostByKey(key);
+    if (!host)
+        return;
+    if (m_sync->isSignedIn() && !host->directoryId().isEmpty())
+        m_sync->moveComputer(host->directoryId(), to);
+}
+
+QString Backend::addThisComputer(const QString &name, const QString &address) {
+    if (!m_sync->isSignedIn())
+        return tr("Sign in to sync first.");
+    const QString cleanAddress = address.trimmed();
+    if (cleanAddress.isEmpty() || cleanAddress.contains(QRegularExpression("\\s")) || cleanAddress.startsWith('-'))
+        return tr("Enter how ssh reaches this computer, such as user@host.");
+    QString id = m_localCrewdId;
+    if (id.isEmpty() && m_localHost)
+        id = m_localHost->crewdId();
+    if (id.isEmpty())
+        return tr("Waiting for this computer's crewd to connect.");
+    const QString cleanName = name.trimmed().isEmpty() ? defaultComputerName() : name.trimmed();
+    m_sync->addComputer(id, cleanName, cleanAddress);
+    return {};
+}
+
+QString Backend::migrateLocalHosts() {
+    if (!m_sync->isSignedIn())
+        return tr("Sign in to sync first.");
+    QJsonArray entries;
+    QSet<QString> seenIds;
+    QSet<QString> seenAddresses;
+
+    QString selfId = m_localCrewdId;
+    if (selfId.isEmpty() && m_localHost)
+        selfId = m_localHost->crewdId();
+    const QString selfAddress = suggestSelfAddress();
+    if (!selfId.isEmpty() && !selfAddress.isEmpty()) {
+        entries.append(QJsonObject{{QStringLiteral("id"), selfId},
+                                   {QStringLiteral("name"), defaultComputerName()},
+                                   {QStringLiteral("address"), selfAddress}});
+        seenIds.insert(selfId);
+        seenAddresses.insert(selfAddress);
+    }
+
+    for (const QString &alias : std::as_const(m_localConfigHosts)) {
+        const QString resolved = SyncClient::resolveSshAlias(alias);
+        if (resolved.isEmpty() || seenAddresses.contains(resolved))
+            continue;
+        QString id;
+        if (Host *live = hostByKey(alias); live && !live->isLocal() && !live->crewdId().isEmpty())
+            id = live->crewdId();
+        if (!id.isEmpty() && id == selfId)
+            continue;
+        if (id.isEmpty() || seenIds.contains(id))
+            id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString name = alias.contains('@') || alias.contains('.')
+            ? SyncClient::derivedComputerName(resolved)
+            : alias;
+        entries.append(QJsonObject{{QStringLiteral("id"), id},
+                                   {QStringLiteral("name"), name},
+                                   {QStringLiteral("address"), resolved}});
+        seenIds.insert(id);
+        seenAddresses.insert(resolved);
+    }
+
+    if (entries.isEmpty())
+        return tr("No computers with reachable addresses found. Add this computer below instead.");
+    m_sync->replaceComputers(entries);
+    return {};
+}
+
+QString Backend::suggestSelfAddress() const { return SyncClient::suggestSelfAddress(); }
+
+QString Backend::defaultComputerName() const { return SyncClient::defaultComputerName(); }
+
+void Backend::readLocalCrewdIdFromDisk(const QString &stateDirectory) {
+    QStringList candidates;
+    if (const QString fromEnv = qEnvironmentVariable("CREW_STATE").trimmed(); !fromEnv.isEmpty())
+        candidates << fromEnv + QStringLiteral("/id");
+    if (stateDirectory.isEmpty())
+        candidates << QDir::homePath() + QStringLiteral("/.config/crew/id");
+    else
+        candidates << stateDirectory + QStringLiteral("/id");
+    static const QRegularExpression uuidRe(
+        QStringLiteral("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"));
+    for (const QString &path : candidates) {
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly)) {
+            const QString id = QString::fromUtf8(file.readAll()).trimmed();
+            if (uuidRe.match(id).hasMatch()) {
+                m_localCrewdId = id;
+                return;
+            }
+        }
+    }
+}
+
+void Backend::reconcileDirectory() {
+    if (!m_sync || !m_sync->isSignedIn()) {
+        updateSyncFlags();
+        return;
+    }
+    const QJsonArray computers = m_sync->computers();
+    // Before an empty brand-new hub has been populated (version 0, 0 computers),
+    // keep any pre-sync window.json hosts alive so migration can read their crewd IDs.
+    if (m_sync->version() == 0 && computers.isEmpty()) {
+        updateSyncFlags();
+        return;
+    }
+    // Wait until we know our own crewd ID (from disk or welcome) before opening
+    // SSH connections to directory entries, so the window never SSHs to itself.
+    if (m_localCrewdId.isEmpty() && m_localHost && !m_localHost->connected() && !m_localIdTimedOut) {
+        if (!m_localIdFallback.isActive())
+            m_localIdFallback.start();
+        updateSyncFlags();
+        return;
+    }
+
+    QList<Host *> nextHosts;
+    QSet<QString> seenIds;
+    bool foundLocal = false;
+
+    const auto findExistingRemote = [&](const QString &id, const QString &address) -> Host * {
+        for (Host *host : std::as_const(m_hosts)) {
+            if (host->isLocal() || nextHosts.contains(host))
+                continue;
+            if (!host->directoryId().isEmpty() && host->directoryId() == id && host->address() == address)
+                return host;
+        }
+        for (Host *host : std::as_const(m_hosts)) {
+            if (host->isLocal() || nextHosts.contains(host))
+                continue;
+            if (host->directoryId().isEmpty() && host->key() == address)
+                return host;
+        }
+        return nullptr;
+    };
+
+    for (const QJsonValue &val : computers) {
+        const QJsonObject obj = val.toObject();
+        const QString id = obj.value(QStringLiteral("id")).toString().trimmed();
+        const QString name = obj.value(QStringLiteral("name")).toString().trimmed();
+        const QString address = obj.value(QStringLiteral("address")).toString().trimmed();
+        if (id.isEmpty() || address.isEmpty() || seenIds.contains(id))
+            continue;
+        seenIds.insert(id);
+
+        if (!m_localCrewdId.isEmpty() && id == m_localCrewdId) {
+            foundLocal = true;
+            m_localHost->setDirectoryId(id);
+            m_localHost->setDisplayName(name);
+            m_localHost->setAddress(address);
+            nextHosts << m_localHost;
+            continue;
+        }
+
+        Host *remote = findExistingRemote(id, address);
+        if (remote) {
+            remote->setDirectoryId(id);
+            remote->setAddress(address);
+            remote->setDisplayName(name);
+            nextHosts << remote;
+        } else {
+            remote = new Host(id, sshCommand(address), ssh(address), this);
+            remote->setDirectoryId(id);
+            remote->setAddress(address);
+            remote->setDisplayName(name);
+            connectHostSignals(remote);
+            if (m_justAddedIds.remove(id))
+                remote->setInstallWhenMissing(true);
+            const QJsonArray cached = m_seen.contains(id) ? m_seen.value(id).toArray()
+                                                          : m_seen.value(address).toArray();
+            if (!cached.isEmpty())
+                remote->seed(QCborArray::fromJsonArray(cached));
+            remote->start();
+            nextHosts << remote;
+        }
+    }
+
+    if (!foundLocal && m_localHost) {
+        m_localHost->setDirectoryId({});
+        m_localHost->setDisplayName({});
+        m_localHost->setAddress({});
+        nextHosts.prepend(m_localHost);
+    }
+
+    QList<Host *> removed;
+    for (Host *host : std::as_const(m_hosts))
+        if (!nextHosts.contains(host) && !host->isLocal())
+            removed << host;
+
+    for (Host *host : removed) {
+        if (host->connected() || !host->seen().isEmpty())
+            m_seen.insert(host->key(), host->seen().toJsonArray());
+        host->deleteLater();
+    }
+
+    if (nextHosts != m_hosts) {
+        m_hosts = nextHosts;
+        if (!hostByKey(m_lastHost)) {
+            m_lastHost = QStringLiteral("local");
+            emit lastHostChanged();
+        }
+        emit hostsChanged();
+        rebuild();
+    }
+    updateSyncFlags();
+}
+
+void Backend::restoreLocalHosts() {
+    m_localIdFallback.stop();
+    if (m_localHost) {
+        m_localHost->setDirectoryId({});
+        m_localHost->setDisplayName({});
+        m_localHost->setAddress({});
+    }
+    QList<Host *> nextHosts;
+    if (m_localHost)
+        nextHosts << m_localHost;
+    for (const QString &key : std::as_const(m_localConfigHosts)) {
+        Host *existing = nullptr;
+        for (Host *host : std::as_const(m_hosts)) {
+            if (!host->isLocal() && host->key() == key && host->directoryId().isEmpty()) {
+                existing = host;
+                break;
+            }
+        }
+        if (existing) {
+            nextHosts << existing;
+        } else {
+            auto *host = new Host(key, sshCommand(key), ssh(key), this);
+            connectHostSignals(host);
+            host->seed(QCborArray::fromJsonArray(m_seen.value(key).toArray()));
+            host->start();
+            nextHosts << host;
+        }
+    }
+    for (Host *host : std::as_const(m_hosts))
+        if (!nextHosts.contains(host) && !host->isLocal())
+            host->deleteLater();
+    if (nextHosts != m_hosts) {
+        m_hosts = nextHosts;
+        if (!hostByKey(m_lastHost)) {
+            m_lastHost = QStringLiteral("local");
+            emit lastHostChanged();
+        }
+        emit hostsChanged();
+        rebuild();
+    }
+    updateSyncFlags();
+}
+
+void Backend::updateSyncFlags() {
+    bool canMigrate = false;
+    bool needsSelfAdd = false;
+    if (m_sync && m_sync->isSignedIn() && m_sync->hasDirectory()) {
+        const QJsonArray computers = m_sync->computers();
+        canMigrate = m_sync->version() == 0 && computers.isEmpty()
+            && (!m_localConfigHosts.isEmpty() || !m_localCrewdId.isEmpty());
+        if (!m_localCrewdId.isEmpty()) {
+            bool found = false;
+            for (const QJsonValue &val : computers)
+                if (val.toObject().value(QStringLiteral("id")).toString() == m_localCrewdId)
+                    found = true;
+            needsSelfAdd = !found;
+        }
+    }
+    if (canMigrate != m_canMigrate || needsSelfAdd != m_needsSelfAdd) {
+        m_canMigrate = canMigrate;
+        m_needsSelfAdd = needsSelfAdd;
+        emit syncStateChanged();
+    }
 }
 
 void Backend::load() {
@@ -361,17 +750,30 @@ void Backend::load() {
 
 void Backend::save() {
     QJsonArray remotes;
-    QJsonObject seen;
-    for (Host *host : std::as_const(m_hosts)) {
-        if (host->isLocal())
-            continue;
-        remotes.append(host->key());
-        // What's known of its agents: what it said last, or what was
-        // remembered when it hasn't said this time.
-        if (host->connected() || !host->seen().isEmpty())
-            seen.insert(host->key(), host->seen().toJsonArray());
-        else if (m_seen.contains(host->key()))
-            seen.insert(host->key(), m_seen.value(host->key()));
+    QJsonObject seen = m_seen;
+    if (m_sync && m_sync->isSignedIn()) {
+        // Keep pre-sync window.json hosts intact while synced.
+        for (const QString &key : std::as_const(m_localConfigHosts))
+            remotes.append(key);
+        for (Host *host : std::as_const(m_hosts)) {
+            if (host->isLocal())
+                continue;
+            if (host->connected() || !host->seen().isEmpty())
+                seen.insert(host->key(), host->seen().toJsonArray());
+        }
+    } else {
+        seen = QJsonObject();
+        for (Host *host : std::as_const(m_hosts)) {
+            if (host->isLocal())
+                continue;
+            remotes.append(host->key());
+            // What's known of its agents: what it said last, or what was
+            // remembered when it hasn't said this time.
+            if (host->connected() || !host->seen().isEmpty())
+                seen.insert(host->key(), host->seen().toJsonArray());
+            else if (m_seen.contains(host->key()))
+                seen.insert(host->key(), m_seen.value(host->key()));
+        }
     }
     QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
                       {"hosts", remotes}, {"seen", seen}};

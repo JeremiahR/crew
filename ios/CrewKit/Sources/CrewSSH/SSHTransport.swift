@@ -59,6 +59,20 @@ public enum SSHKeys {
         let digest = Data(SHA256.hash(data: blob)).base64EncodedString()
         return "SHA256:" + digest.replacingOccurrences(of: "=", with: "")
     }
+
+    /// The shell command that authorizes `authorizedKey` on a computer,
+    /// restricted to running `crewd --stdio` with a PATH-safe forced command
+    /// and safe `~/.ssh` permissions.
+    public static func installCommand(for authorizedKey: String) -> String {
+        let cmd = #"restrict,command="sh -lc '\''PATH=$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH exec crewd --stdio'\''" \#(authorizedKey)"#
+        return "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '\(cmd)' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+    }
+
+    /// The shell command that authorizes `authorizedKey` on a computer
+    /// without command restrictions, with safe `~/.ssh` permissions.
+    public static func unrestrictedInstallCommand(for authorizedKey: String) -> String {
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '\(authorizedKey)' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+    }
 }
 
 /// Runs a command on a computer over ssh, and is its stdin and stdout: by

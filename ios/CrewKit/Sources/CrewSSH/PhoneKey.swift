@@ -18,9 +18,16 @@ public struct PhoneKey {
     public var authorizedKey: String { SSHKeys.authorizedKey(privateKey.publicKey) }
     public var fingerprint: String { SSHKeys.fingerprint(privateKey.publicKey) }
 
-    /// The shell command that authorizes this key on a computer.
+    /// The shell command that authorizes this key on a computer, restricted to
+    /// running `crewd --stdio`.
     public var installCommand: String {
-        "mkdir -p ~/.ssh && echo '\(authorizedKey)' >> ~/.ssh/authorized_keys"
+        SSHKeys.installCommand(for: authorizedKey)
+    }
+
+    /// The shell command that authorizes this key on a computer without
+    /// command restrictions (for a full login).
+    public var unrestrictedInstallCommand: String {
+        SSHKeys.unrestrictedInstallCommand(for: authorizedKey)
     }
 
     public struct KeychainError: Error, CustomStringConvertible {

@@ -13,8 +13,11 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QRegularExpression>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QSignalSpy>
+#include <QUrlQuery>
 #include <QtQml/qqml.h>
 #include <QtTest>
 #include <QWebSocket>
@@ -25,6 +28,7 @@
 #include "backend.h"
 #include "embeddedcrewd.h"
 #include "rows.h"
+#include "sync.h"
 #include "wire.h"
 #include "terminalview.h"
 #include "theme.h"
@@ -300,6 +304,115 @@ struct FakeGemini : QObject {
     }
     void drop() { socket->abort(); }
     void refuse(const QString &reason) { socket->close(QWebSocketProtocol::CloseCodePolicyViolated, reason); }
+};
+
+// Minimal HTTP/1.1 mock Crew hub for SyncClient and Backend tests.
+struct FakeHub : QObject {
+    QTcpServer server;
+    QString expectedToken = QStringLiteral("tok-secret");
+    QString expectedCode = QStringLiteral("code-123");
+    QString email = QStringLiteral("mike@example.com");
+    int version = 0;
+    QJsonArray computers;
+    int getCount = 0;
+    int putCount = 0;
+    int conflictCount = 0;
+    int exchangeCount = 0;
+    int logoutCount = 0;
+    QJsonObject lastExchangeBody;
+
+    FakeHub() {
+        server.listen(QHostAddress::LocalHost, 0);
+        connect(&server, &QTcpServer::newConnection, this, [this] {
+            while (server.hasPendingConnections()) {
+                QTcpSocket *sock = server.nextPendingConnection();
+                auto buf = std::make_shared<QByteArray>();
+                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+                connect(sock, &QTcpSocket::readyRead, this, [this, sock, buf] {
+                    buf->append(sock->readAll());
+                    const qsizetype sep = buf->indexOf("\r\n\r\n");
+                    if (sep < 0)
+                        return;
+                    const QByteArray head = buf->left(sep);
+                    int contentLen = 0;
+                    QByteArray auth;
+                    const QList<QByteArray> headerLines = head.split('\n');
+                    for (int i = 1; i < headerLines.size(); ++i) {
+                        const QByteArray line = headerLines[i].trimmed();
+                        const qsizetype colon = line.indexOf(':');
+                        if (colon <= 0)
+                            continue;
+                        const QByteArray name = line.left(colon).trimmed().toLower();
+                        const QByteArray val = line.mid(colon + 1).trimmed();
+                        if (name == "content-length")
+                            contentLen = val.toInt();
+                        else if (name == "authorization")
+                            auth = val;
+                    }
+                    if (buf->size() < sep + 4 + contentLen)
+                        return;
+                    const QByteArray body = buf->mid(sep + 4, contentLen);
+                    const QList<QByteArray> reqParts = headerLines.first().trimmed().split(' ');
+                    const QByteArray method = reqParts.value(0);
+                    const QByteArray path = reqParts.value(1);
+
+                    auto reply = [&](int code, const QByteArray &text, const QJsonObject &json) {
+                        const QByteArray payload = QJsonDocument(json).toJson(QJsonDocument::Compact);
+                        const QByteArray resp = "HTTP/1.1 " + QByteArray::number(code) + " " + text
+                            + "\r\nContent-Type: application/json\r\nContent-Length: "
+                            + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+                        sock->write(resp);
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    };
+
+                    if (method == "POST" && path == "/v1/auth/exchange") {
+                        ++exchangeCount;
+                        const QJsonObject req = QJsonDocument::fromJson(body).object();
+                        lastExchangeBody = req;
+                        if (req.value("code").toString() == expectedCode) {
+                            reply(200, "OK", {{"token", expectedToken}, {"email", email}});
+                        } else {
+                            reply(400, "Bad Request", {{"error", "invalid code"}});
+                        }
+                        return;
+                    }
+
+                    if (auth != ("Bearer " + expectedToken.toUtf8())) {
+                        reply(401, "Unauthorized", {{"error", "unauthorized"}});
+                        return;
+                    }
+
+                    if (method == "POST" && path == "/v1/auth/logout") {
+                        ++logoutCount;
+                        reply(200, "OK", {{"ok", true}});
+                        return;
+                    }
+                    if (method == "GET" && path == "/v1/directory") {
+                        ++getCount;
+                        reply(200, "OK", {{"version", version}, {"computers", computers}});
+                        return;
+                    }
+                    if (method == "PUT" && path == "/v1/directory") {
+                        ++putCount;
+                        const QJsonObject req = QJsonDocument::fromJson(body).object();
+                        if (req.value("version").toInt(-1) != version) {
+                            ++conflictCount;
+                            reply(409, "Conflict", {{"version", version}, {"computers", computers}});
+                            return;
+                        }
+                        ++version;
+                        computers = req.value("computers").toArray();
+                        reply(200, "OK", {{"version", version}, {"computers", computers}});
+                        return;
+                    }
+                    reply(404, "Not Found", {{"error", "not found"}});
+                });
+            }
+        });
+    }
+
+    QString url() const { return QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()); }
 };
 
 } // namespace
@@ -1159,6 +1272,7 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
         engine.rootContext()->setContextProperty("voice", &voice);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
@@ -2118,6 +2232,7 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
         engine.rootContext()->setContextProperty("voice", &voice);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
@@ -2491,6 +2606,358 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void crewdPersistsItsIdAcrossRestarts() {
+        QTemporaryDir state;
+        const QString idPath = state.path() + "/id";
+        const QString socket = state.path() + "/crewd.sock";
+        const QRegularExpression uuidV4("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$");
+
+        QString firstId;
+        {
+            EmbeddedCrewd embedded(state.path(), socket);
+            firstId = QString::fromStdString(embedded.daemon().id());
+            QVERIFY2(uuidV4.match(firstId).hasMatch(), qPrintable(firstId));
+
+            QFile idFile(idPath);
+            QVERIFY(idFile.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(idFile.readAll()).trimmed(), firstId);
+            QCOMPARE(idFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ReadOther
+                                             | QFileDevice::WriteOther),
+                     QFileDevice::Permissions());
+
+            // Sent in welcome to connecting clients.
+            std::unique_ptr<Host> host(Host::overSocket("local", socket));
+            host->start();
+            QTRY_VERIFY(host->connected());
+            QCOMPARE(host->crewdId(), firstId);
+        }
+
+        // Exact same UUID across restarts.
+        {
+            EmbeddedCrewd embedded(state.path(), socket);
+            QCOMPARE(QString::fromStdString(embedded.daemon().id()), firstId);
+        }
+
+        // Malformed id file is regenerated cleanly with 0600 permissions.
+        QVERIFY(write(idPath, "not-a-valid-uuid\n"));
+        {
+            EmbeddedCrewd embedded(state.path(), socket);
+            const QString regenerated = QString::fromStdString(embedded.daemon().id());
+            QVERIFY2(uuidV4.match(regenerated).hasMatch(), qPrintable(regenerated));
+            QVERIFY(regenerated != firstId);
+            QFile idFile(idPath);
+            QVERIFY(idFile.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(idFile.readAll()).trimmed(), regenerated);
+            QCOMPARE(idFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ReadOther
+                                             | QFileDevice::WriteOther),
+                     QFileDevice::Permissions());
+        }
+    }
+
+    void sshUsesAcceptNewHostKeyCheckingAndPorts() {
+        const QStringList plain = Backend::ssh("devbox");
+        const qsizetype opt = plain.indexOf("StrictHostKeyChecking=accept-new");
+        QVERIFY(opt > 0 && plain.at(opt - 1) == "-o");
+        QCOMPARE(plain.at(plain.size() - 2), QString("--"));
+        QCOMPARE(plain.last(), QString("devbox"));
+
+        const QStringList withPort = Backend::ssh("dev@example.com:2222");
+        const qsizetype p = withPort.indexOf("-p");
+        QVERIFY(p > 0 && p + 1 < withPort.size());
+        QCOMPARE(withPort.at(p + 1), QString("2222"));
+        QCOMPARE(withPort.last(), QString("dev@example.com"));
+
+        QVERIFY(Backend::remoteCommand().contains("/Applications/Crew.app/Contents/MacOS"));
+    }
+
+    void syncClientAndBackendReconcileDirectory() {
+        FakeHub hub;
+        Rig rig;
+        QTRY_VERIFY(rig.local()->connected());
+        const QString localId = QString::fromStdString(rig.crewd().id());
+        QVERIFY(!localId.isEmpty());
+
+        QTemporaryDir far;
+        const QString remoteId = QStringLiteral("11111111-1111-4111-8111-111111111111");
+        // Log every ssh invocation target so we prove the window never SSHs to itself.
+        qputenv("CREW_SSH", fakeSsh(far.path(),
+                                    "echo \"$@\" >> '" + far.path().toUtf8() + "/ssh.log'\n"
+                                    "exec '" CREWD_PROGRAM "' --stdio --socket '" + far.path().toUtf8()
+                                        + "/remote.sock' --state '" + far.path().toUtf8() + "/remote'\n")
+                                .toLocal8Bit());
+
+        hub.version = 1;
+        hub.computers = QJsonArray{
+            QJsonObject{{"id", remoteId}, {"name", "Hetzner"}, {"address", "dev@hetzner.ts.net"}, {"pushEnabled", true}},
+            QJsonObject{{"id", localId}, {"name", "My Laptop"}, {"address", "mike@laptop.ts.net"}}};
+
+        QCOMPARE(rig.backend->sync()->configureToken(hub.url(), hub.expectedToken), QString());
+        QTRY_COMPARE(rig.backend->hosts().size(), 2);
+
+        // Directory order is respected: [remote, local], with local bound to the local Host.
+        auto *first = qobject_cast<Host *>(rig.backend->hosts().at(0));
+        auto *second = qobject_cast<Host *>(rig.backend->hosts().at(1));
+        QVERIFY(first && second);
+        QVERIFY(!first->isLocal());
+        QCOMPARE(first->directoryId(), remoteId);
+        QCOMPARE(first->name(), QString("Hetzner"));
+        QCOMPARE(first->address(), QString("dev@hetzner.ts.net"));
+        QVERIFY(second->isLocal());
+        QCOMPARE(second->key(), QString("local"));
+        QCOMPARE(second->name(), QString("My Laptop"));
+        QVERIFY(!rig.backend->needsSelfAdd());
+        QTRY_VERIFY_WITH_TIMEOUT(first->connected(), 10000);
+
+        // Never SSHed to itself.
+        QFile sshLog(far.path() + "/ssh.log");
+        QVERIFY(sshLog.open(QIODevice::ReadOnly));
+        const QString logged = QString::fromUtf8(sshLog.readAll());
+        QVERIFY(logged.contains("dev@hetzner.ts.net"));
+        QVERIFY(!logged.contains("mike@laptop.ts.net"));
+
+        // sync.json is 0600.
+        QFile syncFile(rig.dir.path() + "/window/sync.json");
+        QVERIFY(syncFile.exists());
+        QCOMPARE(syncFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ReadOther
+                                           | QFileDevice::WriteOther),
+                 QFileDevice::Permissions());
+
+        // Reordering and renaming in hub keeps the same remote Host* without dropping SSH.
+        Host *originalRemote = first;
+        hub.version = 2;
+        hub.computers = QJsonArray{
+            QJsonObject{{"id", localId}, {"name", "Workstation"}, {"address", "mike@laptop.ts.net"}},
+            QJsonObject{{"id", remoteId}, {"name", "Devbox"}, {"address", "dev@hetzner.ts.net"}, {"pushEnabled", true}}};
+        rig.backend->sync()->syncNow();
+        QTRY_COMPARE(rig.backend->sync()->version(), 2);
+        QCOMPARE(qobject_cast<Host *>(rig.backend->hosts().at(0)), second);
+        QCOMPARE(qobject_cast<Host *>(rig.backend->hosts().at(1)), originalRemote);
+        QVERIFY(originalRemote->connected());
+        QCOMPARE(originalRemote->name(), QString("Devbox"));
+        QCOMPARE(second->name(), QString("Workstation"));
+
+        // Simulate a 409 Conflict: server advances behind client's back, then client adds a host.
+        const QString otherId = QStringLiteral("22222222-2222-4222-8222-222222222222");
+        hub.version = 3;
+        hub.computers.append(QJsonObject{{"id", otherId}, {"name", "Mac Studio"}, {"address", "mike@studio.ts.net"}});
+        QCOMPARE(rig.backend->addHost("dev@newbox.ts.net"), QString());
+        QTRY_COMPARE(rig.backend->sync()->version(), 4);
+        QCOMPARE(hub.conflictCount, 1);
+        QCOMPARE(hub.computers.size(), 4);
+        // Unknown fields on existing computers are preserved across PUTs.
+        bool preservedExtra = false;
+        bool hasMacStudio = false;
+        bool hasNewbox = false;
+        for (const QJsonValue &val : std::as_const(hub.computers)) {
+            const QJsonObject obj = val.toObject();
+            if (obj.value("id").toString() == remoteId)
+                preservedExtra = obj.value("pushEnabled").toBool();
+            if (obj.value("id").toString() == otherId)
+                hasMacStudio = true;
+            if (obj.value("address").toString() == "dev@newbox.ts.net")
+                hasNewbox = true;
+        }
+        QVERIFY(preservedExtra);
+        QVERIFY(hasMacStudio);
+        QVERIFY(hasNewbox);
+
+        // Rename, reorder, and remove push PUT /v1/directory.
+        rig.backend->renameHost(otherId, "Studio");
+        QTRY_COMPARE(rig.backend->sync()->version(), 5);
+        QCOMPARE(qobject_cast<Host *>(rig.backend->host(otherId))->name(), QString("Studio"));
+
+        rig.backend->moveHost(otherId, 0);
+        QTRY_COMPARE(rig.backend->sync()->version(), 6);
+        QCOMPARE(qobject_cast<Host *>(rig.backend->hosts().at(0))->directoryId(), otherId);
+
+        rig.backend->removeHost("dev@newbox.ts.net");
+        QTRY_COMPARE(rig.backend->sync()->version(), 7);
+        QCOMPARE(hub.computers.size(), 3);
+        QVERIFY(!rig.backend->host("dev@newbox.ts.net"));
+
+        // Offline startup uses cached directory from sync.json.
+        hub.server.close();
+        rig.backend.reset();
+        rig.startWindow();
+        QTRY_COMPARE(rig.backend->hosts().size(), 3);
+        QCOMPARE(qobject_cast<Host *>(rig.backend->hosts().at(0))->name(), QString("Studio"));
+        QVERIFY(qobject_cast<Host *>(rig.backend->hosts().at(1))->isLocal());
+        QCOMPARE(qobject_cast<Host *>(rig.backend->hosts().at(1))->name(), QString("Workstation"));
+
+        // Sign out clears token and restores unsynced state.
+        rig.backend->sync()->signOut();
+        QVERIFY(!rig.backend->sync()->isSignedIn());
+        QCOMPARE(rig.backend->hosts().size(), 1);
+        QVERIFY(qobject_cast<Host *>(rig.backend->hosts().at(0))->isLocal());
+
+        stopCrewd(far.path() + "/remote.sock");
+        qunsetenv("CREW_SSH");
+    }
+
+    void syncBrowserSignInFlowEndToEnd() {
+        FakeHub hub;
+        hub.version = 1;
+        hub.computers = QJsonArray{
+            QJsonObject{{"id", "33333333-3333-4333-8333-333333333333"}, {"name", "Box"}, {"address", "dev@box.ts.net"}}};
+
+        QTemporaryDir dir;
+        SyncClient sync(dir.path() + "/sync.json");
+        QUrl openedUrl;
+        sync.setUrlOpener([&](const QUrl &url) {
+            openedUrl = url;
+            return true;
+        });
+
+        const auto sendCallback = [](quint16 port, const QByteArray &pathAndQuery) -> QByteArray {
+            QTcpSocket client;
+            client.connectToHost(QHostAddress::LocalHost, port);
+            if (!client.waitForConnected(2000))
+                return {};
+            client.write("GET " + pathAndQuery + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            client.flush();
+            QByteArray resp;
+            QElapsedTimer timer;
+            timer.start();
+            while (timer.elapsed() < 2000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (client.bytesAvailable())
+                    resp.append(client.readAll());
+                if (client.state() == QAbstractSocket::UnconnectedState && !client.bytesAvailable())
+                    break;
+            }
+            return resp;
+        };
+
+        // Invalid state nonce is rejected with 400.
+        QCOMPARE(sync.startBrowserSignIn(hub.url()), QString());
+        QVERIFY(sync.isSigningIn());
+        QVERIFY(sync.authPort() > 0);
+        const QByteArray badResp = sendCallback(sync.authPort(), "/callback?code=code-123&state=wrong-state");
+        QVERIFY2(badResp.startsWith("HTTP/1.1 400"), badResp.constData());
+        QVERIFY(!sync.isSignedIn());
+        QVERIFY(!sync.error().isEmpty());
+
+        // Valid callback exchanges code, saves token + email, and fetches directory.
+        QCOMPARE(sync.startBrowserSignIn(hub.url()), QString());
+        QVERIFY(sync.isSigningIn());
+        const QUrlQuery loginQuery(openedUrl);
+        const QString state = loginQuery.queryItemValue("state");
+        const QString redirectUri = loginQuery.queryItemValue("redirect_uri", QUrl::FullyDecoded);
+        QVERIFY(!state.isEmpty());
+        QCOMPARE(redirectUri, QStringLiteral("http://127.0.0.1:%1/callback").arg(sync.authPort()));
+
+        const QByteArray okResp = sendCallback(
+            sync.authPort(), QByteArray("/callback?code=code-123&state=") + state.toUtf8());
+        QVERIFY2(okResp.startsWith("HTTP/1.1 200"), okResp.constData());
+        QVERIFY(okResp.contains("Signed in to Crew"));
+
+        QTRY_VERIFY(sync.isSignedIn());
+        QCOMPARE(sync.email(), hub.email);
+        QCOMPARE(sync.token(), hub.expectedToken);
+        QCOMPARE(hub.exchangeCount, 1);
+        QCOMPARE(hub.lastExchangeBody.value("code").toString(), QString("code-123"));
+        QVERIFY(!hub.lastExchangeBody.value("label").toString().isEmpty());
+        QTRY_VERIFY(sync.hasDirectory());
+        QCOMPARE(sync.computers().size(), 1);
+
+        // Logout hits /v1/auth/logout.
+        sync.signOut();
+        QTRY_COMPARE(hub.logoutCount, 1);
+    }
+
+    void syncResolvesSshAliasesAndTailscaleAndMigrates() {
+        // Pure parser tests for ssh -G output.
+        QCOMPARE(SyncClient::parseSshConfigOutput("user dev\nhostname hetzner.tail.ts.net\nport 22\n"),
+                 QString("dev@hetzner.tail.ts.net"));
+        QCOMPARE(SyncClient::parseSshConfigOutput("user admin\nhostname box.example.com\nport 2222\n"),
+                 QString("admin@box.example.com:2222"));
+        QCOMPARE(SyncClient::parseSshConfigOutput("user mike\nhostname 10.0.2.2\nport 22\n"), QString());
+        QCOMPARE(SyncClient::parseSshConfigOutput("user mike\nhostname 127.0.0.1\nport 22\n"), QString());
+        QCOMPARE(SyncClient::parseSshConfigOutput("user mike\nhostname ::1\nport 22\n"), QString());
+        QCOMPARE(SyncClient::parseSshConfigOutput("user mike\nhostname localhost\nport 22\n"), QString());
+
+        // Pure parser test for tailscale status --json.
+        const QByteArray tsJson = R"({"Self":{"DNSName":"mini-pc.tail8ec48c.ts.net."}})";
+        QCOMPARE(SyncClient::parseTailscaleStatus(tsJson, "mike"), QString("mike@mini-pc.tail8ec48c.ts.net"));
+        QCOMPARE(SyncClient::parseTailscaleStatus(R"({"Self":{}})", "mike"), QString());
+
+        // End-to-end migration & self-add with fake ssh (-G + crewd) and fake tailscale.
+        QTemporaryDir tools;
+        const QString fakeTs = tools.path() + "/tailscale";
+        QVERIFY(write(fakeTs, "#!/bin/sh\necho '{\"Self\":{\"DNSName\":\"my-host.tail.ts.net.\"}}'\n"));
+        QFile::setPermissions(fakeTs, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("CREW_TAILSCALE", fakeTs.toLocal8Bit());
+
+        const QString fakeSshPath = tools.path() + "/ssh";
+        QVERIFY(write(fakeSshPath,
+                      "#!/bin/sh\n"
+                      "if [ \"$1\" = \"-G\" ]; then\n"
+                      "  for last; do :; done\n"
+                      "  if [ \"$last\" = \"hetzner\" ]; then\n"
+                      "    printf 'user dev\\nhostname hetzner.tail.ts.net\\nport 2222\\n'\n"
+                      "  elif [ \"$last\" = \"utm\" ]; then\n"
+                      "    printf 'user mike\\nhostname 10.0.2.2\\nport 22\\n'\n"
+                      "  fi\n"
+                      "  exit 0\n"
+                      "fi\n"
+                      "exec '" CREWD_PROGRAM "' --stdio --socket '" + tools.path().toUtf8()
+                          + "/hetzner.sock' --state '" + tools.path().toUtf8() + "/hetzner'\n"));
+        QFile::setPermissions(fakeSshPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("CREW_SSH", fakeSshPath.toLocal8Bit());
+
+        const QString suggested = SyncClient::suggestSelfAddress();
+        QVERIFY2(suggested.endsWith("@my-host.tail.ts.net"), qPrintable(suggested));
+
+        FakeHub hub;
+        hub.version = 0;
+        hub.computers = QJsonArray{};
+
+        Rig rig;
+        QVERIFY(QDir(rig.dir.path()).mkpath("window"));
+        QVERIFY(write(rig.dir.path() + "/window/window.json", R"({"hosts": ["hetzner", "utm"]})"));
+        rig.startWindow();
+        QTRY_VERIFY(rig.local()->connected());
+        auto *hetznerHost = qobject_cast<Host *>(rig.backend->host("hetzner"));
+        QVERIFY(hetznerHost);
+        QTRY_VERIFY_WITH_TIMEOUT(hetznerHost->connected(), 10000);
+        const QString remoteCrewdId = hetznerHost->crewdId();
+        QVERIFY(!remoteCrewdId.isEmpty());
+
+        QCOMPARE(rig.backend->sync()->configureToken(hub.url(), hub.expectedToken), QString());
+        QTRY_VERIFY(rig.backend->sync()->hasDirectory());
+        QVERIFY(rig.backend->canMigrate());
+        QVERIFY(rig.backend->needsSelfAdd());
+
+        QCOMPARE(rig.backend->migrateLocalHosts(), QString());
+        QTRY_COMPARE(rig.backend->sync()->version(), 1);
+        QVERIFY(!rig.backend->canMigrate());
+        QVERIFY(!rig.backend->needsSelfAdd());
+        // Should have uploaded self + hetzner, skipping utm (10.0.2.2).
+        QCOMPARE(hub.computers.size(), 2);
+        QCOMPARE(hub.computers.at(0).toObject().value("id").toString(),
+                 QString::fromStdString(rig.crewd().id()));
+        QVERIFY(hub.computers.at(0).toObject().value("address").toString().endsWith("@my-host.tail.ts.net"));
+        QCOMPARE(hub.computers.at(1).toObject().value("id").toString(), remoteCrewdId);
+        QCOMPARE(hub.computers.at(1).toObject().value("name").toString(), QString("hetzner"));
+        QCOMPARE(hub.computers.at(1).toObject().value("address").toString(), QString("dev@hetzner.tail.ts.net:2222"));
+
+        // Removing self from hub sets needsSelfAdd = true; addThisComputer adds it back.
+        hub.version = 2;
+        hub.computers = QJsonArray{hub.computers.at(1)};
+        rig.backend->sync()->syncNow();
+        QTRY_COMPARE(rig.backend->sync()->version(), 2);
+        QVERIFY(rig.backend->needsSelfAdd());
+        QCOMPARE(rig.backend->addThisComputer("My Mac", "mike@mac.tail.ts.net"), QString());
+        QTRY_COMPARE(rig.backend->sync()->version(), 3);
+        QVERIFY(!rig.backend->needsSelfAdd());
+        QCOMPARE(rig.local()->name(), QString("My Mac"));
+
+        rig.backend.reset();
+        stopCrewd(tools.path() + "/hetzner.sock");
+        qunsetenv("CREW_SSH");
+        qunsetenv("CREW_TAILSCALE");
     }
 };
 

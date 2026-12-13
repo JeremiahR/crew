@@ -24,6 +24,8 @@ VTermScreen *palette() {
 
 Session::Session(Host *host, const QString &id, QObject *parent) : QObject(parent), m_host(host), m_id(id) {
     setSize(m_rows, m_cols);
+    if (m_host)
+        connect(m_host, &Host::nameChanged, this, &Session::metaChanged);
 }
 
 QString Session::agentName() const {

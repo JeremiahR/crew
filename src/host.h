@@ -24,9 +24,13 @@ class Session;
 class Host : public QObject {
     Q_OBJECT
     // "local" for this computer; for another, how ssh reaches it (an alias
-    // from ~/.ssh/config, or user@host).
+    // from ~/.ssh/config, or user@host), or its directory UUID when synced.
     Q_PROPERTY(QString key READ key CONSTANT)
     Q_PROPERTY(QString name READ name NOTIFY nameChanged)
+    Q_PROPERTY(QString displayName READ displayName NOTIFY nameChanged)
+    Q_PROPERTY(QString crewdId READ crewdId NOTIFY crewdIdChanged)
+    Q_PROPERTY(QString address READ address NOTIFY addressChanged)
+    Q_PROPERTY(QString directoryId READ directoryId NOTIFY directoryIdChanged)
     Q_PROPERTY(bool local READ isLocal CONSTANT)
     // connecting, connected, installing (crewd, there) or offline.
     Q_PROPERTY(QString status READ status NOTIFY stateChanged)
@@ -73,7 +77,14 @@ public:
 
     QString key() const { return m_key; }
     QString name() const;
-    bool isLocal() const { return m_key == QLatin1String("local"); }
+    QString displayName() const { return m_displayName; }
+    void setDisplayName(const QString &name);
+    QString crewdId() const { return m_crewdId; }
+    QString address() const { return m_address; }
+    void setAddress(const QString &address);
+    QString directoryId() const { return m_directoryId; }
+    void setDirectoryId(const QString &id);
+    bool isLocal() const { return m_local; }
     QString status() const { return m_status; }
     bool connected() const { return m_status == QLatin1String("connected"); }
     QString error() const { return m_error; }
@@ -98,6 +109,9 @@ public:
 
 signals:
     void nameChanged();
+    void crewdIdChanged();
+    void addressChanged();
+    void directoryIdChanged();
     void stateChanged();
     void recentDirectoriesChanged();
     // The list of agents, or their order, has changed.
@@ -116,6 +130,8 @@ private:
     void installFinished(int exitCode);
 
     QString m_key;
+    bool m_local = false;
+    QString m_displayName, m_crewdId, m_address, m_directoryId;
     QStringList m_command;
     QString m_socketPath;
     QProcess *m_process = nullptr;

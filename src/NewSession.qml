@@ -72,13 +72,15 @@ Rectangle {
     }
 
     function addHost() {
-        const problem = backend.addHost(hostField.text)
+        const typed = hostField.text.trim()
+        const problem = backend.addHost(typed)
         if (problem.length) {
             error = problem
             return
         }
         addingHost = false
-        pickHost(hostField.text.trim())
+        const added = backend.host(typed)
+        pickHost(added ? added.key : typed)
         hostField.text = ""
     }
 

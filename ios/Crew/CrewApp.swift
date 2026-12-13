@@ -4,12 +4,16 @@ import SwiftUI
 struct CrewApp: App {
     @State private var model: AppModel
     @State private var voice: VoiceModel
+    @State private var sync: SyncModel
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let model = AppModel()
+        let sync = SyncModel(app: model)
+        model.sync = sync
         _model = State(initialValue: model)
         _voice = State(initialValue: VoiceModel(app: model))
+        _sync = State(initialValue: sync)
     }
 
     var body: some Scene {
@@ -25,7 +29,9 @@ struct CrewApp: App {
             .sheet(isPresented: $voice.showingSettings) { VoiceSettingsSheet() }
             .environment(model)
             .environment(voice)
+            .environment(sync)
             .tint(.crewAccent)
+            .task { sync.becameActive() }
         }
         .onChange(of: scenePhase) { _, phase in
             // iOS closes the connections soon after the app leaves the
@@ -34,8 +40,12 @@ struct CrewApp: App {
             // is on, the app keeps running (background audio) and keeps
             // its connections, so it can hear and answer the agents.
             switch phase {
-            case .active: model.connectAll()
-            case .background: if !voice.isOn { model.disconnectAll() }
+            case .active:
+                model.connectAll()
+                sync.becameActive()
+            case .background:
+                sync.wentToBackground()
+                if !voice.isOn { model.disconnectAll() }
             default: break
             }
         }

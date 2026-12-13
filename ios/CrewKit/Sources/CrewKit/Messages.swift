@@ -5,12 +5,15 @@ public struct Welcome: Equatable, Sendable {
     public var version: Int
     /// crewd's own version, such as "0.3.0". Empty from crewds before it.
     public var crewdVersion: String
+    /// This computer's stable id, made once by crewd. Empty from older crewds.
+    public var id: String
     public var host: String
     public var home: String
 
     init(_ message: CBOR) {
         version = message["v"].intValue
         crewdVersion = message["version"].string
+        id = message["id"].string
         host = message["host"].string
         home = message["home"].string
     }

@@ -214,8 +214,8 @@ final class AppAgents: VoiceAgentSource {
 
     private func find(_ id: String) -> (HostModel, String)? {
         MainActor.assumeIsolated {
-            guard let app, let slash = id.firstIndex(of: "/"), let computer = UUID(uuidString: String(id[..<slash])),
-                  let host = app.host(computer) else { return nil }
+            guard let app, let slash = id.firstIndex(of: "/"),
+                  let host = app.host(String(id[..<slash])) else { return nil }
             return (host, String(id[id.index(after: slash)...]))
         }
     }
@@ -227,7 +227,7 @@ final class AppAgents: VoiceAgentSource {
                 let reachable = host.state == .connected
                 let tellsWaiting = Self.tellsWaiting(host.connection.welcome?.crewdVersion ?? "")
                 return host.agents.map { agent in
-                    VoiceAgent(id: "\(host.computer.id.uuidString)/\(agent.id)", name: agent.name,
+                    VoiceAgent(id: "\(host.computer.id)/\(agent.id)", name: agent.name,
                                agent: agent.agentName, folder: host.displayPath(agent.directory), computer: host.name,
                                state: VoiceAgent.state(of: agent, reachable: reachable),
                                question: agent.message, kind: agent.kind, failed: agent.failed,
@@ -247,7 +247,7 @@ final class AppAgents: VoiceAgentSource {
     var focusedAgent: String? {
         MainActor.assumeIsolated {
             guard let ref = app?.path.last else { return nil }
-            return "\(ref.computer.uuidString)/\(ref.agent)"
+            return "\(ref.computer)/\(ref.agent)"
         }
     }
 

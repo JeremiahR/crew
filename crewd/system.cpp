@@ -40,10 +40,24 @@ std::string hostName() {
 std::string newUuid() {
     unsigned char bytes[16] = {};
     bool filled = false;
+#ifdef __APPLE__
+    ::arc4random_buf(bytes, sizeof bytes);
+    filled = true;
+#else
     if (const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC); fd >= 0) {
-        filled = ::read(fd, bytes, sizeof bytes) == ssize_t(sizeof bytes);
+        size_t got = 0;
+        while (got < sizeof bytes) {
+            const ssize_t n = ::read(fd, bytes + got, sizeof bytes - got);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            got += size_t(n);
+        }
         ::close(fd);
+        filled = got == sizeof bytes;
     }
+#endif
     if (!filled) {
         // Not secret, only unique: the time and the process will do.
         uint64_t seed = uint64_t(nowMs()) * 6364136223846793005ull ^ uint64_t(::getpid());
@@ -59,6 +73,21 @@ std::string newUuid() {
                   bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
                   bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
     return text;
+}
+
+bool isValidUuid(const std::string &text) {
+    if (text.size() != 36)
+        return false;
+    for (size_t i = 0; i < 36; ++i) {
+        const char c = text[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-')
+                return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string cleanPath(const std::string &path) {

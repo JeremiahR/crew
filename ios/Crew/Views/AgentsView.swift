@@ -4,6 +4,7 @@ import SwiftUI
 /// Home: every agent on every computer, the ones waiting for you first.
 struct AgentsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SyncModel.self) private var sync
     @State private var showingComputers = false
     @State private var showingNewAgent = false
     @State private var renaming: AppModel.Entry?
@@ -99,7 +100,10 @@ struct AgentsView: View {
                 }
             }
         }
-        .refreshable { model.connectAll() }
+        .refreshable {
+            model.connectAll()
+            await sync.syncNow()
+        }
     }
 
     private func row(_ entry: AppModel.Entry, showComputer: Bool) -> some View {

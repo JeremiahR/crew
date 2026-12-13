@@ -41,6 +41,11 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # The voice supervisor keeps talking with the phone locked.
         UIBackgroundModes: [audio]
+        # Callback URL scheme for Cloudflare Access sync sign-in (crew://auth).
+        CFBundleURLTypes:
+          - CFBundleURLName: com.hudack.crew
+            CFBundleURLSchemes:
+              - crew
     dependencies:
       - package: CrewKit
         product: CrewKit

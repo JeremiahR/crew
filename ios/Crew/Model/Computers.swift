@@ -3,12 +3,12 @@ import Foundation
 
 /// A computer the phone connects to.
 struct Computer: Codable, Identifiable, Hashable {
-    var id = UUID()
+    var id: String = UUID().uuidString.lowercased()
     /// What it's called here, such as "Hetzner".
     var name: String
     /// `user@host` or `user@host:port`.
     var address: String
-    /// The host key it presented the first time, pinned.
+    /// The host key it presented the first time, pinned. Local only (never synced).
     var hostKey: String?
 
     var endpoint: SSHEndpoint? { SSHEndpoint(parsing: address) }
@@ -36,6 +36,6 @@ enum ComputerStore {
 
 /// Which agent, on which computer.
 struct AgentRef: Hashable {
-    var computer: UUID
+    var computer: String
     var agent: String
 }

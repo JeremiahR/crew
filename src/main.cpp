@@ -2,6 +2,7 @@
 // listed down the left of one window. The agents run in crewd, on this
 // computer or others, and keep running when the window closes.
 
+#include <QFileOpenEvent>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
@@ -70,11 +71,28 @@ int main(int argc, char *argv[]) {
     BackendAgents agents(&backend);
     Voice voice(&agents, Voice::fromEnvironment());
 
+    // Forward crew://auth?... custom URL callbacks (macOS) to SyncClient.
+    struct UrlHandler : QObject {
+        SyncClient *sync;
+        explicit UrlHandler(SyncClient *s, QObject *parent = nullptr) : QObject(parent), sync(s) {}
+        bool eventFilter(QObject *watched, QEvent *event) override {
+            if (event->type() == QEvent::FileOpen) {
+                const QUrl url = static_cast<QFileOpenEvent *>(event)->url();
+                if (sync && sync->handleCallbackUrl(url))
+                    return true;
+            }
+            return QObject::eventFilter(watched, event);
+        }
+    };
+    UrlHandler urlHandler(backend.sync());
+    app.installEventFilter(&urlHandler);
+
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("sync", backend.sync());
     engine.rootContext()->setContextProperty("voice", &voice);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())

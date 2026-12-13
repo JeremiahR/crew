@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "crew-sync-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-13",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "crew-sync",
+      // Replace with the UUID returned by `npx wrangler d1 create crew-sync`
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    // Cloudflare Access team domain, e.g. "yourteam.cloudflareaccess.com"
+    "CF_ACCESS_TEAM_DOMAIN": "",
+    // Cloudflare Access Application Audience (AUD) tag for /auth/login
+    "CF_ACCESS_AUD": ""
+  }
+}

@@ -14,6 +14,8 @@ std::string homePath();
 std::string hostName();
 // A random UUID, as text without braces.
 std::string newUuid();
+// Whether text is a canonical lowercase UUID (8-4-4-4-12 hex).
+bool isValidUuid(const std::string &text);
 
 // The path without ".", "..", or repeated and trailing slashes.
 std::string cleanPath(const std::string &path);

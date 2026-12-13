@@ -60,7 +60,7 @@ The client speaks first:
 A crewd of the same version answers with `welcome`, then the list of agents:
 
 ```
-← {t: "welcome", v: 1, version: "0.3.0", host: "fulldna-devbox", home: "/home/dev", pid: 4242}
+← {t: "welcome", v: 1, version: "0.4.0", id: "550e8400-e29b-41d4-a716-446655440000", host: "fulldna-devbox", home: "/home/dev", pid: 4242}
 ← {t: "sessions", list: [...], recent: [...]}
 ```
 
@@ -68,6 +68,7 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | --- | --- |
 | `v` | Protocol version. |
 | `version` | crewd's own version (0.3.0 on). Informational. |
+| `id` | Persistent lowercase UUIDv4 identifying this computer (from `~/.config/crew/id`). Optional (omitted by older crewds). |
 | `host` | The computer's hostname, to show. |
 | `home` | The user's home folder there, to show paths as `~/…`. |
 | `pid` | crewd's process id. Informational. |

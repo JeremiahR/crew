@@ -28,6 +28,7 @@ struct ComputersView: View {
                     .onMove { model.move(from: $0, to: $1) }
                     Button("Add a computer", systemImage: "plus") { adding = true }
                 }
+                SyncSection()
                 PhoneKeySection()
             }
             .navigationTitle("Computers")
@@ -38,6 +39,104 @@ struct ComputersView: View {
             }
             .sheet(isPresented: $adding) { AddComputerView() }
         }
+    }
+}
+
+/// Syncs the computer directory with a Crew hub.
+struct SyncSection: View {
+    @Environment(SyncModel.self) private var sync
+    @State private var showingToken = false
+    @State private var token = ""
+
+    var body: some View {
+        @Bindable var sync = sync
+        Section {
+            if sync.isSignedIn {
+                LabeledContent("Hub", value: sync.parsedHubURL?.host ?? sync.hubURLText)
+                LabeledContent("Account", value: sync.email.isEmpty ? "Bearer token" : sync.email)
+                if sync.isSyncing {
+                    HStack {
+                        Text("Status")
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                    }
+                } else if let syncedAt = sync.lastSyncedAt {
+                    LabeledContent("Last synced", value: syncedAt.formatted(date: .omitted, time: .shortened))
+                }
+                if sync.canUploadExisting {
+                    Button("Upload existing computers", systemImage: "icloud.and.arrow.up") {
+                        sync.uploadExistingComputers()
+                    }
+                    .disabled(sync.isSyncing)
+                }
+                Button("Sync now", systemImage: "arrow.triangle.2.circlepath") {
+                    Task { await sync.syncNow() }
+                }
+                .disabled(sync.isSyncing)
+                Button("Sign out", role: .destructive) {
+                    sync.signOut()
+                }
+            } else {
+                TextField("Hub URL, e.g. https://hub.example.com", text: $sync.hubURLText)
+                    .font(.body.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .textContentType(.URL)
+                Button {
+                    sync.signInWithBrowser()
+                } label: {
+                    HStack {
+                        Label("Sign in with browser", systemImage: "safari")
+                        if sync.isAuthenticating {
+                            Spacer()
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(sync.parsedHubURL == nil || sync.isAuthenticating)
+
+                DisclosureGroup("Use a bearer token", isExpanded: $showingToken) {
+                    SecureField("Paste bearer token", text: $token)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit(connectWithToken)
+                    Button {
+                        if let pasted = UIPasteboard.general.string {
+                            token = SyncStore.cleanToken(pasted)
+                        }
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                    }
+                    Button("Connect with token", action: connectWithToken)
+                        .disabled(sync.parsedHubURL == nil || SyncStore.cleanToken(token).isEmpty)
+                }
+            }
+        } header: {
+            Text("Sync")
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                if let error = sync.lastError {
+                    Text(error).foregroundStyle(.orange)
+                }
+                if sync.canUploadExisting {
+                    Text("The hub directory is empty. Upload this phone's computers to share them with your other devices.")
+                } else if sync.isSignedIn {
+                    Text("Only computer names and SSH addresses are synced. Host keys stay pinned on this phone.")
+                } else {
+                    Text("Syncs your list of computers across your Mac, Linux windows, and iPhone. Terminal traffic and host keys never go through the hub.")
+                }
+            }
+        }
+    }
+
+    private func connectWithToken() {
+        let cleaned = SyncStore.cleanToken(token)
+        guard sync.parsedHubURL != nil, !cleaned.isEmpty else { return }
+        sync.connectWithToken(cleaned)
+        token = ""
+        showingToken = false
     }
 }
 
@@ -72,7 +171,7 @@ struct PhoneKeySection: View {
 }
 
 struct ComputerDetail: View {
-    let id: UUID
+    let id: String
     @Environment(AppModel.self) private var model
     @State private var name = ""
 

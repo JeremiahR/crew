@@ -78,7 +78,8 @@ bool hasRollout(const std::string &folder, const std::string &suffix, int depth)
 
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
                std::map<std::string, Strings> programs)
-    : m_stateFile(stateDirectory + "/sessions.json"), m_socketPath(socketPath), m_programs(std::move(programs)) {
+    : m_stateFile(stateDirectory + "/sessions.json"), m_idFile(stateDirectory + "/id"), m_socketPath(socketPath),
+      m_programs(std::move(programs)) {
     // Saving waits for a quiet moment, so dragging through a rename or a
     // reorder writes the file once.
     m_saveLater.setSingleShot(true);
@@ -101,6 +102,7 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
 
     m_codexWatch.setInterval(2000);
     m_codexWatch.setCallback([this] { findCodexConversations(); });
+    loadId();
     load();
 }
 
@@ -339,6 +341,7 @@ void Daemon::handle(Client *client, const Value &message) {
         send(client, Value::map({{"t", "welcome"},
                                  {"v", protocolVersion},
                                  {"version", version},
+                                 {"id", m_id},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
@@ -826,6 +829,20 @@ void Daemon::remember(const std::string &directory) {
 }
 
 void Daemon::saveLater() { m_saveLater.start(); }
+
+void Daemon::loadId() {
+    std::string contents;
+    if (readFile(m_idFile, &contents)) {
+        const std::string candidate = trimmed(contents);
+        if (isValidUuid(candidate)) {
+            m_id = candidate;
+            return;
+        }
+    }
+    m_id = newUuid();
+    makePath(parentPath(m_idFile));
+    writeFileAtomically(m_idFile, m_id + "\n");
+}
 
 void Daemon::load() {
     std::string contents;

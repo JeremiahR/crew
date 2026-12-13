@@ -12,13 +12,66 @@ Rectangle {
 
     property string keyMessage: ""
     property bool keyFailed: false
+    property string syncMessage: ""
+    property bool syncFailed: false
+    property bool showTokenField: false
 
     function open() {
         keyField.text = ""
         keyMessage = ""
         keyFailed = false
+        syncMessage = ""
+        syncFailed = false
+        showTokenField = false
+        tokenField.text = ""
+        if (sync.hubUrl.length)
+            hubUrlField.text = sync.hubUrl
+        prefillSelfAdd()
         visible = true
         sheet.forceActiveFocus()
+    }
+
+    function prefillSelfAdd() {
+        if (!selfNameField.text.length)
+            selfNameField.text = backend.defaultComputerName()
+        if (!selfAddressField.text.length)
+            selfAddressField.text = backend.suggestSelfAddress()
+    }
+
+    function startSignIn() {
+        const problem = sync.startBrowserSignIn(hubUrlField.text)
+        syncFailed = problem.length > 0
+        syncMessage = problem
+    }
+
+    function saveToken() {
+        const problem = sync.configureToken(hubUrlField.text, tokenField.text)
+        syncFailed = problem.length > 0
+        syncMessage = syncFailed ? problem : qsTr("Saved.")
+        if (!syncFailed) {
+            tokenField.text = ""
+            showTokenField = false
+        }
+    }
+
+    function migrateHosts() {
+        const problem = backend.migrateLocalHosts()
+        syncFailed = problem.length > 0
+        syncMessage = problem
+    }
+
+    function addSelf() {
+        const problem = backend.addThisComputer(selfNameField.text, selfAddressField.text)
+        syncFailed = problem.length > 0
+        syncMessage = problem
+    }
+
+    Connections {
+        target: backend
+        function onSyncStateChanged() {
+            if (settings.visible && backend.needsSelfAdd)
+                settings.prefillSelfAdd()
+        }
     }
 
     function saveKey() {
@@ -306,6 +359,313 @@ Rectangle {
                 }
                 Hint {
                     text: qsTr("Also %1 and %2.").arg(win.keyLabel("Ctrl+=")).arg(win.keyLabel("Ctrl+-"))
+                }
+
+                Heading { text: qsTr("Sync") }
+                Hint {
+                    objectName: "syncStatus"
+                    Layout.topMargin: 10
+                    color: win.dim
+                    text: sync.signedIn
+                          ? (sync.email.length
+                             ? qsTr("Signed in as %1 at %2.").arg(sync.email).arg(sync.hubUrl)
+                             : qsTr("Connected to %1.").arg(sync.hubUrl))
+                          : sync.signingIn
+                          ? qsTr("Finish signing in in your browser…")
+                          : qsTr("Sync your list of computers across devices using a Crew hub.")
+                }
+
+                // Signed-out controls: hub URL, browser sign-in, or direct bearer token.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: !sync.signedIn
+                    spacing: 0
+
+                    FieldLabel { text: qsTr("Hub URL") }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 32
+                        radius: win.smallRadius
+                        color: win.bg
+                        border.color: hubUrlField.activeFocus ? theme.accent : win.line
+
+                        TextInput {
+                            id: hubUrlField
+                            objectName: "hubUrlField"
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: win.ink
+                            selectionColor: theme.accent
+                            selectedTextColor: theme.accentForeground
+                            font.pixelSize: 13
+                            font.family: theme.fixedFamily
+                            clip: true
+                            selectByMouse: true
+                            onTextEdited: settings.syncMessage = ""
+                            Keys.onReturnPressed: settings.showTokenField ? settings.saveToken() : settings.startSignIn()
+                            Keys.onEnterPressed: settings.showTokenField ? settings.saveToken() : settings.startSignIn()
+                            Keys.onEscapePressed: win.dismiss()
+
+                            Text {
+                                visible: !hubUrlField.text.length
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "https://crew.example.com"
+                                color: win.faint
+                                font: hubUrlField.font
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 10
+                        spacing: 8
+
+                        FlatButton {
+                            objectName: "syncSignIn"
+                            primary: !sync.signingIn && hubUrlField.text.trim().length > 0
+                            enabled: sync.signingIn || hubUrlField.text.trim().length > 0
+                            label: sync.signingIn ? qsTr("Cancel") : qsTr("Sign in")
+                            onClicked: sync.signingIn ? sync.cancelSignIn() : settings.startSignIn()
+                        }
+                        FlatButton {
+                            objectName: "syncUseToken"
+                            checked: settings.showTokenField
+                            label: qsTr("Use a token")
+                            onClicked: {
+                                settings.showTokenField = !settings.showTokenField
+                                if (settings.showTokenField)
+                                    tokenField.forceActiveFocus()
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 10
+                        visible: settings.showTokenField
+                        spacing: 8
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 32
+                            radius: win.smallRadius
+                            color: win.bg
+                            border.color: tokenField.activeFocus ? theme.accent : win.line
+
+                            TextInput {
+                                id: tokenField
+                                objectName: "syncTokenField"
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: win.ink
+                                selectionColor: theme.accent
+                                selectedTextColor: theme.accentForeground
+                                font.pixelSize: 13
+                                font.family: theme.fixedFamily
+                                echoMode: TextInput.Password
+                                clip: true
+                                selectByMouse: true
+                                onTextEdited: settings.syncMessage = ""
+                                Keys.onReturnPressed: settings.saveToken()
+                                Keys.onEnterPressed: settings.saveToken()
+                                Keys.onEscapePressed: win.dismiss()
+
+                                Text {
+                                    visible: !tokenField.text.length
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: qsTr("Paste a bearer token")
+                                    color: win.faint
+                                    font: tokenField.font
+                                }
+                            }
+                        }
+                        FlatButton {
+                            objectName: "syncSaveToken"
+                            label: qsTr("Save")
+                            primary: hubUrlField.text.trim().length > 0 && tokenField.text.trim().length > 0
+                            enabled: hubUrlField.text.trim().length > 0 && tokenField.text.trim().length > 0
+                            onClicked: settings.saveToken()
+                        }
+                    }
+                }
+
+                // Signed-in controls: sync now, sign out, migration, and self-add.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: sync.signedIn
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.topMargin: 10
+                        spacing: 8
+
+                        FlatButton {
+                            objectName: "syncNow"
+                            label: sync.syncing ? qsTr("Syncing…") : qsTr("Sync now")
+                            enabled: !sync.syncing
+                            onClicked: sync.syncNow()
+                        }
+                        FlatButton {
+                            objectName: "syncSignOut"
+                            label: qsTr("Sign out")
+                            onClicked: {
+                                settings.syncMessage = ""
+                                sync.signOut()
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        objectName: "migrateBanner"
+                        Layout.fillWidth: true
+                        visible: backend.canMigrate
+                        implicitHeight: migrateColumn.implicitHeight + 24
+                        radius: win.smallRadius
+                        color: win.bg
+                        border.color: win.line
+
+                        ColumnLayout {
+                            id: migrateColumn
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: qsTr("Your hub has no computers yet. Upload the ones from this window?")
+                                color: win.ink
+                                font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                            }
+                            FlatButton {
+                                objectName: "migrateButton"
+                                primary: true
+                                label: qsTr("Upload existing computers")
+                                onClicked: settings.migrateHosts()
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        objectName: "selfAddCard"
+                        Layout.fillWidth: true
+                        visible: backend.needsSelfAdd
+                        implicitHeight: selfAddColumn.implicitHeight + 24
+                        radius: win.smallRadius
+                        color: win.bg
+                        border.color: win.line
+
+                        ColumnLayout {
+                            id: selfAddColumn
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: qsTr("This computer isn't in your synced list yet.")
+                                color: win.ink
+                                font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Rectangle {
+                                    Layout.preferredWidth: 160
+                                    Layout.preferredHeight: 32
+                                    radius: win.smallRadius
+                                    color: win.raised
+                                    border.color: selfNameField.activeFocus ? theme.accent : win.line
+
+                                    TextInput {
+                                        id: selfNameField
+                                        objectName: "selfNameField"
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        color: win.ink
+                                        selectionColor: theme.accent
+                                        selectedTextColor: theme.accentForeground
+                                        font.pixelSize: 13
+                                        clip: true
+                                        selectByMouse: true
+                                        onTextEdited: settings.syncMessage = ""
+                                        Keys.onReturnPressed: settings.addSelf()
+                                        Keys.onEnterPressed: settings.addSelf()
+                                        Keys.onEscapePressed: win.dismiss()
+
+                                        Text {
+                                            visible: !selfNameField.text.length
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: qsTr("Name")
+                                            color: win.faint
+                                            font: selfNameField.font
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 32
+                                    radius: win.smallRadius
+                                    color: win.raised
+                                    border.color: selfAddressField.activeFocus ? theme.accent : win.line
+
+                                    TextInput {
+                                        id: selfAddressField
+                                        objectName: "selfAddressField"
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        color: win.ink
+                                        selectionColor: theme.accent
+                                        selectedTextColor: theme.accentForeground
+                                        font.pixelSize: 13
+                                        font.family: theme.fixedFamily
+                                        clip: true
+                                        selectByMouse: true
+                                        onTextEdited: settings.syncMessage = ""
+                                        Keys.onReturnPressed: settings.addSelf()
+                                        Keys.onEnterPressed: settings.addSelf()
+                                        Keys.onEscapePressed: win.dismiss()
+
+                                        Text {
+                                            visible: !selfAddressField.text.length
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: qsTr("user@host")
+                                            color: win.faint
+                                            font: selfAddressField.font
+                                        }
+                                    }
+                                }
+                            }
+
+                            FlatButton {
+                                objectName: "selfAddButton"
+                                primary: true
+                                enabled: selfAddressField.text.trim().length > 0
+                                label: qsTr("Add this computer")
+                                onClicked: settings.addSelf()
+                            }
+                        }
+                    }
+                }
+
+                Hint {
+                    objectName: "syncMessage"
+                    visible: settings.syncMessage.length > 0 || sync.error.length > 0
+                    text: settings.syncMessage.length > 0 ? settings.syncMessage : sync.error
+                    color: (settings.syncFailed || sync.error.length > 0) ? win.amber : win.dim
                 }
             }
         }

@@ -23,8 +23,10 @@
 		A075BD3F04C992E70DAD9BBF /* CrewKit in Frameworks */ = {isa = PBXBuildFile; productRef = 41F8C2614BE486F3E8B7B199 /* CrewKit */; };
 		A4C9EE3A19D500FC7C1DCF29 /* CrewSSH in Frameworks */ = {isa = PBXBuildFile; productRef = 29C7A853B0406433BCC8A657 /* CrewSSH */; };
 		B4DABDA33542937FDFEC4CAD /* CrewApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */; };
+		B2C3D4E5F60718293A4B5C6D /* SyncModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* SyncModel.swift */; };
 		C498D1EA4379A2CED312D93A /* SPEC.md in Resources */ = {isa = PBXBuildFile; fileRef = 4F3F0A96DC90EE05AA09D42D /* SPEC.md */; };
 		CE5563242F8C8596CC58C9CF /* AgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4F16ECB79FDC06025EBE92B /* AgentView.swift */; };
+		D4E5F60718293A4B5C6D7E8F /* SyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3D4E5F60718293A4B5C6D7E /* SyncStore.swift */; };
 		DE61CFABBC7B57F48249C429 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEDDBF6383C681C9BF65947D /* Theme.swift */; };
 		E8C09AD98D2C2B0107B090BA /* prompt.md in Resources */ = {isa = PBXBuildFile; fileRef = 53A6EEA4C77854563DD8BB6D /* prompt.md */; };
 		E9939639E28204C4A6583C36 /* HostModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4DED7F75CCCF0E2F328FDB4 /* HostModel.swift */; };
@@ -48,9 +50,11 @@
 		827ED833F616C1E55BA8A150 /* Crew.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Crew.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8A7AD8CBD83C2F86C152CEBA /* VoiceAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudio.swift; sourceTree = "<group>"; };
 		8E773300747FEF9BEC7D9C4D /* VoiceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceViews.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B5C /* SyncModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncModel.swift; sourceTree = "<group>"; };
 		A296113FA06031665B38C8D6 /* KeyCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyCapture.swift; sourceTree = "<group>"; };
 		ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrewApp.swift; sourceTree = "<group>"; };
 		B4DED7F75CCCF0E2F328FDB4 /* HostModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostModel.swift; sourceTree = "<group>"; };
+		C3D4E5F60718293A4B5C6D7E /* SyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStore.swift; sourceTree = "<group>"; };
 		C5DE1633B689E581F24DAA00 /* NewAgentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewAgentView.swift; sourceTree = "<group>"; };
 		CA6952994F45C917B3F85E2D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F4F16ECB79FDC06025EBE92B /* AgentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentView.swift; sourceTree = "<group>"; };
@@ -168,6 +172,8 @@
 				2D264CDE910ED53D77D0D6F3 /* AppModel.swift */,
 				39ECDF33C9589286970287EF /* Computers.swift */,
 				B4DED7F75CCCF0E2F328FDB4 /* HostModel.swift */,
+				A1B2C3D4E5F60718293A4B5C /* SyncModel.swift */,
+				C3D4E5F60718293A4B5C6D7E /* SyncStore.swift */,
 			);
 			path = Model;
 			sourceTree = "<group>";
@@ -263,6 +269,8 @@
 				3BCEAAE0C2AA7D1618652928 /* InputBar.swift in Sources */,
 				4979BA57F57DD7C6B08CE714 /* KeyCapture.swift in Sources */,
 				29A4FB2940A30FE69CE1E01B /* NewAgentView.swift in Sources */,
+				B2C3D4E5F60718293A4B5C6D /* SyncModel.swift in Sources */,
+				D4E5F60718293A4B5C6D7E8F /* SyncStore.swift in Sources */,
 				3EDF5EFAD0737E77DAF89D12 /* TerminalView.swift in Sources */,
 				DE61CFABBC7B57F48249C429 /* Theme.swift in Sources */,
 				0D28D73926E27E132E710513 /* VoiceAudio.swift in Sources */,

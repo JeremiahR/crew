@@ -7,7 +7,7 @@ struct NewAgentView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("lastAgent") private var agentKind = "claude"
     @AppStorage("lastComputer") private var lastComputer = ""
-    @State private var computer: UUID?
+    @State private var computer: String?
     @State private var folder = ""
     @State private var skipPermissions = false
     @State private var suggestions: [String] = []
@@ -70,9 +70,9 @@ struct NewAgentView: View {
             }
             .onAppear {
                 let hosts = model.connectedHosts
-                computer = hosts.first { $0.computer.id.uuidString == lastComputer }?.computer.id ?? hosts.first?.computer.id
+                computer = hosts.first { $0.computer.id == lastComputer }?.computer.id ?? hosts.first?.computer.id
             }
-            .task(id: "\(computer?.uuidString ?? "")|\(folder)") { await suggest() }
+            .task(id: "\(computer ?? "")|\(folder)") { await suggest() }
         }
     }
 
@@ -100,7 +100,7 @@ struct NewAgentView: View {
             creating = false
             switch result {
             case .success(let id):
-                lastComputer = host.computer.id.uuidString
+                lastComputer = host.computer.id
                 dismiss()
                 model.path.append(AgentRef(computer: host.computer.id, agent: id))
             case .failure(let problem):
