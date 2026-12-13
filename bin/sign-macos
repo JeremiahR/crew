@@ -1,0 +1,43 @@
+#!/bin/bash
+# Signs an installed Crew.app, so macOS knows the next build as the same app:
+#   bin/sign-macos ~/Applications/Crew.app
+# `cmake --install` runs it. macOS keeps what it was allowed (the microphone)
+# with the app's signature, and one signed ad hoc is a new app at every build,
+# which asks again.
+#
+# It signs with the Apple Development certificate of the team in
+# CREW_SIGN_TEAM (the iPhone app's, unless set), and only that team's: a Mac
+# may hold others, an employer's say. Without one it signs ad hoc, which runs
+# as well but asks for the microphone after each build.
+set -euo pipefail
+
+app="${1:?usage: sign-macos Crew.app}"
+team="${CREW_SIGN_TEAM:-WH58B733LW}"
+id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+
+# The valid certificate whose team (its OU) is the one wanted, by SHA-1.
+identity=""
+for hash in $(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: /{print $2}'); do
+    subject="$(security find-certificate -a -c "Apple Development: " -Z -p 2>/dev/null \
+        | awk -v h="$hash" '/^SHA-1 hash:/{p=($3==h)} p' | openssl x509 -noout -subject -nameopt multiline 2>/dev/null || true)"
+    if grep -qE "organizationalUnitName *= *$team\$" <<<"$subject"; then
+        identity="$hash"
+        break
+    fi
+done
+
+if [ -n "$identity" ]; then
+    # Known by its team, not by the one certificate, which expires.
+    requirement="designated => identifier \"$id\" and anchor apple generic and certificate leaf[subject.OU] = \"$team\""
+    if codesign --force --timestamp=none --sign "$identity" "$app/Contents/MacOS/crewd" \
+        && codesign --force --timestamp=none --sign "$identity" --requirements "=$requirement" "$app" \
+        && codesign --verify --deep --strict "$app"; then
+        echo "Signed $app for team $team"
+        exit 0
+    fi
+    echo "sign-macos: couldn't sign with team $team's certificate (is the keychain locked?)." >&2
+else
+    echo "sign-macos: no Apple Development certificate of team $team." >&2
+fi
+echo "sign-macos: signing ad hoc, so macOS will ask for the microphone again after each build." >&2
+codesign --force --deep --sign - "$app"

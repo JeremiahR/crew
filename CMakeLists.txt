@@ -149,6 +149,9 @@ if(APPLE)
   # Crew.app there; bin/package-macos makes it self-contained with
   # macdeployqt, for a computer without Qt.
   install(TARGETS crew BUNDLE DESTINATION .)
+  # So macOS remembers what it was allowed from one build to the next.
+  install(CODE "execute_process(COMMAND \"${CMAKE_SOURCE_DIR}/bin/sign-macos\"
+    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/Crew.app\" COMMAND_ERROR_IS_FATAL ANY)")
   return()
 endif()
 install(TARGETS crew RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
