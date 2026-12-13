@@ -1085,6 +1085,13 @@ private slots:
         QVERIFY2(said.startsWith("crewd --stdio PATH=" + home.path() + "/.local/bin:"), qPrintable(said));
     }
 
+    void iPhoneReachesCrewdTheSameWay() {
+        QFile swift(CREW_SOURCE_DIR "/ios/CrewKit/Sources/CrewKit/Transport.swift");
+        QVERIFY(swift.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(swift.readAll())
+                    .contains("public let crewdRemoteCommand = #\"" + Backend::remoteCommand() + "\"#"));
+    }
+
     void hostSaysWhyItCantConnect() {
         Rig rig;
         QTemporaryDir far;
