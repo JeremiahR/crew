@@ -11,7 +11,7 @@ name: TestFlight
 on:
   push:
     branches: [master]
-    paths: [ios/**, share/voice/**, .github/workflows/testflight.yml]
+    paths: [ios/**, share/voice/**, .github/workflows/testflight.yml, .github/scripts/asc-certs.py]
   workflow_dispatch:
 
 permissions:
@@ -43,6 +43,15 @@ jobs:
         run: |
           printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
           chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Prune orphaned CI certificates and snapshot existing ones
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          python3 .github/scripts/asc-certs.py prune-api \
+            --key "$RUNNER_TEMP/AuthKey.p8" \
+            --snapshot "$RUNNER_TEMP/certs-before.json"
 
       - name: Archive
         env:
@@ -90,6 +99,18 @@ jobs:
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 
+      - name: Revoke ephemeral certificates created by this run
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          if [ -f "$RUNNER_TEMP/AuthKey.p8" ] && [ -f "$RUNNER_TEMP/certs-before.json" ]; then
+            python3 .github/scripts/asc-certs.py cleanup \
+              --key "$RUNNER_TEMP/AuthKey.p8" \
+              --snapshot "$RUNNER_TEMP/certs-before.json"
+          fi
+
       - name: Remove the API key
         if: always()
-        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/certs-before.json"
