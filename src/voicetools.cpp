@@ -296,6 +296,11 @@ void BackendAgents::focus(const QString &id) {
         m_backend->setCurrent(int(m_backend->sessions().indexOf(session)));
 }
 
+void BackendAgents::close(const QString &id) {
+    if (Session *session = find(id))
+        m_backend->close(int(m_backend->sessions().indexOf(session)));
+}
+
 QString BackendAgents::lastAsked() const {
     QString best;
     qint64 latest = -1;
@@ -356,9 +361,31 @@ void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &
         }
         m_agents->focus(agents[index].id);
         done({{"ok", true}}, tr("showed %1").arg(agents[index].name));
+    } else if (name == "close") {
+        close(args, done);
     } else {
         done({{"error", QStringLiteral("no tool called %1").arg(name)}}, {});
     }
+}
+
+void VoiceTools::close(const QJsonObject &args, const Done &done) {
+    const QList<voice::Agent> agents = m_agents->agents();
+    QJsonObject problem;
+    const int index = resolve(args.value("agent").toString(), agents, &problem);
+    if (index < 0) {
+        done(problem, {});
+        return;
+    }
+    const voice::Agent &agent = agents[index];
+    // Closing stops it, whatever it was doing: always read back first.
+    if (!args.value("confirmed").toBool()) {
+        const QString readback = QStringLiteral("Close %1 on %2? It stops the agent and takes it off the list.")
+                                     .arg(agent.name, agent.computer);
+        done({{"needs_confirmation", true}, {"readback", readback}}, tr("asked to confirm: %1").arg(readback));
+        return;
+    }
+    m_agents->close(agent.id);
+    done({{"ok", true}}, tr("closed %1").arg(agent.name));
 }
 
 void VoiceTools::read(const QJsonObject &args, const Done &done) {

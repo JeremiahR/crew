@@ -265,6 +265,7 @@ struct FakeAgents : VoiceAgents {
         log << "press " + id + " " + QString::fromLatin1(keys).replace("\x1b", "<esc>").replace("\r", "<cr>");
     }
     void focus(const QString &id) override { log << "focus " + id; }
+    void close(const QString &id) override { log << "close " + id; }
     QString lastAsked() const override { return asked; }
 };
 
@@ -1480,7 +1481,7 @@ private slots:
             names << value.toObject().value("name").toString();
             QCOMPARE(value.toObject().value("behavior").toString(), QString("NON_BLOCKING"));
         }
-        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus"}));
+        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus", "close"}));
 
         voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true};
         voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "needs you", "Allow Bash(rm -rf build)?", false};
@@ -1533,6 +1534,13 @@ private slots:
         QVERIFY(agents.log.isEmpty());
         QVERIFY(call("focus", {{"agent", "monorepo on devbox"}}).value("ok").toBool());
         QCOMPARE(agents.log.takeFirst(), QString("focus a6"));
+
+        // Closing always asks first.
+        QVERIFY(call("close", {{"agent", "monorepo on devbox"}}).value("needs_confirmation").toBool());
+        QVERIFY(response.value("readback").toString().startsWith("Close monorepo on devbox?"));
+        QVERIFY(agents.log.isEmpty());
+        QVERIFY(call("close", {{"agent", "monorepo on devbox"}, {"confirmed", true}}).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("close a6"));
 
         // Instructions go as typed; destructive ones need a yes first.
         QVERIFY(call("say", {{"agent", "the crew agent"}, {"text", "run the tests"}}).value("ok").toBool());
@@ -1681,7 +1689,7 @@ private slots:
         QVERIFY(!gemini.path.contains("test-key"));
         const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
         QCOMPARE(setup.value("model").toString(), QString("models/gemini-4-live"));
-        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 5);
+        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 6);
         QVERIFY(setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
                     .value("text").toString().contains("auneme (Codex, ~/Work/auneme, on omarchy): working"));
         QVERIFY(setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray().contains("auneme"));
@@ -1835,6 +1843,59 @@ private slots:
         QTRY_COMPARE(voice.state(), QString("error"));
         QVERIFY(voice.error().contains("API key not valid"));
         QVERIFY(!voice.on());
+    }
+
+    void supervisorTakesTypedMessages() {
+        FakeGemini gemini;
+        FakeAgents agents;
+        agents.list = {{"a1", "Hetzner", "Claude Code", "~", "hetzner", "idle", {}, false},
+                       {"a2", "Crew iOS", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true},
+                       {"a3", "Crew", "Codex", "~/Work/crew", "omarchy", "idle", {}, false}};
+        Voice::Options options;
+        options.url = gemini.url();
+        options.key = "test-key";
+        options.audio = false;
+        Voice voice(&agents, options);
+
+        // Typed while off: the conversation starts, without voice, and the
+        // message goes once it's ready, naming the agent it mentions.
+        voice.send("Close @hetzner");
+        QVERIFY(voice.on());
+        QVERIFY(!voice.voiceOn());
+        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("you"));
+        QCOMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Close @hetzner"));
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QVERIFY(gemini.received.takeFirst().contains("setup"));
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QString sent = gemini.received.takeFirst().value("clientContent").toObject().value("turns").toArray()
+                                 .at(0).toObject().value("parts").toArray().at(0).toObject().value("text").toString();
+        QCOMPARE(sent, QString("Close @hetzner\n\n[crew] @hetzner is the agent Hetzner (Claude Code, ~, on hetzner)."));
+
+        // What it says comes as words.
+        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Close Hetzner?"}}}}}});
+        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
+        QTRY_COMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Close Hetzner?"));
+
+        // Voice on, then off again: the same conversation, no new connection.
+        voice.setVoiceOn(true);
+        QVERIFY(voice.voiceOn());
+        voice.setVoiceOn(false);
+        QVERIFY(voice.on());
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QVERIFY(gemini.received.takeFirst().value("realtimeInput").toObject().value("audioStreamEnd").toBool());
+        QCOMPARE(gemini.connections, 1);
+        voice.stop();
+        QVERIFY(!voice.on());
+
+        // Mentions: the longest name, case ignored, or a word that sounds like one.
+        QCOMPARE(Voice::withMentions("ask @crew ios and @Crew", agents.list),
+                 QString("ask @crew ios and @Crew\n\n[crew] @crew ios is the agent Crew iOS (Claude Code, ~/Work/crew, on omarchy).\n"
+                         "[crew] @Crew is the agent Crew (Codex, ~/Work/crew, on omarchy)."));
+        QCOMPARE(Voice::withMentions("how's @hetzner.", agents.list),
+                 QString("how's @hetzner.\n\n[crew] @hetzner is the agent Hetzner (Claude Code, ~, on hetzner)."));
+        QCOMPARE(Voice::withMentions("mail me@example.com", agents.list), QString("mail me@example.com"));
+        QCOMPARE(Voice::withMentions("@nobody there", agents.list), QString("@nobody there"));
     }
 
     void voicePlaysASampleOfAVoice() {
@@ -2292,6 +2353,35 @@ private slots:
         QTRY_VERIFY(!voiceMenu->property("visible").toBool());
         QCOMPARE(voice.voiceName(), QString("Charon"));
         QVERIFY(voiceName->property("label").toString().startsWith("Charon"));
+
+        // The Supervisor's message box: @ offers the agents, Tab puts one in,
+        // Enter sends.
+        auto *input = item(window->contentItem(), "supervisorInput");
+        QVERIFY(input && input->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, {}, input->mapToScene(QPointF(10, 8)).toPoint());
+        QTRY_VERIFY(input->hasActiveFocus());
+        for (const char c : QByteArray("ask @rev"))
+            QTest::keyClick(window, c);
+        auto *mentions = item(window->contentItem(), "mentions");
+        QTRY_VERIFY(mentions && mentions->isVisible());
+        QCOMPARE(mentions->property("matches").toList().size(), 1);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_COMPARE(input->property("text").toString(), QString("ask @reviewer "));
+        QVERIFY(!mentions->isVisible());
+        for (const char c : QByteArray("how it goes"))
+            QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(input->property("text").toString(), QString());
+        bool sentIt = false;
+        for (const QVariant &line : voice.transcript())
+            sentIt = sentIt || (line.toMap().value("who") == "you" && line.toMap().value("text") == "ask @reviewer how it goes");
+        QVERIFY(sentIt);
+        // The Supervisor showing another agent leaves the keyboard here.
+        backend.setCurrent(backend.current() == 0 ? 1 : 0);
+        QTest::qWait(50);
+        QVERIFY(input->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!input->hasActiveFocus());
 
         // Settings: Ctrl+, (Cmd+, on macOS, which Qt calls Ctrl too).
         auto *settings = item(window->contentItem(), "settings");

@@ -24,7 +24,11 @@ class Voice : public QObject {
     Q_PROPERTY(QString state READ state NOTIFY stateChanged)
     // Why it's in error, or why it's trying again.
     Q_PROPERTY(QString error READ error NOTIFY stateChanged)
+    // The conversation is going, by voice or typed.
     Q_PROPERTY(bool on READ on NOTIFY stateChanged)
+    // Voice mode: the microphone is heard and the supervisor is heard
+    // speaking. Off, the same conversation goes on typed.
+    Q_PROPERTY(bool voiceOn READ voiceOn WRITE setVoiceOn NOTIFY voiceOnChanged)
     Q_PROPERTY(bool hasKey READ hasKey NOTIFY stateChanged)
     // Where the key goes.
     Q_PROPERTY(QString keyFile READ keyFile CONSTANT)
@@ -115,9 +119,21 @@ public:
     QByteArray previewAudio() const { return m_previewAudio; }
     QVariantList transcript() const { return m_transcript; }
 
+    // Starts the conversation with voice on.
     Q_INVOKABLE void start();
+    // Ends the conversation, voice and all.
     Q_INVOKABLE void stop();
-    Q_INVOKABLE void toggle() { m_on ? stop() : start(); }
+    // Voice on or off; the conversation starts with it if need be, and goes
+    // on typed when it's turned off.
+    Q_INVOKABLE void toggle() { setVoiceOn(!m_voiceOn); }
+    bool voiceOn() const { return m_voiceOn; }
+    void setVoiceOn(bool on);
+    // A typed message, which may @mention agents. Starts the conversation,
+    // without voice, if it isn't going.
+    Q_INVOKABLE void send(const QString &text);
+    // The message as it goes to the model: with a [crew] line naming each
+    // agent it @mentions.
+    static QString withMentions(const QString &text, const QList<voice::Agent> &agents);
 
     // A piece of 16 kHz mono sound, as the microphone gives it.
     void hear(const QByteArray &pcm);
@@ -132,6 +148,7 @@ signals:
     void mutedChanged();
     void bargeInChanged();
     void voiceNameChanged();
+    void voiceOnChanged();
     void languageChanged();
     void previewingChanged();
     void transcriptChanged();
@@ -153,6 +170,8 @@ private:
     void fail(const QString &reason);
     void updateState();
     void startInput();
+    void stopInput();
+    void startSession();
     void announce();
     void tell(const QString &text);
     void note(const QString &who, const QString &text, bool append = false);
@@ -169,7 +188,9 @@ private:
 
     QString m_state = QStringLiteral("off"), m_error;
     bool m_on = false, m_ready = false, m_failed = false;
-    bool m_muted = false, m_bargeIn = false;
+    bool m_muted = false, m_bargeIn = false, m_voiceOn = false;
+    // Typed before the session was ready.
+    QStringList m_outbox;
     // The voice or language changed: what to tell it once connected, so
     // it's heard.
     QString m_introduce;

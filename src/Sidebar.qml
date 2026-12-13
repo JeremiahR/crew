@@ -208,12 +208,13 @@ Rectangle {
                 id: header
                 required property string section
                 readonly property var host: backend.hosts.length >= 0 ? backend.host(section) : null
+                // Not by `visible`: the list sets that on its sections itself.
+                readonly property bool shown: sidebar.grouped && !!host
                 width: list.width
-                visible: sidebar.grouped && !!host
-                height: sidebar.grouped && !!host ? implicitHeight : 0
+                height: shown ? implicitHeight : 0
 
                 Repeater {
-                    model: sidebar.filter.length ? [] : sidebar.emptyHostsBefore(header.section)
+                    model: !header.shown || sidebar.filter.length ? [] : sidebar.emptyHostsBefore(header.section)
                     delegate: HostHeader {
                         required property var modelData
                         width: header.width
@@ -222,6 +223,7 @@ Rectangle {
                 }
                 HostHeader {
                     width: header.width
+                    visible: header.shown
                     host: header.host
                 }
             }

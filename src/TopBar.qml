@@ -105,16 +105,27 @@ Rectangle {
             label: qsTr("Close")
             onClicked: win.closeCurrent()
         }
-        // The transcript, put away while voice is on.
+        // The Supervisor: opens its panel beside the terminal. A dot while
+        // its voice is on.
         FlatButton {
-            objectName: "showTranscript"
-            implicitWidth: 34
-            visible: voice.on && !win.transcriptOpen
-            label: "‹"
-            description: qsTr("Show the transcript")
-            onClicked: win.transcriptOpen = true
+            id: supervisorButton
+            objectName: "supervisorButton"
+            label: qsTr("Supervisor")
+            checked: win.transcriptOpen
+            onClicked: win.transcriptOpen ? win.closeSupervisor() : win.openSupervisor()
+            Rectangle {
+                visible: voice.voiceOn
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 4
+                width: 6; height: 6; radius: 3
+                color: voice.state === "error" ? win.danger : theme.accent
+            }
+            HoverHandler { id: supervisorHover }
+            ToolTip.visible: supervisorHover.hovered
+            ToolTip.delay: 500
+            ToolTip.text: qsTr("Ask about or tell any agent, typed or by voice (%1)").arg(win.keyLabel("Ctrl+Shift+S"))
         }
-        VoiceButton {}
         FlatButton {
             implicitWidth: 34
             label: "?"

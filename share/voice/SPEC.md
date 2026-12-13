@@ -36,7 +36,7 @@ activity/kind/msg) and already send (input bytes).
   "generationConfig": {"responseModalities": ["AUDIO"],
     "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}}}},
   "systemInstruction": {"parts": [{"text": "<prompt.md>\n\n<agent roster, see below>"}]},
-  "tools": [{"functionDeclarations": [ …the five tools below, each with "behavior": "NON_BLOCKING"… ]}],
+  "tools": [{"functionDeclarations": [ …the six tools below, each with "behavior": "NON_BLOCKING"… ]}],
   "inputAudioTranscription": {"customVocabulary": ["crew", "auneme", …]},
   "outputAudioTranscription": {},
   "sessionResumption": {},
@@ -120,6 +120,10 @@ on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "mon
    No pending question: `{"error": "nothing is waiting for an answer"}`.
 5. `focus(agent)` → shows that agent (desktop: makes it current; iPhone:
    navigates to it). Returns `{"ok": true}`.
+6. `close(agent, confirmed?)` → stops the agent and takes it off the list.
+   Always destructive: unless `confirmed` is true, close nothing and return
+   `{"needs_confirmation": true, "readback": "Close <name> on <computer>? It stops the agent and takes it off the list."}`.
+   Returns `{"ok": true}`.
 
 Declarations, given to the model verbatim (both apps):
 
@@ -129,7 +133,8 @@ Declarations, given to the model verbatim (both apps):
  {"name": "read", "behavior": "NON_BLOCKING", "description": "Read the end of an agent's terminal screen, to see what it is doing or asking.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "The agent, as the person said it."}, "lines": {"type": "INTEGER", "description": "How many lines from the bottom, default 40."}}, "required": ["agent"]}},
  {"name": "say", "behavior": "NON_BLOCKING", "description": "Send an instruction or message to an agent, as if typed and submitted.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "text": {"type": "STRING", "description": "What to send, in the person's words."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive instruction."}}, "required": ["agent", "text"]}},
  {"name": "answer", "behavior": "NON_BLOCKING", "description": "Answer the question or permission prompt an agent is waiting on.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "Omit for the agent that asked most recently."}, "choice": {"type": "STRING", "description": "1-9 for a numbered option, yes, no, enter or esc."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive action."}}, "required": ["choice"]}},
- {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}}
+ {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}},
+ {"name": "close", "behavior": "NON_BLOCKING", "description": "Close an agent: stop it and take it off the list. Always read it back and wait for a yes first.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back."}}, "required": ["agent"]}}
 ]
 ```
 
@@ -154,6 +159,24 @@ Case-insensitive, on the command or question text: `rm ` with `-r`, `-f` or
 at the start; `overwrite`; `npm publish` / `cargo publish` / `twine upload`.
 `cases.json` `destructive` must pass. False positives are fine (one extra
 read-back); false negatives aren't.
+
+## Typed messages
+
+The person can type to the supervisor as well as talk, in the same session;
+voice is a mode of it, not the whole of it. A typed message goes as a turn of
+its own, exactly as typed:
+
+```json
+{"clientContent": {"turns": [{"role": "user", "parts": [{"text": "Close @hetzner"}]}], "turnComplete": true}}
+```
+
+`@name` mentions an agent. When the text has any, add a last line naming
+each one found, so a name with spaces or a near-miss can't be misread:
+`[crew] @hetzner is the agent Hetzner (Claude Code, ~, on hetzner).` A mention
+is the longest agent name right after the `@` (case ignored), else the word
+after it matched as a spoken name is. With voice off the session is the same,
+with no audio sent and the audio that comes not played: what it says is read
+from `outputTranscription`.
 
 ## Announcements
 

@@ -1,13 +1,14 @@
 import QtQuick
 import QtQuick.Controls
 
-// The voice supervisor's switch, and what it's doing: quiet when off, a slow
+// The Supervisor's voice switch, and what it's doing: quiet when off, a slow
 // ring while it listens, filled while it speaks, red when something's wrong.
 Rectangle {
     id: button
     objectName: "voiceButton"
 
-    readonly property string state_: voice.state
+    // Off while the conversation goes on typed.
+    readonly property string state_: voice.voiceOn ? voice.state : voice.state === "error" ? "error" : "off"
     readonly property bool lit: state_ === "listening" || state_ === "thinking" || state_ === "speaking"
     readonly property color tint: state_ === "error" ? win.danger
         : state_ === "speaking" ? theme.accentForeground
@@ -102,7 +103,7 @@ Rectangle {
     ToolTip.visible: area.containsMouse
     ToolTip.delay: 500
     ToolTip.text: (state_ === "error" || (state_ === "connecting" && voice.error.length)) ? voice.error
-        : state_ === "off" ? qsTr("Talk to your agents (%1)").arg(win.mac ? "⌘⇧Space" : "Ctrl+Shift+Space")
+        : state_ === "off" ? qsTr("Turn voice on (%1)").arg(win.keyLabel("Ctrl+Shift+Space"))
         : state_ === "connecting" ? qsTr("Connecting…")
         : state_ === "speaking" ? qsTr("Speaking")
         : state_ === "thinking" ? qsTr("Thinking")

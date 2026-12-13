@@ -65,6 +65,8 @@ public:
     // Bytes as keys pressed.
     virtual void press(const QString &id, const QByteArray &keys) = 0;
     virtual void focus(const QString &id) = 0;
+    // Stops it and takes it off the list.
+    virtual void close(const QString &id) = 0;
     // The agent that most recently began to need the person, if any still does.
     virtual QString lastAsked() const = 0;
 
@@ -83,6 +85,7 @@ public:
     void say(const QString &id, const QString &text) override;
     void press(const QString &id, const QByteArray &keys) override;
     void focus(const QString &id) override;
+    void close(const QString &id) override;
     QString lastAsked() const override;
 
 private:
@@ -117,6 +120,7 @@ private:
     void read(const QJsonObject &args, const Done &done);
     void say(const QJsonObject &args, const Done &done);
     void answer(const QJsonObject &args, const Done &done);
+    void close(const QJsonObject &args, const Done &done);
 
     VoiceAgents *m_agents;
     QString m_actedOn;

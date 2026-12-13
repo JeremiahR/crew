@@ -296,4 +296,13 @@ final class AppAgents: VoiceAgentSource {
             app?.path = [AgentRef(computer: host.computer.id, agent: agent)]
         }
     }
+
+    func close(_ id: String) {
+        guard let found = find(id) else { return }
+        let (host, agent) = found
+        MainActor.assumeIsolated {
+            host.close(agent)
+            if app?.path.last?.agent == agent { app?.path = [] }
+        }
+    }
 }

@@ -63,7 +63,7 @@ final class VoiceCasesTests: XCTestCase {
         XCTAssertEqual(GeminiLive.toolDeclarations, block)
         XCTAssertEqual(GeminiLive.declarations(fromSpec: spec), block)
         XCTAssertNil(GeminiLive.declarations(fromSpec: "no block"))
-        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus"])
+        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus", "close"])
         for tool in block.array { XCTAssertEqual(tool["behavior"], "NON_BLOCKING") }
     }
 
@@ -92,7 +92,7 @@ final class GeminiLiveTests: XCTestCase {
         XCTAssertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
         XCTAssertEqual(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore")
         XCTAssertEqual(setup["systemInstruction"]["parts"][0]["text"], "prompt\n\nAgents right now: none.")
-        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 5)
+        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 6)
         XCTAssertEqual(setup["inputAudioTranscription"]["customVocabulary"], ["crew", "auneme"])
         XCTAssertEqual(setup["outputAudioTranscription"], [:])
         XCTAssertEqual(setup["sessionResumption"], [:])
@@ -177,6 +177,7 @@ class FakeAgents: VoiceAgentSource {
     var typed: [(String, String)] = []
     var pressed: [(String, AnswerInput)] = []
     var focused: [String] = []
+    var closed: [String] = []
 
     func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) { completion(screens[id]) }
     func type(_ id: String, _ text: String) { typed.append((id, text)) }
@@ -185,6 +186,7 @@ class FakeAgents: VoiceAgentSource {
         focused.append(id)
         focusedAgent = id
     }
+    func close(_ id: String) { closed.append(id) }
 
     func set(_ id: String, _ state: VoiceAgent.State, question: String = "") {
         let index = voiceAgents.firstIndex { $0.id == id }!
@@ -339,6 +341,13 @@ final class VoiceToolsTests: XCTestCase {
         XCTAssertEqual(agents.focused, ["d/1"])
         XCTAssertEqual(run("say", ["agent": "it", "text": "carry on"]), ["ok": true])
         XCTAssertEqual(agents.typed.last?.0, "d/1")
+    }
+
+    func testCloseAsksFirst() {
+        XCTAssertEqual(run("close", ["agent": "auneme"])["needs_confirmation"], true)
+        XCTAssertEqual(agents.closed, [])
+        XCTAssertEqual(run("close", ["agent": "auneme", "confirmed": true]), ["ok": true])
+        XCTAssertEqual(agents.closed, ["o/2"])
     }
 
     func testAnnouncements() {

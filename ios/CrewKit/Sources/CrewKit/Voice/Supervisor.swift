@@ -96,6 +96,8 @@ public protocol VoiceAgentSource: AnyObject {
     func type(_ id: String, _ text: String)
     func press(_ id: String, _ input: AnswerInput)
     func focus(_ id: String)
+    /// Stops it and takes it off the list.
+    func close(_ id: String)
 }
 
 /// Something to tell the person, unasked.
@@ -227,6 +229,7 @@ public final class VoiceTools {
         case "say": completion(say(args))
         case "answer": answer(args, completion: completion)
         case "focus": completion(focus(args))
+        case "close": completion(close(args))
         default: completion(["error": .string("there's no tool called \(name)")])
         }
     }
@@ -421,6 +424,23 @@ public final class VoiceTools {
             source.readScreen(agent.id, completion: finish)
         } else {
             finish(nil)
+        }
+    }
+
+    /// Closing stops it, whatever it was doing: always read back first.
+    private func close(_ args: JSON) -> JSON {
+        switch resolve(args["agent"].string) {
+        case .success(let agent):
+            guard args["confirmed"].bool == true else {
+                let readback = "Close \(agent.name) on \(agent.computer)? It stops the agent and takes it off the list."
+                onAction?("Asked to confirm: \(readback)")
+                return ["needs_confirmation": true, "readback": .string(readback)]
+            }
+            source?.close(agent.id)
+            onAction?("Closed \(agent.name)")
+            return ["ok": true]
+        case .failure(let failure):
+            return failure.response
         }
     }
 

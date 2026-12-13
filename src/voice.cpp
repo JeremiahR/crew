@@ -417,8 +417,85 @@ void Voice::saveSettings() const {
 }
 
 void Voice::start() {
-    if (m_on)
+    setVoiceOn(true);
+}
+
+void Voice::setVoiceOn(bool on) {
+    if (on == m_voiceOn && (!on || m_on))
         return;
+    m_voiceOn = on;
+    emit voiceOnChanged();
+    if (on) {
+        if (!m_on)
+            startSession();
+        if (m_speaker)
+            m_speaker->flush();
+        startInput();
+    } else {
+        stopInput();
+        if (m_speaker)
+            m_speaker->flush();
+        if (m_ready)
+            send({{"realtimeInput", QJsonObject{{"audioStreamEnd", true}}}});
+    }
+    updateState();
+}
+
+void Voice::send(const QString &typed) {
+    const QString text = typed.trimmed();
+    if (text.isEmpty())
+        return;
+    note("you", text);
+    m_openWho.clear();
+    const QString message = withMentions(text, m_agents->agents());
+    if (!m_on || m_failed)
+        startSession();
+    if (m_ready)
+        tell(message);
+    else
+        m_outbox << message;
+}
+
+QString Voice::withMentions(const QString &text, const QList<voice::Agent> &agents) {
+    QStringList lines;
+    QSet<QString> seen;
+    // Longest names first, so "@Crew iOS" isn't taken for an agent called Crew.
+    QList<voice::Agent> byLength = agents;
+    std::stable_sort(byLength.begin(), byLength.end(),
+                     [](const voice::Agent &a, const voice::Agent &b) { return a.name.size() > b.name.size(); });
+    static const QRegularExpression word(QStringLiteral("^[\\w.@-]+"));
+    for (int at = text.indexOf('@'); at >= 0; at = text.indexOf('@', at + 1)) {
+        if (at > 0 && (text[at - 1].isLetterOrNumber()))
+            continue;
+        const QString rest = text.mid(at + 1);
+        const voice::Agent *found = nullptr;
+        QString typedAs;
+        for (const voice::Agent &agent : byLength) {
+            if (!agent.name.isEmpty() && rest.startsWith(agent.name, Qt::CaseInsensitive)
+                && (rest.size() == agent.name.size() || !rest[agent.name.size()].isLetterOrNumber())) {
+                found = &agent;
+                typedAs = rest.left(agent.name.size());
+                break;
+            }
+        }
+        if (!found) {
+            // A word that sounds like one: "@fulldna" for "FullDNA", or "@monorepo@devbox".
+            typedAs = word.match(rest).captured(0);
+            while (typedAs.endsWith('.') || typedAs.endsWith('-'))
+                typedAs.chop(1);
+            if (const QList<int> hits = voice::match(typedAs, agents); !typedAs.isEmpty() && hits.size() == 1)
+                found = &agents[hits.first()];
+        }
+        if (!found || seen.contains(found->id))
+            continue;
+        seen.insert(found->id);
+        lines << QStringLiteral("[crew] @%1 is the agent %2 (%3, %4, on %5).")
+                     .arg(typedAs, found->name, found->agent, found->folder, found->computer);
+    }
+    return lines.isEmpty() ? text : text + "\n\n" + lines.join('\n');
+}
+
+void Voice::startSession() {
     m_on = true;
     m_failed = false;
     m_error.clear();
@@ -432,7 +509,7 @@ void Voice::start() {
     m_backoff = 1;
     m_announcer.clear();
     if (key().isEmpty()) {
-        fail(tr("Voice needs a Gemini API key. Put GEMINI_API_KEY=your-key in %1, or set it in the environment.")
+        fail(tr("The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.")
                  .arg(QDir::toNativeSeparators(m_options.keyFile)));
         return;
     }
@@ -442,12 +519,19 @@ void Voice::start() {
     }
     m_tick.start();
     connectNow();
-    startInput();
     updateState();
 }
 
+void Voice::stopInput() {
+    if (m_input) {
+        m_input->stop();
+        m_input->deleteLater();
+    }
+    m_input = nullptr;
+}
+
 void Voice::startInput() {
-    if (!m_on || m_input)
+    if (!m_on || !m_voiceOn || m_input)
         return;
     VoiceInput *input = nullptr;
     if (!m_options.inputFile.isEmpty()) {
@@ -495,11 +579,12 @@ void Voice::stop() {
     m_retry.stop();
     m_tick.stop();
     dropSocket();
-    if (m_input) {
-        m_input->stop();
-        m_input->deleteLater();
+    stopInput();
+    m_outbox.clear();
+    if (m_voiceOn) {
+        m_voiceOn = false;
+        emit voiceOnChanged();
     }
-    m_input = nullptr;
     if (m_speaker)
         m_speaker->flush();
     m_calls.clear();
@@ -523,6 +608,10 @@ void Voice::fail(const QString &reason) {
     if (m_speaker)
         m_speaker->flush();
     m_on = false;
+    if (m_voiceOn) {
+        m_voiceOn = false;
+        emit voiceOnChanged();
+    }
     updateState();
 }
 
@@ -660,6 +749,9 @@ void Voice::received(const QByteArray &data) {
         ++m_connections;
         if (!m_introduce.isEmpty())
             tell(std::exchange(m_introduce, QString()));
+        // What was typed while it connected.
+        for (const QString &message : std::exchange(m_outbox, {}))
+            tell(message);
     }
     if (const QJsonObject update = message.value("sessionResumptionUpdate").toObject();
         update.value("resumable").toBool() && !update.value("newHandle").toString().isEmpty())
@@ -687,7 +779,8 @@ void Voice::received(const QByteArray &data) {
         m_modelTalking = true;
         m_awaitingReply = m_expectingReply = false;
         m_lastSpoke = now();
-        if (m_speaker)
+        // Typed, its words are read, not heard.
+        if (m_speaker && m_voiceOn)
             m_speaker->play(pcm);
     }
     if (const QString said = content.value("outputTranscription").toObject().value("text").toString(); !said.isEmpty()) {

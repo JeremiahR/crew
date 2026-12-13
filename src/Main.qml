@@ -97,8 +97,12 @@ ApplicationWindow {
 
     function toggleSidebar() { sidebarVisible = !showSidebar; focusTerminal() }
 
-    function focusTerminal() {
+    // Unless `force`, the Supervisor's message box keeps the keyboard while
+    // it has it: the Supervisor showing an agent shouldn't take it away.
+    function focusTerminal(force) {
         if (overlayOpen || sidebar.renaming >= 0)
+            return
+        if (!force && supervisor.typing)
             return
         if (hostPage)
             hostPageView.forceActiveFocus()
@@ -132,6 +136,19 @@ ApplicationWindow {
     }
 
     function openSettings() { settingsSheet.open() }
+
+    // The Supervisor's panel, with the keyboard in its message box.
+    function openSupervisor() {
+        transcriptOpen = true
+        Qt.callLater(supervisor.focusInput)
+    }
+    // Put away; a typed conversation ends with it, a spoken one goes on.
+    function closeSupervisor() {
+        transcriptOpen = false
+        if (voice.on && !voice.voiceOn)
+            voice.stop()
+        focusTerminal(true)
+    }
 
     function newSession(agent) { newDialog.open(agent || backend.lastAgent) }
 
@@ -265,7 +282,12 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+\\"; onActivated: win.toggleSidebar() }
     // Cmd+Shift+Space on macOS, where Qt's Ctrl is Cmd.
-    Shortcut { sequence: "Ctrl+Shift+Space"; onActivated: voice.toggle() }
+    Shortcut { sequence: "Ctrl+Shift+Space"; onActivated: { voice.toggle(); if (voice.voiceOn) win.transcriptOpen = true } }
+    Shortcut {
+        sequence: "Ctrl+Shift+S"
+        enabled: !win.overlayOpen
+        onActivated: win.transcriptOpen && supervisor.typing ? win.closeSupervisor() : win.openSupervisor()
+    }
     Shortcut { sequences: ["Ctrl+=", "Ctrl++"]; onActivated: backend.fontSize = backend.fontSize + 1 }
     Shortcut { sequence: "Ctrl+-"; onActivated: backend.fontSize = backend.fontSize - 1 }
     Shortcut { sequence: "Ctrl+0"; onActivated: backend.fontSize = 14 }
@@ -298,7 +320,7 @@ ApplicationWindow {
                 visible: win.showSidebar
                 Layout.preferredWidth: 280
                 Layout.fillHeight: true
-                onFinished: win.focusTerminal()
+                onFinished: win.focusTerminal(true)
             }
 
             ColumnLayout {
@@ -491,10 +513,11 @@ ApplicationWindow {
             }
 
             Transcript {
+                id: supervisor
                 visible: win.showTranscript
-                Layout.preferredWidth: 300
+                Layout.preferredWidth: 320
                 Layout.fillHeight: true
-                onClosed: { win.transcriptOpen = false; win.focusTerminal() }
+                onClosed: win.closeSupervisor()
             }
         }
 

@@ -153,7 +153,8 @@ Every key not listed here goes to the agent.
 | `Shift+PgUp` / `Shift+PgDn` | Scroll back |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Larger, smaller, or default text |
 | `Ctrl+\` | Show or hide the sidebar |
-| `Ctrl+Shift+Space` | Talk to your agents (voice on or off) |
+| `Ctrl+Shift+S` | Open the Supervisor, with the keyboard in its message box |
+| `Ctrl+Shift+Space` | Supervisor voice on or off |
 | `Ctrl+,` | Settings (`⌘,` on macOS) |
 | `F1` | Every shortcut |
 | `Ctrl+Q` | Quit (the agents keep running) |
@@ -161,18 +162,34 @@ Every key not listed here goes to the agent.
 Selecting with the mouse copies to the primary selection, and the middle
 button pastes it. Hold Shift to select when the agent has the mouse.
 
-## Voice
+## Supervisor
 
-Talk to every agent at once, on every computer: ask what everyone's doing,
-tell one what to do, or answer the one that's waiting ("approve it", "the
-second one"). Press the microphone in the top bar, or `Ctrl+Shift+Space`
-(`Cmd+Shift+Space` on a Mac). A panel beside the terminal shows what you
-said, what the supervisor said, and what it did. Before it approves or sends
-anything that deletes, overwrites, force-pushes or publishes, it reads it
-back and waits for a yes.
+One conversation about every agent at once, on every computer, typed or
+spoken. Ask what everyone's doing, tell one what to do, answer the one that's
+waiting ("approve it", "the second one"), show one, or close one. Press
+Supervisor in the top bar, or `Ctrl+Shift+S` (`Cmd+Shift+S` on a Mac), and a
+panel opens beside the terminal: what you said, what the Supervisor said, and
+a line for each thing it did.
+
+Type at the bottom of the panel, and Enter sends (Shift+Enter starts a new
+line). Type `@` to name an agent: a list of them comes up, and Tab or Enter
+puts one in, so you can write `@hetzner run the tests`, `close @hetzner`, or
+`what are @api and @docs doing?`.
+
+Voice is a mode of the same conversation: the microphone beside Voice off in
+the panel, or `Ctrl+Shift+Space` (`Cmd+Shift+Space`), turns it on, and then
+you talk and it talks back. Turn it off and the conversation goes on typed.
+Closing the panel ends a typed conversation; a spoken one goes on until you
+turn voice off.
+
+Before it approves or sends anything that deletes, overwrites, force-pushes
+or publishes, and before it closes an agent, it reads it back and waits for a
+yes.
 
 It's a Gemini Live conversation, with your own key (get one at
-aistudio.google.com/apikey), so what you say goes to Google. Paste it in
+aistudio.google.com/apikey), so what you say or type goes to Google. Typed,
+it still answers in Gemini's voice model, whose words are shown rather than
+played. Paste it in
 Settings (`Ctrl+,`, `⌘,` on a Mac), which keeps it in
 `~/.config/crew/gemini.env`, readable by you alone; or put it there yourself:
 
@@ -183,14 +200,15 @@ GEMINI_API_KEY=your-key
 or set `GEMINI_API_KEY` in the environment Crew starts in.
 
 Qt doesn't cancel echo, so on speakers Crew stops listening while the
-supervisor talks, or it would hear itself. With headphones, turn on
+Supervisor talks, or it would hear itself. With headphones, turn on
 Headphones in the panel and you can talk over it to interrupt.
 
 Settings also picks the voice (or Speaks as, in the panel) and the language
 and accent it speaks and listens for. That's the computer's first language
 until you choose another: English (United Kingdom), say, or Dansk. In a
 conversation, a new voice or language takes at once and says hello. The
-iPhone app has the same choices in its voice settings.
+iPhone app has the same choices in its voice settings. Picking a voice in
+Settings plays a short sample of it.
 
 `CREW_VOICE_INPUT=/path/to/file.wav` plays a recording in place of the
 microphone, and `QT_LOGGING_RULES=crew.voice.debug=true` logs the

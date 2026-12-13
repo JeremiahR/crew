@@ -2,14 +2,21 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// The voice conversation, beside the terminal: what the person said, what
-// the supervisor said, and a line for each thing it did.
+// The Supervisor, beside the terminal: one conversation about every agent,
+// typed at the bottom or, with voice on, spoken. What the person said, what
+// the Supervisor said, and a line for each thing it did.
 Rectangle {
     id: panel
     objectName: "transcript"
     color: win.panel
 
+    // The message box has the keyboard: what the Supervisor does shouldn't
+    // take it away.
+    readonly property bool typing: input.activeFocus
+
     signal closed()
+
+    function focusInput() { input.forceActiveFocus() }
 
     Rectangle { width: 1; height: parent.height; color: win.line }
 
@@ -25,7 +32,6 @@ Rectangle {
             color: win.raised
             border.color: win.line
         }
-        onClosed: win.focusTerminal()
 
         Repeater {
             model: voice.voices
@@ -67,14 +73,58 @@ Rectangle {
 
             Text {
                 Layout.fillWidth: true
-                text: qsTr("Voice")
+                text: qsTr("Supervisor")
                 color: win.ink
                 font.pixelSize: 14
                 font.weight: Font.DemiBold
             }
             FlatButton {
+                implicitWidth: 32
+                label: "×"
+                description: qsTr("Hide")
+                onClicked: panel.closed()
+            }
+        }
+
+        // Voice: on or off, and how it sounds.
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 16
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 10
+            spacing: 8
+
+            VoiceButton {}
+            Text {
+                objectName: "voiceStatus"
+                Layout.fillWidth: true
+                text: !voice.voiceOn ? qsTr("Voice off")
+                    : voice.muted ? qsTr("Muted")
+                    : voice.state === "connecting" ? qsTr("Connecting…")
+                    : voice.state === "speaking" ? qsTr("Speaking")
+                    : voice.state === "thinking" ? qsTr("Thinking")
+                    : qsTr("Listening")
+                color: voice.voiceOn ? win.ink : win.dim
+                font.pixelSize: 13
+                elide: Text.ElideRight
+            }
+            FlatButton {
+                id: voiceName
+                objectName: "voiceName"
+                label: voice.voiceName + " ▾"
+                description: qsTr("Speaks as") + " " + voice.voiceName
+                onClicked: voiceMenu.popup(voiceName, voiceName.width - voiceMenu.width, voiceName.height + 4)
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 16
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 10
+            visible: voice.voiceOn
+            spacing: 6
+            FlatButton {
                 objectName: "voiceMute"
-                visible: voice.on
                 label: voice.muted ? qsTr("Unmute") : qsTr("Mute")
                 checked: voice.muted
                 onClicked: voice.muted = !voice.muted
@@ -87,36 +137,9 @@ Rectangle {
                 HoverHandler { id: bargeHover }
                 ToolTip.visible: bargeHover.hovered
                 ToolTip.delay: 500
-                ToolTip.text: qsTr("With headphones on, you can talk over the supervisor. On speakers it would hear itself, so leave this off.")
+                ToolTip.text: qsTr("With headphones on, you can talk over the Supervisor. On speakers it would hear itself, so leave this off.")
             }
-            FlatButton {
-                implicitWidth: 32
-                label: "×"
-                description: qsTr("Hide")
-                onClicked: panel.closed()
-            }
-        }
-        RowLayout {
-            Layout.fillWidth: true
-            Layout.leftMargin: 16
-            Layout.rightMargin: 12
-            Layout.bottomMargin: 10
-            spacing: 6
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Speaks as")
-                color: win.dim
-                font.pixelSize: 13
-                elide: Text.ElideRight
-            }
-            FlatButton {
-                id: voiceName
-                objectName: "voiceName"
-                label: voice.voiceName + " ▾"
-                description: qsTr("Speaks as") + " " + voice.voiceName
-                onClicked: voiceMenu.popup(voiceName, voiceName.width - voiceMenu.width, voiceName.height + 4)
-            }
+            Item { Layout.fillWidth: true }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: win.line }
 
@@ -137,7 +160,7 @@ Rectangle {
             Text {
                 Layout.fillWidth: true
                 visible: !voice.hasKey
-                text: qsTr("Get a key at aistudio.google.com/apikey, then press the microphone again. The key is yours, and the conversation goes to Google.")
+                text: qsTr("Get a key at aistudio.google.com/apikey and paste it in Settings. The key is yours, and the conversation goes to Google.")
                 color: win.dim
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
@@ -148,8 +171,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.margins: 16
             visible: list.count === 0 && voice.state !== "error"
-            text: voice.on ? qsTr("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting.")
-                           : qsTr("Press the microphone to talk to your agents.")
+            text: qsTr("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to name an agent, or turn voice on and talk.")
             color: win.faint
             font.pixelSize: 13
             wrapMode: Text.Wrap
@@ -182,23 +204,218 @@ Rectangle {
                     spacing: 2
                     Text {
                         visible: entry.who === "you" || entry.who === "crew"
-                        text: entry.who === "you" ? qsTr("You") : qsTr("Crew")
+                        text: entry.who === "you" ? qsTr("You") : qsTr("Supervisor")
                         color: entry.who === "crew" ? theme.accent : win.faint
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
                     }
-                    Text {
+                    TextEdit {
                         width: parent.width
+                        readOnly: true
+                        selectByMouse: true
                         text: entry.who === "action" ? "→ " + entry.modelData.text
                             : entry.who === "note" ? "· " + entry.modelData.text
                             : entry.modelData.text
                         color: entry.who === "you" ? win.ink
                              : entry.who === "crew" ? win.dim
                              : entry.who === "note" ? win.amber : win.faint
+                        selectionColor: theme.accent
+                        selectedTextColor: theme.accentForeground
                         font.pixelSize: entry.who === "action" || entry.who === "note" ? 12 : 13
-                        wrapMode: Text.Wrap
+                        wrapMode: TextEdit.Wrap
                     }
                 }
+            }
+        }
+
+        // Agents to mention, as @ is typed: Up and Down choose, Enter or Tab
+        // puts one in.
+        Rectangle {
+            id: mentions
+            objectName: "mentions"
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.preferredHeight: visible ? Math.min(mentionList.contentHeight, 6 * 36) + 8 : 0
+            visible: matches.length > 0
+            radius: win.smallRadius
+            color: win.raised
+            border.color: win.line
+
+            // The @ being typed: where it starts, and what follows it so far.
+            property int at: -1
+            property string query: ""
+            property int highlighted: 0
+            property var matches: []
+
+            function update() {
+                const before = input.text.slice(0, input.cursorPosition)
+                const sign = before.lastIndexOf("@")
+                const typed = sign >= 0 ? before.slice(sign + 1) : ""
+                if (sign < 0 || (sign > 0 && /\S/.test(before[sign - 1])) || typed.indexOf("\n") >= 0
+                        || typed.length > 40) {
+                    matches = []
+                    return
+                }
+                const needle = typed.toLowerCase()
+                const starts = backend.sessions.filter(s => s.name.toLowerCase().startsWith(needle))
+                // A space ends the mention, unless a name goes on past it;
+                // a whole name and a space is done.
+                const done = needle.endsWith(" ") && backend.sessions.some(s => s.name.toLowerCase() === needle.trim())
+                const found = done ? []
+                    : needle.indexOf(" ") >= 0 ? starts
+                    : starts.concat(backend.sessions.filter(s => needle.length > 0
+                                                            && s.name.toLowerCase().indexOf(needle) > 0))
+                at = sign
+                query = typed
+                highlighted = 0
+                matches = found
+            }
+
+            function pick(index) {
+                const session = matches[index]
+                if (!session)
+                    return
+                const insert = "@" + session.name + " "
+                const after = input.text.slice(input.cursorPosition)
+                input.text = input.text.slice(0, at) + insert + after
+                input.cursorPosition = at + insert.length
+                matches = []
+            }
+
+            ListView {
+                id: mentionList
+                objectName: "mentionList"
+                anchors.fill: parent
+                anchors.margins: 4
+                clip: true
+                model: mentions.matches
+                currentIndex: mentions.highlighted
+                delegate: Rectangle {
+                    id: suggestion
+                    required property var modelData
+                    required property int index
+                    width: mentionList.width
+                    height: 36
+                    radius: win.smallRadius
+                    color: index === mentions.highlighted ? Qt.alpha(theme.accent, 0.14)
+                         : pick.containsMouse ? win.line : "transparent"
+                    StatusDot {
+                        x: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        session: suggestion.modelData
+                    }
+                    Text {
+                        x: 24
+                        width: parent.width - 32
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: suggestion.modelData.name
+                              + (backend.hosts.length > 1 && suggestion.modelData.host
+                                 ? "  ·  " + suggestion.modelData.host.name : "")
+                        color: suggestion.index === mentions.highlighted ? theme.accent : win.ink
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                    }
+                    MouseArea {
+                        id: pick
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: { mentions.pick(suggestion.index); input.forceActiveFocus() }
+                    }
+                }
+            }
+        }
+
+        // The message: Enter sends, Shift+Enter starts a new line.
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.margins: 12
+            Layout.preferredHeight: Math.min(input.contentHeight, 120) + 18
+            radius: win.smallRadius
+            color: win.bg
+            border.color: input.activeFocus ? theme.accent : win.line
+
+            Flickable {
+                id: scroller
+                anchors.fill: parent
+                anchors.margins: 9
+                anchors.rightMargin: 40
+                contentHeight: input.contentHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                TextEdit {
+                    id: input
+                    objectName: "supervisorInput"
+                    width: scroller.width
+                    wrapMode: TextEdit.Wrap
+                    color: win.ink
+                    selectionColor: theme.accent
+                    selectedTextColor: theme.accentForeground
+                    font.pixelSize: 13
+                    selectByMouse: true
+                    onTextChanged: mentions.update()
+                    onCursorPositionChanged: mentions.update()
+                    onCursorRectangleChanged: {
+                        if (cursorRectangle.y < scroller.contentY)
+                            scroller.contentY = cursorRectangle.y
+                        else if (cursorRectangle.y + cursorRectangle.height > scroller.contentY + scroller.height)
+                            scroller.contentY = cursorRectangle.y + cursorRectangle.height - scroller.height
+                    }
+
+                    function submit() {
+                        if (!text.trim().length)
+                            return
+                        voice.send(text)
+                        text = ""
+                    }
+
+                    Keys.onPressed: (event) => {
+                        const choosing = mentions.matches.length > 0
+                        if (choosing && event.key === Qt.Key_Down) {
+                            mentions.highlighted = (mentions.highlighted + 1) % mentions.matches.length
+                        } else if (choosing && event.key === Qt.Key_Up) {
+                            mentions.highlighted = (mentions.highlighted - 1 + mentions.matches.length) % mentions.matches.length
+                        } else if (choosing && (event.key === Qt.Key_Tab || event.key === Qt.Key_Return
+                                                || event.key === Qt.Key_Enter)) {
+                            mentions.pick(mentions.highlighted)
+                        } else if (choosing && event.key === Qt.Key_Escape) {
+                            mentions.matches = []
+                        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                                   && !(event.modifiers & Qt.ShiftModifier)) {
+                            submit()
+                        } else if (event.key === Qt.Key_Escape) {
+                            win.focusTerminal(true)
+                        } else {
+                            return
+                        }
+                        event.accepted = true
+                    }
+
+                    Text {
+                        visible: !input.text.length
+                        width: parent.width
+                        text: qsTr("Message the Supervisor, @ for an agent")
+                        color: win.faint
+                        font: input.font
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+
+            FlatButton {
+                objectName: "supervisorSend"
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: 5
+                implicitWidth: 30
+                implicitHeight: 26
+                label: "↑"
+                description: qsTr("Send")
+                primary: input.text.trim().length > 0
+                enabled: input.text.trim().length > 0
+                onClicked: { input.submit(); input.forceActiveFocus() }
             }
         }
     }
