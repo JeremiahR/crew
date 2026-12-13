@@ -2553,6 +2553,13 @@ private slots:
             QTest::mouseClick(window, Qt::LeftButton, {},
                               target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
         };
+        // Sync is the first/default tab.
+        QVERIFY(item(window->contentItem(), "settingsPanel:sync")->isVisible());
+        QVERIFY(!item(window->contentItem(), "settingsPanel:voice")->isVisible());
+        QVERIFY(item(window->contentItem(), "hubUrlField")->isVisible());
+        click("settingsTab:voice");
+        QVERIFY(item(window->contentItem(), "settingsPanel:voice")->isVisible());
+        QVERIFY(!item(window->contentItem(), "settingsPanel:sync")->isVisible());
         click("voice:Kore");
         QCOMPARE(voice.voiceName(), QString("Kore"));
         click("bargeInOn");
@@ -2599,15 +2606,10 @@ private slots:
         QVERIFY(keyFile.open(QIODevice::ReadOnly));
         QCOMPARE(keyFile.readAll(), QByteArray("GEMINI_API_KEY=test-key-123\n"));
         QCOMPARE(keyFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
-        // Switch to the Sync tab, verify its panel is shown and Voice's is hidden,
-        // then switch to the Text tab for terminal font size controls.
-        click("settingsTab:sync");
-        QVERIFY(item(window->contentItem(), "settingsPanel:sync")->isVisible());
+        // Switch to the Display tab for terminal font size controls.
+        click("settingsTab:display");
+        QVERIFY(item(window->contentItem(), "settingsPanel:display")->isVisible());
         QVERIFY(!item(window->contentItem(), "settingsPanel:voice")->isVisible());
-        QVERIFY(item(window->contentItem(), "hubUrlField")->isVisible());
-        click("settingsTab:text");
-        QVERIFY(item(window->contentItem(), "settingsPanel:text")->isVisible());
-        QVERIFY(!item(window->contentItem(), "settingsPanel:sync")->isVisible());
         const int size = backend.fontSize();
         click("larger");
         QCOMPARE(backend.fontSize(), size + 1);

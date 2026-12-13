@@ -2,14 +2,14 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// The few things to choose: Voice (and its Gemini key), Sync across devices,
-// and terminal Text size. Each takes at once and is remembered.
+// The few things to choose: Sync across devices, Voice (and its Gemini key),
+// and Display (terminal text size). Each takes at once and is remembered.
 Rectangle {
     id: settings
     objectName: "settings"
     color: win.scrim
 
-    property string activeTab: "voice"
+    property string activeTab: "sync"
     property string keyMessage: ""
     property bool keyFailed: false
     property string syncMessage: ""
@@ -17,7 +17,7 @@ Rectangle {
     property bool showTokenField: false
 
     function open(tab) {
-        activeTab = tab && tab.length ? tab : "voice"
+        activeTab = tab && tab.length ? tab : "sync"
         keyField.text = ""
         keyMessage = ""
         keyFailed = false
@@ -215,9 +215,9 @@ Rectangle {
 
                     Repeater {
                         model: [
-                            { id: "voice", label: qsTr("Voice") },
                             { id: "sync", label: qsTr("Sync") },
-                            { id: "text", label: qsTr("Text") }
+                            { id: "voice", label: qsTr("Voice") },
+                            { id: "display", label: qsTr("Display") }
                         ]
                         delegate: Item {
                             id: tabButton
@@ -757,12 +757,12 @@ Rectangle {
                         }
                     }
 
-                    // ── Text tab ──────────────────────────────────────────────
+                    // ── Display tab ───────────────────────────────────────────
                     ColumnLayout {
-                        id: textTab
-                        objectName: "settingsPanel:text"
+                        id: displayTab
+                        objectName: "settingsPanel:display"
                         Layout.fillWidth: true
-                        visible: settings.activeTab === "text"
+                        visible: settings.activeTab === "display"
                         spacing: 0
 
                         RowLayout {
