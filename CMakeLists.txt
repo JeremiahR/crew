@@ -117,8 +117,11 @@ if(APPLE)
   # Qt asks macOS for the microphone through a permission plugin that only
   # qt_add_executable links by itself (it reads the usage descriptions in
   # Info.plist). crew is a plain add_executable, so without this Qt answers
-  # "denied" at once and macOS never shows its prompt.
+  # "denied" at once and macOS never shows its prompt. The plugin comes in two
+  # halves: importing it links the one that checks, and the property, which
+  # says Info.plist has the usage description, links the one that asks.
   qt_import_plugins(crew INCLUDE Qt6::QDarwinMicrophonePermissionPlugin)
+  set_target_properties(crew PROPERTIES _qt_has_QDarwinMicrophonePermissionPlugin_usage_description TRUE)
   target_sources(crew PRIVATE share/crew.icns)
   set_source_files_properties(share/crew.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
   add_dependencies(crew crewd)
@@ -146,6 +149,9 @@ if(APPLE)
   # Crew.app there; bin/package-macos makes it self-contained with
   # macdeployqt, for a computer without Qt.
   install(TARGETS crew BUNDLE DESTINATION .)
+  # So macOS remembers what it was allowed from one build to the next.
+  install(CODE "execute_process(COMMAND \"${CMAKE_SOURCE_DIR}/bin/sign-macos\"
+    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/Crew.app\" COMMAND_ERROR_IS_FATAL ANY)")
   return()
 endif()
 install(TARGETS crew RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

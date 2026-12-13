@@ -82,9 +82,14 @@ cmake --install build --prefix ~/Applications
 That puts `Crew.app` in `~/Applications`, with `crewd` inside it. It uses
 Homebrew's Qt; for a Mac without it, `bin/package-macos` copies Qt into the
 app and zips it as `build/Crew-macos.zip`. Each CI run on GitHub leaves one
-of those to download, too. Neither is signed by a developer, so the first
+of those to download, too. That one isn't signed by a developer, so the first
 time, right-click Crew.app and choose Open (or run
 `xattr -dr com.apple.quarantine Crew.app`).
+
+Installing signs the app (`bin/sign-macos`), so that macOS remembers it may
+use the microphone when you build it again. That takes an Apple Development
+certificate, which Xcode makes: set `CREW_SIGN_TEAM` to your team's id.
+Without one, macOS asks again after each build.
 
 On a Mac, Cmd is Crew's and Ctrl is the agent's: the shortcuts on the F1
 sheet use Cmd, Cmd+C and Cmd+V copy and paste, and Ctrl+C reaches the
@@ -178,6 +183,9 @@ or set `GEMINI_API_KEY` in the environment Crew starts in.
 Qt doesn't cancel echo, so on speakers Crew stops listening while the
 supervisor talks, or it would hear itself. With headphones, turn on
 Headphones in the panel and you can talk over it to interrupt.
+
+Pick another voice under Speaks as in the panel. In a conversation, it goes
+on in the new voice, which says hello.
 
 `CREW_VOICE_INPUT=/path/to/file.wav` plays a recording in place of the
 microphone, and `QT_LOGGING_RULES=crew.voice.debug=true` logs the

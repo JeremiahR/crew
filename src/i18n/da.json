@@ -139,6 +139,7 @@
   "Something on %1 answered in crewd's place. Is the shell printing a greeting?": "Noget på %1 svarede i stedet for crewd. Skriver skallen en velkomst?",
   "Something went wrong": "Noget gik galt",
   "Speaking": "Taler",
+  "Speaks as": "Taler som",
   "Start": "Start",
   "Start %1 again": "Start %1 igen",
   "Start Claude Code, Antigravity or Codex in a folder. Each one gets its own terminal, listed on the left, and keeps working while you look at another.": "Start Claude Code, Antigravity eller Codex i en mappe. Hver får sin egen terminal i listen til venstre og arbejder videre, mens du ser på en anden.",
