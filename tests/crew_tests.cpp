@@ -1859,6 +1859,10 @@ private slots:
                      .value("voiceName").toString(), QString("Kore"));
         QCOMPARE(speech.value("languageCode").toString(), QString("en-GB"));
         QVERIFY(!setup.contains("tools"));
+        const QString said = setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
+                                 .value("text").toString();
+        QVERIFY(said.contains("the voice you'll talk with about your work in Crew"));
+        QVERIFY(!said.contains("coding agents"));
         gemini.send({{"setupComplete", QJsonObject()}});
         QTRY_COMPARE(gemini.received.size(), 1);
         QVERIFY(gemini.received.takeFirst().contains("clientContent"));
@@ -1871,7 +1875,7 @@ private slots:
         gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
         QTRY_VERIFY(voice.previewing().isEmpty());
         QCOMPARE(voice.previewAudio(), pcm);
-        QVERIFY(QFile::exists(dir.path() + "/voices/Kore-en-GB.pcm"));
+        QVERIFY(QFile::exists(dir.path() + "/voices/Kore-en-GB-2.pcm"));
 
         // Kept: the next time, Gemini isn't asked again.
         const int connections = gemini.connections;

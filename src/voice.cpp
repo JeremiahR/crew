@@ -270,7 +270,8 @@ QString Voice::saveKey(const QString &typed) {
 QString Voice::previewFile(const QString &name) const {
     if (m_options.cacheFolder.isEmpty())
         return {};
-    return m_options.cacheFolder + "/" + name + "-" + speaks() + ".pcm";
+    // The number goes up when the sentence changes, so an old one isn't played.
+    return m_options.cacheFolder + "/" + name + "-" + speaks() + "-2.pcm";
 }
 
 void Voice::setPreviewing(const QString &name) {
@@ -332,9 +333,10 @@ void Voice::preview(const QString &name) {
     const QString language = speaks();
     connect(socket, &QWebSocket::connected, this, [this, socket, name, language] {
         const QString instruction =
-            QStringLiteral("You give a short sample of your voice. When asked, say one friendly sentence of about "
-                           "fifteen words introducing yourself as %1, the voice that will tell the person what their "
-                           "coding agents are doing. Say nothing else. Speak %2 (%3).")
+            QStringLiteral("You give a short sample of your voice. When asked, say exactly this, warmly and "
+                           "naturally, and nothing else: \"Hi, I'm %1. I'm the voice you'll talk with about your work "
+                           "in Crew.\" Speak %2 (%3): in another language than English, say the same in it, keeping "
+                           "the names %1 and Crew.")
                 .arg(name, QLocale::languageToString(QLocale(language).language()), language);
         const QJsonObject setup{
             {"model", m_options.model},
@@ -345,6 +347,8 @@ void Voice::preview(const QString &name) {
                                       {"voiceConfig",
                                        QJsonObject{{"prebuiltVoiceConfig", QJsonObject{{"voiceName", name}}}}}}}}},
             {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", instruction}}}}}},
+            // What it said, for the debug log.
+            {"outputAudioTranscription", QJsonObject{}},
         };
         socket->sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{{"setup", setup}}).toJson(QJsonDocument::Compact)));
     });
@@ -360,6 +364,8 @@ void Voice::preview(const QString &name) {
             return;
         }
         const QJsonObject content = message.value("serverContent").toObject();
+        if (const QString said = content.value("outputTranscription").toObject().value("text").toString(); !said.isEmpty())
+            qCDebug(voiceLog).noquote() << "sample of" << name << "says:" << said;
         for (const QJsonValue &part : content.value("modelTurn").toObject().value("parts").toArray()) {
             const QJsonObject inline_ = part.toObject().value("inlineData").toObject();
             if (!inline_.value("mimeType").toString().startsWith(QLatin1String("audio/pcm")))
