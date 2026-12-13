@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QSet>
+#include <QStringList>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
@@ -31,6 +32,9 @@ class Voice : public QObject {
     // Let the person talk over the supervisor: with headphones only, as Qt
     // cancels no echo and it would hear itself.
     Q_PROPERTY(bool bargeIn READ bargeIn WRITE setBargeIn NOTIFY bargeInChanged)
+    // The voice the supervisor speaks with, and the ones to choose from.
+    Q_PROPERTY(QString voiceName READ voiceName WRITE setVoiceName NOTIFY voiceNameChanged)
+    Q_PROPERTY(QStringList voices READ voices CONSTANT)
     // What was said, by whom, and what was done: [{who: you|crew|action|note, text}].
     Q_PROPERTY(QVariantList transcript READ transcript NOTIFY transcriptChanged)
 
@@ -41,12 +45,13 @@ public:
         QString key;
         QString keyFile;
         QString model = QStringLiteral("models/gemini-4-live");
+        // Until another is chosen.
         QString voiceName = QStringLiteral("Puck");
         // The microphone and speaker; tests go without.
         bool audio = true;
         // A WAV to hear in place of the microphone.
         QString inputFile;
-        // Where barge-in is remembered; nowhere when empty.
+        // Where barge-in and the voice are remembered; nowhere when empty.
         QString settingsFile;
     };
     // As the app runs it: the real endpoint, the key where SPEC.md puts it,
@@ -65,6 +70,14 @@ public:
     void setMuted(bool muted);
     bool bargeIn() const { return m_bargeIn; }
     void setBargeIn(bool bargeIn);
+    QString voiceName() const { return m_options.voiceName; }
+    // In a conversation, it goes on in the new voice, which says hello.
+    void setVoiceName(const QString &name);
+    // The same ones as the iPhone app's.
+    static QStringList voices();
+    // What to speak, as BCP-47, from the computer's languages, best first.
+    // Not from its region: American English in the UK is still American.
+    static QString spokenLanguage(const QStringList &languages);
     QVariantList transcript() const { return m_transcript; }
 
     Q_INVOKABLE void start();
@@ -83,10 +96,12 @@ signals:
     void stateChanged();
     void mutedChanged();
     void bargeInChanged();
+    void voiceNameChanged();
     void transcriptChanged();
 
 private:
     QString key() const;
+    void saveSettings() const;
     void connectNow();
     void reconnect(bool now);
     void dropSocket();
@@ -99,6 +114,7 @@ private:
     void updateState();
     void startInput();
     void announce();
+    void tell(const QString &text);
     void note(const QString &who, const QString &text, bool append = false);
     void endTurn();
 
@@ -114,6 +130,8 @@ private:
     QString m_state = QStringLiteral("off"), m_error;
     bool m_on = false, m_ready = false, m_failed = false;
     bool m_muted = false, m_bargeIn = false;
+    // The voice changed: let it be heard once connected.
+    bool m_introduce = false;
     QString m_handle;
     int m_backoff = 1, m_connections = 0;
     QTimer m_retry, m_tick;

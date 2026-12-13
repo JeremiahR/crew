@@ -1689,11 +1689,30 @@ private slots:
         gemini.send({{"setupComplete", QJsonObject()}});
         QTRY_COMPARE(voice.state(), QString("listening"));
 
+        // Another voice: the same conversation goes on in it, and it says hello.
+        QCOMPARE(voice.voiceName(), QString("Puck"));
+        voice.setVoiceName("Nobody");
+        QCOMPARE(voice.voiceName(), QString("Puck"));
+        voice.setVoiceName("Kore");
+        QTRY_COMPARE(gemini.connections, 3);
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QJsonObject revoiced = gemini.received.takeFirst().value("setup").toObject();
+        QCOMPARE(revoiced.value("sessionResumption").toObject().value("handle").toString(), QString("handle-1"));
+        QCOMPARE(revoiced.value("generationConfig").toObject().value("speechConfig").toObject().value("voiceConfig").toObject()
+                     .value("prebuiltVoiceConfig").toObject().value("voiceName").toString(), QString("Kore"));
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE(gemini.received.size(), 1);
+        QVERIFY(gemini.received.takeFirst().value("clientContent").toObject().value("turns").toArray().at(0).toObject()
+                    .value("parts").toArray().at(0).toObject().value("text").toString().startsWith("[crew] "));
+        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Hello."}}}}}});
+        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
         // A dropped connection: back in a second.
         gemini.drop();
         QTRY_COMPARE(voice.state(), QString("connecting"));
         QVERIFY(!voice.error().isEmpty());
-        QTRY_COMPARE_WITH_TIMEOUT(gemini.connections, 3, 4000);
+        QTRY_COMPARE_WITH_TIMEOUT(gemini.connections, 4, 4000);
         QTRY_COMPARE(gemini.received.size(), 1);
         gemini.received.clear();
         gemini.send({{"setupComplete", QJsonObject()}});
@@ -1705,11 +1724,43 @@ private slots:
 
         // Turned down before it starts, as a bad key is: an error, not a retry.
         voice.start();
-        QTRY_COMPARE(gemini.connections, 4);
+        QTRY_COMPARE(gemini.connections, 5);
         gemini.refuse("API key not valid. Please pass a valid API key.");
         QTRY_COMPARE(voice.state(), QString("error"));
         QVERIFY(voice.error().contains("API key not valid"));
         QVERIFY(!voice.on());
+    }
+
+    void voiceSpeaksTheLanguageNotTheRegion() {
+        // As Qt gives them on a Mac in American English, with its region the UK.
+        QCOMPARE(Voice::spokenLanguage({"en-Latn-US", "en-US", "en-Latn", "en", "en-Latn-GB", "en-GB"}), QString("en-US"));
+        QCOMPARE(Voice::spokenLanguage({"en-Latn-GB", "en-GB", "en"}), QString("en-GB"));
+        QCOMPARE(Voice::spokenLanguage({"da-Latn-DK", "da-DK", "da"}), QString("da-DK"));
+        QCOMPARE(Voice::spokenLanguage({"C"}), QString("en-US"));
+        QCOMPARE(Voice::spokenLanguage({}), QString("en-US"));
+    }
+
+    void voiceRemembersItsSettings() {
+        QTemporaryDir dir;
+        FakeAgents agents;
+        Voice::Options options;
+        options.settingsFile = dir.path() + "/voice.json";
+        options.audio = false;
+        {
+            Voice voice(&agents, options);
+            voice.setVoiceName("Charon");
+            voice.setBargeIn(true);
+        }
+        {
+            Voice voice(&agents, options);
+            QCOMPARE(voice.voiceName(), QString("Charon"));
+            QVERIFY(voice.bargeIn());
+        }
+        // A voice there isn't leaves the usual one.
+        QVERIFY(write(options.settingsFile, R"({"bargeIn": true, "voice": "Nobody"})"));
+        Voice voice(&agents, options);
+        QCOMPARE(voice.voiceName(), QString("Puck"));
+        QVERIFY(voice.bargeIn());
     }
 
     void voiceSaysWhereTheKeyGoes() {
@@ -2046,6 +2097,23 @@ private slots:
         QTRY_COMPARE(voice.state(), QString("error"));
         QTRY_VERIFY(transcript->isVisible());
         QVERIFY(item(window->contentItem(), "voiceProblem")->isVisible());
+
+        // Another voice, from the menu in the panel.
+        auto *voiceName = item(window->contentItem(), "voiceName");
+        QVERIFY(voiceName && voiceName->isVisible());
+        QObject *voiceMenu = window->findChild<QObject *>("voiceMenu");
+        QVERIFY(voiceMenu);
+        QCOMPARE(voiceMenu->property("count").toInt(), int(Voice::voices().size()));
+        QTest::mouseClick(window, Qt::LeftButton, {}, voiceName->mapToScene(QPointF(voiceName->width() / 2, voiceName->height() / 2)).toPoint());
+        QTRY_VERIFY(voiceMenu->property("opened").toBool());
+        QQuickItem *charon = nullptr;
+        QMetaObject::invokeMethod(voiceMenu, "itemAt", Q_RETURN_ARG(QQuickItem *, charon), Q_ARG(int, 1));
+        QVERIFY(charon);
+        QCOMPARE(charon->property("text").toString(), QString("Charon"));
+        QTest::mouseClick(window, Qt::LeftButton, {}, charon->mapToScene(QPointF(charon->width() / 2, charon->height() / 2)).toPoint());
+        QTRY_VERIFY(!voiceMenu->property("visible").toBool());
+        QCOMPARE(voice.voiceName(), QString("Charon"));
+        QVERIFY(voiceName->property("label").toString().startsWith("Charon"));
         if (!savedKey.isEmpty())
             qputenv("GEMINI_API_KEY", savedKey);
 

@@ -13,6 +13,46 @@ Rectangle {
 
     Rectangle { width: 1; height: parent.height; color: win.line }
 
+    // The voices to choose from; in a conversation, the new one says hello.
+    Menu {
+        id: voiceMenu
+        objectName: "voiceMenu"
+        padding: 4
+        implicitWidth: 150
+        background: Rectangle {
+            implicitWidth: 150
+            radius: Math.min(8, theme.radius)
+            color: win.raised
+            border.color: win.line
+        }
+        onClosed: win.focusTerminal()
+
+        Repeater {
+            model: voice.voices
+            delegate: MenuItem {
+                id: choice
+                required property string modelData
+                readonly property bool chosen: modelData === voice.voiceName
+                text: modelData
+                implicitHeight: 30
+                leftPadding: 10
+                rightPadding: 10
+                contentItem: Text {
+                    text: choice.text
+                    color: choice.chosen ? theme.accent : win.ink
+                    font.pixelSize: 13
+                    font.weight: choice.chosen ? Font.DemiBold : Font.Normal
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: win.smallRadius
+                    color: choice.highlighted ? Qt.alpha(theme.accent, 0.14) : "transparent"
+                }
+                onTriggered: voice.voiceName = modelData
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.leftMargin: 1
@@ -54,6 +94,28 @@ Rectangle {
                 label: "×"
                 description: qsTr("Hide")
                 onClicked: panel.closed()
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 16
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 10
+            spacing: 6
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("Speaks as")
+                color: win.dim
+                font.pixelSize: 13
+                elide: Text.ElideRight
+            }
+            FlatButton {
+                id: voiceName
+                objectName: "voiceName"
+                label: voice.voiceName + " ▾"
+                description: qsTr("Speaks as") + " " + voice.voiceName
+                onClicked: voiceMenu.popup(voiceName, voiceName.width - voiceMenu.width, voiceName.height + 4)
             }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: win.line }

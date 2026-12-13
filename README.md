@@ -179,6 +179,9 @@ Qt doesn't cancel echo, so on speakers Crew stops listening while the
 supervisor talks, or it would hear itself. With headphones, turn on
 Headphones in the panel and you can talk over it to interrupt.
 
+Pick another voice under Speaks as in the panel. In a conversation, it goes
+on in the new voice, which says hello.
+
 `CREW_VOICE_INPUT=/path/to/file.wav` plays a recording in place of the
 microphone, and `QT_LOGGING_RULES=crew.voice.debug=true` logs the
 conversation and the tools it calls. `share/voice/SPEC.md` is how it works,

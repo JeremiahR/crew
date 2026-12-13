@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QLoggingCategory>
 #include <QNetworkRequest>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QWebSocket>
@@ -49,8 +50,12 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
     : QObject(parent), m_agents(agents), m_tools(agents), m_options(options) {
     if (!m_options.settingsFile.isEmpty()) {
         QFile file(m_options.settingsFile);
-        if (file.open(QIODevice::ReadOnly))
-            m_bargeIn = QJsonDocument::fromJson(file.readAll()).object().value("bargeIn").toBool();
+        if (file.open(QIODevice::ReadOnly)) {
+            const QJsonObject settings = QJsonDocument::fromJson(file.readAll()).object();
+            m_bargeIn = settings.value("bargeIn").toBool();
+            if (const QString name = settings.value("voice").toString(); voices().contains(name))
+                m_options.voiceName = name;
+        }
     }
     m_announcer.update(m_agents->agents(), now());
     connect(m_agents, &VoiceAgents::changed, this, [this] {
@@ -113,15 +118,40 @@ void Voice::setBargeIn(bool bargeIn) {
     if (bargeIn == m_bargeIn)
         return;
     m_bargeIn = bargeIn;
-    if (!m_options.settingsFile.isEmpty()) {
-        QDir().mkpath(QFileInfo(m_options.settingsFile).path());
-        QSaveFile file(m_options.settingsFile);
-        if (file.open(QIODevice::WriteOnly)) {
-            file.write(QJsonDocument(QJsonObject{{"bargeIn", bargeIn}}).toJson());
-            file.commit();
-        }
-    }
+    saveSettings();
     emit bargeInChanged();
+}
+
+QStringList Voice::voices() {
+    return {"Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"};
+}
+
+void Voice::setVoiceName(const QString &name) {
+    if (name == m_options.voiceName || !voices().contains(name))
+        return;
+    m_options.voiceName = name;
+    saveSettings();
+    emit voiceNameChanged();
+    if (!m_on)
+        return;
+    // The voice is part of the setup, so it takes a new connection, which
+    // picks the conversation up where it was.
+    m_introduce = true;
+    m_retry.stop();
+    if (m_speaker)
+        m_speaker->flush();
+    reconnect(true);
+}
+
+void Voice::saveSettings() const {
+    if (m_options.settingsFile.isEmpty())
+        return;
+    QDir().mkpath(QFileInfo(m_options.settingsFile).path());
+    QSaveFile file(m_options.settingsFile);
+    if (file.open(QIODevice::WriteOnly)) {
+        file.write(QJsonDocument(QJsonObject{{"bargeIn", m_bargeIn}, {"voice", m_options.voiceName}}).toJson());
+        file.commit();
+    }
 }
 
 void Voice::start() {
@@ -131,6 +161,7 @@ void Voice::start() {
     m_failed = false;
     m_error.clear();
     m_handle.clear();
+    m_introduce = false;
     m_backoff = 1;
     m_announcer.clear();
     if (key().isEmpty()) {
@@ -292,6 +323,14 @@ void Voice::closed() {
     reconnect(false);
 }
 
+QString Voice::spokenLanguage(const QStringList &languages) {
+    static const QRegularExpression withCountry("^[a-z]{2,3}-[A-Z]{2}$");
+    for (const QString &language : languages)
+        if (withCountry.match(language).hasMatch())
+            return language;
+    return QStringLiteral("en-US");
+}
+
 void Voice::sendSetup() {
     const QList<voice::Agent> agents = m_agents->agents();
     QJsonArray vocabulary;
@@ -303,10 +342,7 @@ void Voice::sendSetup() {
         resumption.insert("handle", m_handle);
     // Say the language outright: left to guess from a quiet microphone,
     // Gemini has answered in Korean.
-    const QLocale locale = QLocale::system();
-    QString language = locale.name().replace('_', '-');
-    if (locale.language() == QLocale::C || !language.contains('-'))
-        language = QStringLiteral("en-US");
+    const QString language = spokenLanguage(QLocale::system().uiLanguages());
     const QString speak = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
                               .arg(QLocale::languageToString(QLocale(language).language()), language);
     const QJsonObject setup{
@@ -356,6 +392,11 @@ void Voice::received(const QByteArray &data) {
         m_backoff = 1;
         m_error.clear();
         ++m_connections;
+        if (m_introduce) {
+            m_introduce = false;
+            tell(QStringLiteral("[crew] The person just gave you a new voice. Say hello in one short sentence, so they "
+                                "can hear it. Don't use any tools."));
+        }
     }
     if (const QJsonObject update = message.value("sessionResumptionUpdate").toObject();
         update.value("resumable").toBool() && !update.value("newHandle").toString().isEmpty())
@@ -456,13 +497,18 @@ void Voice::announce() {
     const QString text = m_announcer.take();
     for (const QString &line : text.split('\n'))
         note("note", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
+    tell(text);
+    updateState();
+}
+
+// Says something to the supervisor as Crew, which it answers out loud.
+void Voice::tell(const QString &text) {
     send({{"clientContent",
            QJsonObject{{"turns", QJsonArray{QJsonObject{{"role", "user"},
                                                         {"parts", QJsonArray{QJsonObject{{"text", text}}}}}}},
                        {"turnComplete", true}}}});
     m_awaitingReply = true;
     m_waitingSince = now();
-    updateState();
 }
 
 void Voice::note(const QString &who, const QString &text, bool append) {
