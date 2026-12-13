@@ -126,7 +126,9 @@ private:
     QTimer m_timer;
 };
 
-// The supervisor's voice, played in order as it arrives.
+// The supervisor's voice, played in order as it arrives, on the system's
+// default output: choosing another output, or headphones coming and going,
+// moves it along, as the microphone follows the default input.
 class Speaker : public QObject {
     Q_OBJECT
 public:
@@ -137,20 +139,26 @@ public:
     // Stop at once, and drop what's waiting.
     void flush();
     bool playing() const { return m_playing; }
-    bool available() const { return m_sink; }
 
 signals:
     void playingChanged();
 
 private:
+    bool open();
+    void close();
     void feed();
     void setPlaying(bool playing);
 
+    QMediaDevices *m_devices = nullptr;
+    QAudioDevice m_current;
     QAudioSink *m_sink = nullptr;
     QIODevice *m_device = nullptr;
     QAudioFormat m_format;
     std::unique_ptr<voiceaudio::Resampler> m_resampler;
+    // What's still to play, as it came (24 kHz mono), and the next bit of
+    // it made ready for the device.
     QByteArray m_queue;
+    QByteArray m_ready;
     QTimer m_timer;
     bool m_playing = false;
     int m_idleTicks = 0;

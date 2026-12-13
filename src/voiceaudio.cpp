@@ -316,32 +316,65 @@ void WavInput::tick() {
 // The speaker.
 
 Speaker::Speaker(QObject *parent) : QObject(parent) {
+    m_devices = new QMediaDevices(this);
+    connect(m_devices, &QMediaDevices::audioOutputsChanged, this, [this] {
+        if (QMediaDevices::defaultAudioOutput() != m_current)
+            open();
+    });
+    m_timer.setInterval(20);
+    connect(&m_timer, &QTimer::timeout, this, &Speaker::feed);
+}
+
+Speaker::~Speaker() { close(); }
+
+// Opens the default output, closing the one before: what was waiting to
+// be heard carries on there.
+bool Speaker::open() {
+    close();
     const QAudioDevice device = QMediaDevices::defaultAudioOutput();
+    m_current = device;
     if (device.isNull())
-        return;
+        return false;
     QAudioFormat wanted;
     wanted.setSampleRate(voiceaudio::outputRate);
     wanted.setChannelCount(1);
     wanted.setSampleFormat(QAudioFormat::Int16);
     m_format = device.isFormatSupported(wanted) ? wanted : device.preferredFormat();
+    m_resampler.reset();
     if (m_format != wanted)
         m_resampler = std::make_unique<voiceaudio::Resampler>(voiceaudio::outputRate, m_format.sampleRate());
     m_sink = new QAudioSink(device, m_format, this);
     // Enough to ride out a busy moment, little enough to stop quickly.
     m_sink->setBufferSize(m_format.bytesForDuration(200000));
-    m_timer.setInterval(20);
-    connect(&m_timer, &QTimer::timeout, this, &Speaker::feed);
+    if (!m_queue.isEmpty()) {
+        m_device = m_sink->start();
+        feed();
+    } else {
+        // Only the old device's last moment was left: that's done.
+        m_timer.stop();
+        setPlaying(false);
+    }
+    return true;
 }
 
-Speaker::~Speaker() {
-    if (m_sink)
+void Speaker::close() {
+    if (m_sink) {
         m_sink->stop();
+        m_sink->deleteLater();
+    }
+    m_sink = nullptr;
+    m_device = nullptr;
+    // Made for the old device's format: the rest is made again from m_queue.
+    m_ready.clear();
 }
 
 void Speaker::play(const QByteArray &pcm) {
+    // The default may have changed while nothing was playing.
+    if (!m_sink || (!m_device && QMediaDevices::defaultAudioOutput() != m_current))
+        open();
     if (!m_sink)
         return;
-    m_queue += m_resampler ? voiceaudio::fromMono(m_resampler->push(voiceaudio::fromPcm16(pcm)), m_format) : pcm;
+    m_queue += pcm;
     if (!m_device)
         m_device = m_sink->start();
     m_idleTicks = 0;
@@ -353,6 +386,7 @@ void Speaker::play(const QByteArray &pcm) {
 
 void Speaker::flush() {
     m_queue.clear();
+    m_ready.clear();
     if (m_sink && m_device) {
         m_sink->stop();
         m_device = nullptr;
@@ -365,13 +399,21 @@ void Speaker::feed() {
     if (!m_sink || !m_device)
         return;
     const qsizetype room = m_sink->bytesFree();
-    if (room > 0 && !m_queue.isEmpty()) {
-        const qint64 written = m_device->write(m_queue.constData(), qMin(room, m_queue.size()));
+    // Made ready a tenth of a second at a time, as there's room for it.
+    constexpr qsizetype step = voiceaudio::outputRate / 10 * 2;
+    while (m_ready.size() < room && !m_queue.isEmpty()) {
+        const QByteArray piece = m_queue.left(step);
+        m_queue.remove(0, piece.size());
+        m_ready += m_resampler ? voiceaudio::fromMono(m_resampler->push(voiceaudio::fromPcm16(piece)), m_format) : piece;
+    }
+    if (room > 0 && !m_ready.isEmpty()) {
+        const qint64 written = m_device->write(m_ready.constData(), qMin(room, m_ready.size()));
         if (written > 0)
-            m_queue.remove(0, written);
+            m_ready.remove(0, written);
     }
     // Done once everything handed over has been heard.
-    if (m_queue.isEmpty() && (m_sink->state() == QAudio::IdleState || m_sink->bytesFree() >= m_sink->bufferSize())) {
+    if (m_queue.isEmpty() && m_ready.isEmpty()
+        && (m_sink->state() == QAudio::IdleState || m_sink->bytesFree() >= m_sink->bufferSize())) {
         if (++m_idleTicks >= 2) {
             m_timer.stop();
             setPlaying(false);
