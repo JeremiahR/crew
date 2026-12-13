@@ -57,6 +57,11 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     load();
     for (Host *host : std::as_const(m_hosts))
         host->start();
+    // Another computer's agents as last seen, until it's reached and says
+    // what it runs now.
+    for (Host *host : std::as_const(m_hosts))
+        if (!host->isLocal())
+            host->seed(QCborArray::fromJsonArray(m_seen.value(host->key()).toArray()));
 }
 
 Backend::~Backend() {
@@ -118,6 +123,7 @@ void Backend::rebuild() {
         sessions << host->sessions();
     const int was = m_current;
     m_sessions = sessions;
+    m_saveLater.start();
     emit sessionsChanged();
     emit runningChanged();
 
@@ -330,6 +336,7 @@ void Backend::load() {
         }
     }
     m_fontSize = qBound(9, state.value("fontSize").toInt(14), 32);
+    m_seen = state.value("seen").toObject();
     m_lastAgent = state.value("lastAgent").toString("claude");
     if (!knownAgent(m_lastAgent))
         m_lastAgent = QStringLiteral("claude");
@@ -343,11 +350,20 @@ void Backend::load() {
 
 void Backend::save() {
     QJsonArray remotes;
-    for (Host *host : std::as_const(m_hosts))
-        if (!host->isLocal())
-            remotes.append(host->key());
+    QJsonObject seen;
+    for (Host *host : std::as_const(m_hosts)) {
+        if (host->isLocal())
+            continue;
+        remotes.append(host->key());
+        // What's known of its agents: what it said last, or what was
+        // remembered when it hasn't said this time.
+        if (host->connected() || !host->seen().isEmpty())
+            seen.insert(host->key(), host->seen().toJsonArray());
+        else if (m_seen.contains(host->key()))
+            seen.insert(host->key(), m_seen.value(host->key()));
+    }
     QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
-                      {"hosts", remotes}};
+                      {"hosts", remotes}, {"seen", seen}};
     if (Session *shown = m_sessions.value(m_current); shown && shown->host())
         state.insert("current", QJsonObject{{"host", shown->host()->key()}, {"id", shown->id()}});
     QDir().mkpath(QFileInfo(m_stateFile).path());

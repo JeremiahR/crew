@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QCborArray>
 #include <QCborMap>
 #include <QHash>
 #include <QObject>
@@ -62,6 +63,10 @@ public:
     // one, else built there from source. It needs no root.
     Q_INVOKABLE void install();
     Q_INVOKABLE void dismiss();
+    // The agents as last seen, to show while it can't be reached: what
+    // seen() gave, before it has been reached this time.
+    QCborArray seen() const;
+    void seed(const QCborArray &list);
     // Installs crewd without asking when it turns out not to be there: for a
     // computer just added.
     void setInstallWhenMissing(bool install) { m_installWhenMissing = install; }
@@ -128,6 +133,9 @@ private:
     QString m_progress, m_installOutput, m_installErrors;
     QStringList m_recent;
     QList<Session *> m_sessions;
+    // Each agent's meta as crewd last gave it.
+    QHash<QString, QCborMap> m_meta;
+    void applyList(const QCborArray &list);
     QHash<qint64, std::function<void(const QCborMap &)>> m_requests;
     qint64 m_nextRequest = 1;
     QTimer m_retry;

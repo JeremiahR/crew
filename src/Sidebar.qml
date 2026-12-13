@@ -369,20 +369,19 @@ Rectangle {
                             Keys.onEscapePressed: { sidebar.renaming = -1; sidebar.finished() }
                         }
                         Text {
-                            text: entry.session.skipPermissions ? qsTr("%1 · auto").arg(entry.session.agent)
-                                                                : entry.session.agent
+                            text: entry.session.agent
                             color: win.faint
                             font.pixelSize: 11
                             font.family: theme.fixedFamily
-                            HoverHandler { id: agentHover; enabled: entry.session.skipPermissions }
-                            ToolTip.visible: agentHover.hovered && entry.session.skipPermissions
-                            ToolTip.delay: 500
-                            ToolTip.text: qsTr("Runs without asking permission")
+                        }
+                        AutoBadge {
+                            visible: entry.session.skipPermissions
                         }
                     }
                     Text {
                         width: parent.width
-                        text: entry.session.error.length ? entry.session.error
+                        text: !entry.session.reachable ? win.hostReason(entry.session.host)
+                            : entry.session.error.length ? entry.session.error
                             : !entry.session.started ? qsTr("Not started · %1").arg(entry.session.displayDirectory)
                             : !entry.session.running ? qsTr("Exited · %1").arg(entry.session.displayDirectory)
                             : entry.waiting ? (entry.session.message.length ? entry.session.message
@@ -392,7 +391,8 @@ Rectangle {
                                                : qsTr("Waiting for you"))
                             : entry.session.title.length ? entry.session.title
                             : entry.session.displayDirectory
-                        color: entry.session.error.length ? win.danger
+                        color: !entry.session.reachable ? win.faint
+                            : entry.session.error.length ? win.danger
                             : entry.waiting ? win.amber : win.faint
                         font.pixelSize: 12
                         elide: Text.ElideRight

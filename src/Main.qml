@@ -106,6 +106,23 @@ ApplicationWindow {
             terminal.forceActiveFocus()
     }
 
+    // A computer that can't be reached, and isn't being tried just now.
+    function hostDown(host) {
+        return !!host && !host.connected && host.status !== "installing"
+            && !(host.status === "connecting" && !host.error.length)
+    }
+
+    // Why a computer isn't connected, in a line.
+    function hostReason(host) {
+        if (!host)
+            return ""
+        if (host.status === "installing")
+            return host.progress
+        if (host.status === "connecting" && !host.error.length)
+            return qsTr("Connecting to %1…").arg(host.name)
+        return host.error.length ? host.error : qsTr("Can't reach %1.").arg(host.name)
+    }
+
     // The computer whose page stands in place of the terminal: one that
     // can't be reached, opened from its mark in the sidebar.
     property var hostPage: null

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonObject>
 #include <QObject>
 #include <QPointer>
 #include <QStringList>
@@ -102,5 +103,7 @@ private:
     int m_fontSize = 14;
     QString m_lastAgent = QStringLiteral("claude");
     QString m_lastHost = QStringLiteral("local");
+    // Other computers' agents as last seen, by computer: from window.json.
+    QJsonObject m_seen;
     QTimer m_saveLater;
 };

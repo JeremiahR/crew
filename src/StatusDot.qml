@@ -3,18 +3,22 @@ import QtQuick
 // What an agent is doing, at a glance, from Session.phase: amber with a ring
 // that keeps widening waits for you, green breathing is at work, a solid
 // accent finished while you were away, a small gray dot is idle, red went
-// wrong, and a hollow ring isn't running or can't be reached.
+// wrong or its computer can't be reached, and a hollow ring isn't running.
 Item {
     id: dot
 
     property var session
-    property string phase: session ? session.phase : "offline"
+    // "unreachable": its computer can't be reached, and the window has
+    // stopped to wait before trying again. Solid red, as failed is.
+    property string phase: !session ? "offline"
+        : session.phase === "offline" && win.hostDown(session.host) ? "unreachable"
+        : session.phase
 
     readonly property bool hollow: phase === "offline" || phase === "notStarted" || phase === "stopped"
     readonly property color tint: phase === "blocked" ? win.amber
         : phase === "working" ? theme.colors.green
         : phase === "unread" ? win.unread
-        : phase === "failed" ? win.danger
+        : phase === "failed" || phase === "unreachable" ? win.danger
         : win.faint
 
     width: 8

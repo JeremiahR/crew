@@ -307,6 +307,50 @@ void Host::request(QCborMap message, const std::function<void(const QCborMap &)>
     m_channel->send(message);
 }
 
+void Host::applyList(const QCborArray &list) {
+    QList<Session *> sessions;
+    QHash<QString, QCborMap> metas;
+    for (const QCborValue &value : list) {
+        const QCborMap meta = value.toMap();
+        const QString id = meta.value("id").toString();
+        if (id.isEmpty())
+            continue;
+        Session *session = this->session(id);
+        if (!session) {
+            session = new Session(this, id, this);
+            connect(session, &Session::stateChanged, this, [this, session] { emit sessionChanged(session); });
+            connect(session, &Session::blocked, this, [this, session] { emit sessionBlocked(session); });
+        }
+        session->apply(meta);
+        sessions << session;
+        metas.insert(id, meta);
+    }
+    QList<Session *> gone;
+    for (Session *session : std::as_const(m_sessions))
+        if (!sessions.contains(session))
+            gone << session;
+    m_sessions = sessions;
+    m_meta = metas;
+    emit sessionsChanged();
+    // Gone once the window has let go of them.
+    for (Session *session : gone)
+        session->deleteLater();
+}
+
+QCborArray Host::seen() const {
+    QCborArray list;
+    for (Session *session : m_sessions)
+        if (m_meta.contains(session->id()))
+            list.append(m_meta.value(session->id()));
+    return list;
+}
+
+void Host::seed(const QCborArray &list) {
+    if (connected() || !m_sessions.isEmpty())
+        return;
+    applyList(list);
+}
+
 void Host::received(const QCborMap &message) {
     const QString type = message.value("t").toString();
     if (type == "welcome") {
@@ -324,26 +368,6 @@ void Host::received(const QCborMap &message) {
                      "there.");
         lost(m_error);
     } else if (type == "sessions") {
-        QList<Session *> sessions;
-        QList<Session *> fresh;
-        for (const QCborValue &value : message.value("list").toArray()) {
-            const QCborMap meta = value.toMap();
-            const QString id = meta.value("id").toString();
-            Session *session = this->session(id);
-            if (!session) {
-                session = new Session(this, id, this);
-                connect(session, &Session::stateChanged, this, [this, session] { emit sessionChanged(session); });
-                connect(session, &Session::blocked, this, [this, session] { emit sessionBlocked(session); });
-                fresh << session;
-            }
-            session->apply(meta);
-            sessions << session;
-        }
-        QList<Session *> gone;
-        for (Session *session : std::as_const(m_sessions))
-            if (!sessions.contains(session))
-                gone << session;
-        m_sessions = sessions;
         QStringList recent;
         for (const QCborValue &value : message.value("recent").toArray())
             recent << value.toString();
@@ -351,13 +375,16 @@ void Host::received(const QCborMap &message) {
             m_recent = recent;
             emit recentDirectoriesChanged();
         }
-        emit sessionsChanged();
-        // Gone once the window has let go of them.
-        for (Session *session : gone)
-            session->deleteLater();
+        applyList(message.value("list").toArray());
     } else if (type == "meta") {
-        if (Session *session = this->session(message.value("id").toString()))
+        const QString id = message.value("id").toString();
+        if (Session *session = this->session(id)) {
+            QCborMap &meta = m_meta[id];
+            for (auto it = message.begin(); it != message.end(); ++it)
+                if (it.key().toString() != QLatin1String("t"))
+                    meta.insert(it.key(), it.value());
             session->apply(message);
+        }
     } else if (type == "snapshot") {
         if (Session *session = this->session(message.value("id").toString()))
             session->applySnapshot(message);

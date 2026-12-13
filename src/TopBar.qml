@@ -87,16 +87,11 @@ Rectangle {
             color: win.faint
             font.pixelSize: 12
         }
-        Text {
+        AutoBadge {
             objectName: "skipPermissionsBadge"
+            Layout.leftMargin: 2
             visible: !!bar.session && bar.session.skipPermissions
-            text: "· " + qsTr("Auto-approves")
-            color: win.faint
-            font.pixelSize: 12
-            HoverHandler { id: skipHover }
-            ToolTip.visible: skipHover.hovered
-            ToolTip.delay: 500
-            ToolTip.text: qsTr("Runs without asking permission")
+            large: true
         }
         FlatButton {
             visible: !!bar.session && bar.session.started

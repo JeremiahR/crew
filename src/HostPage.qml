@@ -33,31 +33,24 @@ Rectangle {
         onClicked: page.closed()
     }
 
+    // In the middle of where the terminal would be.
     ColumnLayout {
-        anchors.left: parent.left
-        anchors.top: parent.top
-        anchors.leftMargin: 48
-        anchors.topMargin: 44
-        width: Math.min(620, parent.width - 96)
+        anchors.centerIn: parent
+        width: Math.min(560, parent.width - 96)
         spacing: 12
 
         RowLayout {
-            spacing: 12
-            Rectangle {
+            Layout.alignment: Qt.AlignHCenter
+            spacing: 10
+            StatusDot {
                 Layout.alignment: Qt.AlignVCenter
-                visible: !page.trying
-                width: 22; height: 22; radius: 11
-                color: win.danger
-                Text {
-                    anchors.centerIn: parent
-                    text: "!"
-                    color: "white"
-                    font.pixelSize: 15
-                    font.weight: Font.Black
-                }
+                width: 10
+                height: 10
+                phase: page.trying ? "offline" : "unreachable"
             }
             Text {
-                Layout.fillWidth: true
+                Layout.maximumWidth: 520
+                horizontalAlignment: Text.AlignHCenter
                 text: !page.host ? ""
                     : page.installing ? qsTr("Installing crewd on %1").arg(page.host.name)
                     : page.trying ? qsTr("Connecting to %1…").arg(page.host.name)
@@ -88,6 +81,7 @@ Rectangle {
                 readOnly: true
                 selectByMouse: true
                 wrapMode: TextEdit.Wrap
+                horizontalAlignment: TextEdit.AlignHCenter
                 text: !page.host ? "" : page.installing ? page.host.progress : page.host.error
                 color: page.trying ? win.dim : win.ink
                 selectionColor: theme.accent
@@ -107,10 +101,12 @@ Rectangle {
             font.pixelSize: 14
             wrapMode: Text.Wrap
             lineHeight: 1.3
+            horizontalAlignment: Text.AlignHCenter
         }
 
         RowLayout {
             Layout.topMargin: 10
+            Layout.alignment: Qt.AlignHCenter
             spacing: 8
             visible: !page.confirming && !page.installing
 
@@ -145,8 +141,10 @@ Rectangle {
                 color: win.ink
                 font.pixelSize: 14
                 wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
             }
             RowLayout {
+                Layout.alignment: Qt.AlignHCenter
                 spacing: 8
                 FlatButton {
                     objectName: "hostRemoveConfirm"

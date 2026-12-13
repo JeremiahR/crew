@@ -1129,17 +1129,18 @@ private slots:
             return target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint();
         };
 
-        // It keeps its place in the list, under this computer, with a red
-        // mark for its dot.
+        // It keeps its place in the list, under this computer: a row as an
+        // agent has, with a red dot and why underneath.
         QTRY_COMPARE(bare->status(), QString("offline"));
         QVERIFY(!bare->error().isEmpty());
         QQuickItem *local = nullptr, *header = nullptr;
         QTRY_VERIFY((local = item(window->contentItem(), "hostHeader:local")) && local->isVisible());
         QTRY_VERIFY((header = item(window->contentItem(), "hostHeader:bare")) && header->isVisible());
         QVERIFY(header->mapToScene({0, 0}).y() > local->mapToScene({0, 0}).y());
-        auto *mark = item(window->contentItem(), "hostMark:bare");
+        auto *mark = item(window->contentItem(), "hostRow:bare");
         QTRY_VERIFY(mark && mark->isVisible());
-        QVERIFY(!item(window->contentItem(), "hostMark:local")->isVisible());
+        QVERIFY(!item(window->contentItem(), "hostRow:local")->isVisible());
+        QTRY_COMPARE(item(window->contentItem(), "hostDot:bare")->property("phase").toString(), QString("unreachable"));
 
         // Hovering says why.
         QObject *tip = header->findChild<QObject *>("hostTip:bare");
@@ -1156,7 +1157,7 @@ private slots:
         QTRY_VERIFY(page->hasActiveFocus());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!page->isVisible());
-        QTest::mouseClick(window, Qt::LeftButton, {}, centre(header));
+        QTest::mouseClick(window, Qt::LeftButton, {}, centre(mark));
         QTRY_VERIFY(page->isVisible());
 
         // Try again tries again.

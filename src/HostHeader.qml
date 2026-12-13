@@ -1,104 +1,125 @@
 import QtQuick
 import QtQuick.Controls
 
-// A computer's name above its agents in the sidebar. When it can't be
-// reached, a red mark stands before the name: hovering it says why, and a
-// click opens the computer's page in place of the terminal, to try again or
-// remove it. A hollow ring is the window still trying.
-Item {
+// A computer's name above its agents in the sidebar. One that isn't
+// connected and lists no agents gets a row of its own under the name, as an
+// agent has: a red dot once it can't be reached, why underneath, and a click
+// opens its page in place of the terminal, to try again or remove it.
+Column {
     id: header
 
     property var host
 
-    readonly property bool trying: !!host && (host.status === "installing"
-        || (host.status === "connecting" && !host.error.length))
-    readonly property bool failed: !!host && !host.connected && !trying
-    readonly property string why: !host ? ""
-        : host.status === "installing" ? host.progress
-        : trying ? qsTr("Connecting to %1…").arg(host.name)
-        : host.error.length ? host.error : qsTr("Can't reach %1.").arg(host.name)
+    readonly property bool down: win.hostDown(host)
+    readonly property bool placeholder: !!host && !host.connected && host.sessionCount === 0
 
     objectName: host ? "hostHeader:" + host.key : ""
-    height: 30
 
-    Rectangle {
-        anchors.fill: parent
-        anchors.leftMargin: 8
-        anchors.rightMargin: 8
-        anchors.topMargin: 4
-        radius: win.smallRadius
-        color: win.hostPage === header.host && !!header.host ? Qt.alpha(theme.accent, 0.14)
-             : area.containsMouse && !header.host.connected ? win.raised : "transparent"
-    }
+    Item {
+        width: header.width
+        height: 30
 
-    // Can't be reached: a red disc with an exclamation mark.
-    Rectangle {
-        id: mark
-        objectName: header.host ? "hostMark:" + header.host.key : ""
-        x: 16
-        anchors.verticalCenter: label.verticalCenter
-        width: 12; height: 12; radius: 6
-        visible: header.failed
-        color: win.danger
         Text {
-            anchors.centerIn: parent
-            text: "!"
-            color: "white"
-            font.pixelSize: 9
-            font.weight: Font.Black
-        }
-    }
-    // Trying: a hollow ring, as an agent that isn't running has.
-    Rectangle {
-        x: 19
-        anchors.verticalCenter: label.verticalCenter
-        width: 6; height: 6; radius: 3
-        visible: header.trying
-        color: "transparent"
-        border.width: 1
-        border.color: win.faint
-    }
-
-    Text {
-        id: label
-        x: 34
-        width: parent.width - 50
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: 6
-        text: header.host ? header.host.name : ""
-        color: header.failed ? win.ink : win.dim
-        font.pixelSize: 12
-        font.weight: Font.DemiBold
-        elide: Text.ElideRight
-    }
-
-    MouseArea {
-        id: area
-        anchors.fill: parent
-        hoverEnabled: true
-        enabled: !!header.host && !header.host.connected
-        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-        onClicked: win.showHost(header.host)
-    }
-
-    ToolTip {
-        objectName: header.host ? "hostTip:" + header.host.key : ""
-        visible: area.containsMouse && !!header.host && !header.host.connected
-        delay: 300
-        x: mark.x
-        y: header.height + 2
-        width: Math.min(implicitWidth, header.width - 24)
-        padding: 8
-        contentItem: Text {
-            text: header.why
-            color: win.ink
+            x: 34
+            width: parent.width - 50
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 6
+            text: header.host ? header.host.name : ""
+            color: win.dim
             font.pixelSize: 12
-            wrapMode: Text.Wrap
+            font.weight: Font.DemiBold
+            elide: Text.ElideRight
         }
-        background: Rectangle {
+    }
+
+    Item {
+        id: row
+        objectName: header.host ? "hostRow:" + header.host.key : ""
+        visible: header.placeholder
+        width: header.width
+        height: visible ? 52 : 0
+
+        readonly property bool chosen: !!header.host && win.hostPage === header.host
+
+        Rectangle {
+            anchors.fill: parent
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
+            anchors.topMargin: 1
+            anchors.bottomMargin: 1
             radius: win.smallRadius
-            color: win.raised
-            border.color: win.line
+            color: row.chosen ? Qt.alpha(theme.accent, 0.14) : area.containsMouse ? win.raised : "transparent"
+        }
+
+        StatusDot {
+            objectName: header.host ? "hostDot:" + header.host.key : ""
+            x: 18
+            y: 14
+            phase: header.down ? "unreachable" : "offline"
+        }
+
+        Column {
+            anchors.verticalCenter: parent.verticalCenter
+            x: 34
+            width: parent.width - 50
+            spacing: 2
+
+            Row {
+                width: parent.width
+                spacing: 6
+                Text {
+                    width: parent.width - kind.width - parent.spacing
+                    text: header.down ? qsTr("Can't connect") : qsTr("Connecting…")
+                    color: row.chosen ? theme.accent : win.ink
+                    font.pixelSize: 14
+                    elide: Text.ElideRight
+                }
+                // How ssh reaches it, where an agent's row says which agent.
+                Text {
+                    id: kind
+                    anchors.baseline: parent.children[0].baseline
+                    text: header.host ? header.host.key : ""
+                    color: win.faint
+                    font.pixelSize: 11
+                    font.family: theme.fixedFamily
+                }
+            }
+            Text {
+                width: parent.width
+                text: win.hostReason(header.host)
+                color: win.faint
+                font.pixelSize: 12
+                elide: Text.ElideRight
+            }
+        }
+
+        MouseArea {
+            id: area
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: win.showHost(header.host)
+        }
+
+        ToolTip {
+            objectName: header.host ? "hostTip:" + header.host.key : ""
+            visible: area.containsMouse
+            delay: 400
+            x: 34
+            y: row.height
+            width: Math.min(implicitWidth, row.width - 44)
+            padding: 8
+            contentItem: Text {
+                text: win.hostReason(header.host)
+                color: win.ink
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            background: Rectangle {
+                radius: win.smallRadius
+                color: win.raised
+                border.color: win.line
+            }
         }
     }
 }
