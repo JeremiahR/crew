@@ -10,6 +10,7 @@ import Observation
 final class VoiceModel {
     private(set) var state: VoiceState = .off
     private(set) var transcript: [VoiceLine] = []
+    private(set) var voiceOn = false
     private(set) var muted = false
     private(set) var hasKey = GeminiKey.load() != nil
     /// One line about the plumbing: what the microphone gives, how loud,
@@ -67,6 +68,9 @@ final class VoiceModel {
 
     var isOn: Bool { state != .off && !isStoppedError }
 
+    /// Current agents across all computers, for `@mention` suggestions.
+    var agents: [VoiceAgent] { source.voiceAgents }
+
     /// An error that ended the session (as opposed to one it's recovering
     /// from).
     private var isStoppedError: Bool {
@@ -74,47 +78,94 @@ final class VoiceModel {
         return false
     }
 
-    // MARK: Starting and stopping
+    // MARK: Starting, stopping, and typing
 
     func toggle() {
-        if isOn { stop() } else { start() }
+        setVoiceOn(!voiceOn)
     }
 
     func start() {
-        guard !starting, !session.isOn else { return }
+        setVoiceOn(true)
+    }
+
+    /// Sends a typed message to the Supervisor, starting a silent session
+    /// first if one isn't running (no microphone permission needed).
+    func send(_ typed: String) {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if !session.isOn {
+            guard startSession(voiceOn: false) else { return }
+        }
+        session.sendText(text)
+    }
+
+    /// Turns microphone and spoken replies on or off without ending the
+    /// ongoing conversation.
+    func setVoiceOn(_ on: Bool) {
+        if on {
+            guard !starting, !(voiceOn && session.isOn) else { return }
+            guard GeminiKey.load() != nil else {
+                hasKey = false
+                state = .error("Add your Gemini API key to talk to your agents.")
+                openSettings()
+                return
+            }
+            starting = true
+            Task {
+                defer { starting = false }
+                guard await VoiceAudio.requestMicrophone() else {
+                    state = .error("Crew can't use the microphone. Allow it in Settings → Privacy & Security → Microphone.")
+                    return
+                }
+                do {
+                    try audio.start()
+                } catch {
+                    state = .error("The audio couldn't start: \(error.localizedDescription)")
+                    return
+                }
+                // Keep connections to the computers while talking, even locked.
+                app.connectAll()
+                voiceOn = true
+                if session.isOn {
+                    session.setVoiceOn(true)
+                } else if !startSession(voiceOn: true) {
+                    audio.stop()
+                    voiceOn = false
+                }
+            }
+        } else {
+            audio.stop()
+            voiceOn = false
+            muted = false
+            session.setMuted(false)
+            session.setVoiceOn(false)
+        }
+    }
+
+    @discardableResult
+    private func startSession(voiceOn: Bool) -> Bool {
         guard let key = GeminiKey.load() else {
             hasKey = false
-            state = .error("Add your Gemini API key to talk to your agents.")
+            state = .error("Add your Gemini API key in Settings.")
             openSettings()
-            return
+            return false
         }
-        starting = true
-        Task {
-            defer { starting = false }
-            guard await VoiceAudio.requestMicrophone() else {
-                state = .error("Crew can't use the microphone. Allow it in Settings → Privacy & Security → Microphone.")
-                return
-            }
-            do {
-                try audio.start()
-            } catch {
-                state = .error("The audio couldn't start: \(error.localizedDescription)")
-                return
-            }
-            // Keep connections to the computers while talking, even locked.
-            app.connectAll()
-            session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations,
-                                language: VoiceSettings.language.isEmpty ? nil : VoiceSettings.language))
-            ticker?.invalidate()
-            ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.session.tick()
+        app.connectAll()
+        session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations,
+                            language: VoiceSettings.language.isEmpty ? nil : VoiceSettings.language),
+                      voiceOn: voiceOn)
+        ticker?.invalidate()
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.session.tick()
+                if self.voiceOn {
                     self.audio.check()
                     self.updateDiagnostics()
                 }
             }
         }
+        return true
     }
 
     func stop() {
@@ -122,6 +173,7 @@ final class VoiceModel {
         ticker = nil
         session.stop()
         audio.stop()
+        voiceOn = false
         muted = false
         session.setMuted(false)
         state = .off
@@ -150,6 +202,7 @@ final class VoiceModel {
             ticker?.invalidate()
             ticker = nil
             audio.stop()
+            voiceOn = false
         }
     }
 

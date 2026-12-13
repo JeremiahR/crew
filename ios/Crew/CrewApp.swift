@@ -45,11 +45,11 @@ struct CrewApp: App {
                 sync.becameActive()
             case .background:
                 sync.wentToBackground()
-                if !voice.isOn { model.disconnectAll() }
+                if !voice.voiceOn { model.disconnectAll() }
             default: break
             }
         }
-        .onChange(of: voice.isOn) { _, on in
+        .onChange(of: voice.voiceOn) { _, on in
             if !on && scenePhase == .background { model.disconnectAll() }
         }
     }

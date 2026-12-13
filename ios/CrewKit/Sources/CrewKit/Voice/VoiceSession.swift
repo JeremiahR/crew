@@ -71,6 +71,9 @@ public final class VoiceSession {
     public private(set) var muted = false
     /// Audio is held: a phone call, or Siri.
     public private(set) var paused = false
+    /// Microphone and speaker are active. When false, typed replies are read
+    /// in the transcript without playing audio.
+    public private(set) var voiceOn = true
 
     public var onState: ((VoiceState) -> Void)?
     public var onTranscript: (() -> Void)?
@@ -108,6 +111,7 @@ public final class VoiceSession {
     /// Starting afresh after a refused resumption is tried once.
     private var retriedFresh = false
     private var announcements = AnnouncementQueue()
+    private var outbox: [String] = []
     private var nextLine = 0
 
     /// How long without hearing the person before an announcement may go.
@@ -138,13 +142,14 @@ public final class VoiceSession {
 
     // MARK: Starting and stopping
 
-    public func start(_ configuration: Configuration) {
+    public func start(_ configuration: Configuration, voiceOn: Bool = true) {
         stop()
         guard !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             setState(.error("Add your Gemini API key in Settings."))
             return
         }
         self.configuration = configuration
+        self.voiceOn = voiceOn
         failures = 0
         retriedFresh = false
         handle = nil
@@ -158,6 +163,8 @@ public final class VoiceSession {
         handle = nil
         pendingCalls.removeAll()
         announcements = AnnouncementQueue()
+        outbox.removeAll()
+        voiceOn = false
         awaitingReplySince = nil
         modelTurn = false
         if playing || state == .speaking { onInterrupted?() }
@@ -269,13 +276,22 @@ public final class VoiceSession {
             ready = true
             failures = 0
             retriedFresh = false
-            if muted || paused { send(GeminiLive.audioStreamEnd) }
+            if !voiceOn || muted || paused { send(GeminiLive.audioStreamEnd) }
+            if !outbox.isEmpty {
+                let queued = outbox
+                outbox.removeAll()
+                for message in queued {
+                    send(GeminiLive.text(message))
+                    awaitingReplySince = now()
+                }
+            }
             updateState()
         case .audio(let pcm):
             lastSupervisor = now()
             modelTurn = true
             awaitingReplySince = nil
-            onAudio?(pcm)
+            // Typed mode: replies are read in the transcript, not played.
+            if voiceOn { onAudio?(pcm) }
             updateState()
         case .outputTranscription(let text):
             lastSupervisor = now()
@@ -331,9 +347,114 @@ public final class VoiceSession {
 
     /// 16 kHz mono s16le PCM from the microphone, 20–100 ms at a time.
     public func sendAudio(_ pcm: Data) {
-        guard ready, !muted, !paused, !pcm.isEmpty else { return }
+        guard ready, voiceOn, !muted, !paused, !pcm.isEmpty else { return }
         audioSent += 1
         send(GeminiLive.audio(pcm))
+    }
+
+    /// Toggles voice (microphone + speaker) on the active conversation without
+    /// closing the session.
+    public func setVoiceOn(_ on: Bool) {
+        guard on != voiceOn else { return }
+        voiceOn = on
+        if !on {
+            if playing || state == .speaking { onInterrupted?() }
+            playing = false
+            if ready { send(GeminiLive.audioStreamEnd) }
+        }
+        updateState()
+    }
+
+    /// Sends a typed message to the supervisor, expanding `@mentions` to name
+    /// the exact agent(s). Queues until setup finishes if still connecting.
+    public func sendText(_ typed: String) {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        append(.you, text, open: false)
+        let agents = tools.source?.voiceAgents ?? []
+        let message = VoiceSession.withMentions(text, agents: agents)
+        if ready {
+            send(GeminiLive.text(message))
+            awaitingReplySince = now()
+            updateState()
+        } else {
+            outbox.append(message)
+        }
+    }
+
+    /// Expands `@agent` mentions into trailing `[crew]` lines so the model
+    /// knows exactly which agent the person meant, matching desktop's
+    /// `Voice::withMentions`.
+    public static func withMentions(_ text: String, agents: [VoiceAgent]) -> String {
+        guard !agents.isEmpty, text.contains("@") else { return text }
+        // Longest names first, so "@Crew iOS" isn't taken for an agent called "Crew".
+        let byLength = agents.enumerated().sorted { lhs, rhs in
+            if lhs.element.name.count != rhs.element.name.count {
+                return lhs.element.name.count > rhs.element.name.count
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        let candidates = agents.map {
+            NameMatcher.Candidate(id: $0.id, name: $0.name, folder: $0.folder, computer: $0.computer)
+        }
+        let byId = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
+
+        var lines: [String] = []
+        var seen: Set<String> = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            guard text[index] == "@" else {
+                index = text.index(after: index)
+                continue
+            }
+            let precededByWord = index > text.startIndex && {
+                let prev = text[text.index(before: index)]
+                return prev.isLetter || prev.isNumber
+            }()
+            let afterAt = text.index(after: index)
+            index = afterAt
+            guard !precededByWord, afterAt < text.endIndex else { continue }
+            let rest = text[afterAt...]
+
+            var found: VoiceAgent?
+            var typedAs = ""
+            for agent in byLength where !agent.name.isEmpty {
+                if rest.count >= agent.name.count {
+                    let end = rest.index(rest.startIndex, offsetBy: agent.name.count)
+                    let prefix = rest[..<end]
+                    if prefix.compare(agent.name, options: [.caseInsensitive]) == .orderedSame {
+                        let boundary = end == rest.endIndex || !(rest[end].isLetter || rest[end].isNumber)
+                        if boundary {
+                            found = agent
+                            typedAs = String(prefix)
+                            break
+                        }
+                    }
+                }
+            }
+            if found == nil {
+                var end = rest.startIndex
+                while end < rest.endIndex {
+                    let ch = rest[end]
+                    if ch.isLetter || ch.isNumber || ch == "_" || ch == "." || ch == "@" || ch == "-" {
+                        end = rest.index(after: end)
+                    } else {
+                        break
+                    }
+                }
+                typedAs = String(rest[..<end])
+                while typedAs.hasSuffix(".") || typedAs.hasSuffix("-") {
+                    typedAs.removeLast()
+                }
+                if !typedAs.isEmpty, case .agent(let id) = NameMatcher.match(typedAs, in: candidates) {
+                    found = byId[id]
+                }
+            }
+            if let found, seen.insert(found.id).inserted {
+                lines.append("[crew] @\(typedAs) is the agent \(found.name) (\(found.agent), \(found.folder), on \(found.computer)).")
+            }
+        }
+        return lines.isEmpty ? text : text + "\n\n" + lines.joined(separator: "\n")
     }
 
     public func setMuted(_ muted: Bool) {

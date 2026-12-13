@@ -166,7 +166,7 @@ Rectangle {
         id: sheet
         anchors.centerIn: parent
         width: Math.min(640, parent.width - 48)
-        height: Math.min(540, parent.height - 48)
+        height: Math.min(580, parent.height - 48)
         radius: theme.radius
         color: win.raised
         border.color: win.line
@@ -293,6 +293,7 @@ Rectangle {
             // Scrollable body for the active section.
             Flickable {
                 id: flick
+                objectName: "settingsFlick"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true

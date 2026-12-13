@@ -597,4 +597,52 @@ final class VoiceSessionTests: XCTestCase {
         session.tick()
         XCTAssertEqual(session.state, .listening)
     }
+
+    func testTypedMessagesQueueExpandMentionsAndStaySilentWhenVoiceIsOff() {
+        session.start(configuration, voiceOn: false)
+        XCTAssertFalse(session.voiceOn)
+        // Typed while connecting: queued in outbox and shown in transcript immediately.
+        session.sendText("check @crew and @auneme, email me at mike@hudack.com")
+        XCTAssertEqual(session.transcript.last?.role, .you)
+        XCTAssertEqual(session.transcript.last?.text, "check @crew and @auneme, email me at mike@hudack.com")
+        XCTAssertTrue(socket.sent("clientContent").isEmpty)
+
+        // Setup completes: outbox flushes with expanded @mentions, ignoring email addresses.
+        socket.server(#"{"setupComplete": {}}"#)
+        let sent = socket.sent("clientContent")
+        XCTAssertEqual(sent.count, 1)
+        let payload = sent[0]["clientContent"]["turns"][0]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(payload.hasPrefix("check @crew and @auneme, email me at mike@hudack.com\n\n"))
+        XCTAssertTrue(payload.contains("[crew] @crew is the agent crew (Claude Code, ~/Work/crew, on omarchy)."))
+        XCTAssertTrue(payload.contains("[crew] @auneme is the agent auneme (Codex, ~/Work/auneme, on omarchy)."))
+        XCTAssertFalse(payload.contains("hudack.com is the agent"))
+        XCTAssertEqual(session.state, .thinking)
+
+        // Reply audio is NOT played while voiceOn == false, while text transcription appears.
+        socket.server(#"{"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQID"}}]}, "outputTranscription": {"text": "Both are running."}}}"#)
+        XCTAssertTrue(played.isEmpty)
+        XCTAssertEqual(session.transcript.last?.role, .supervisor)
+        XCTAssertEqual(session.transcript.last?.text, "Both are running.")
+
+        // Turning voice on lets audio play and mic audio send; turning it off stops playback cleanly.
+        session.setVoiceOn(true)
+        socket.server(#"{"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQID"}}]}}}"#)
+        XCTAssertEqual(played, [Data([1, 2, 3])])
+        session.playbackChanged(playing: true)
+        session.setVoiceOn(false)
+        XCTAssertEqual(interruptions, 1)
+        XCTAssertEqual(socket.sent.last, GeminiLive.audioStreamEnd)
+    }
+
+    func testWithMentionsMatchesLongestNameAndFuzzyWord() {
+        let list = [
+            VoiceAgent(id: "1", name: "Crew", agent: "Claude Code", folder: "~/Work/crew", computer: "mac", state: .idle),
+            VoiceAgent(id: "2", name: "Crew iOS", agent: "Codex", folder: "~/Work/crew/ios", computer: "mac", state: .working),
+            VoiceAgent(id: "3", name: "FullDNA", agent: "Claude Code", folder: "~/Projects/FullDNA", computer: "hetzner", state: .idle),
+        ]
+        let out = VoiceSession.withMentions("tell @Crew iOS to test and check @fulldna.", agents: list)
+        XCTAssertTrue(out.contains("[crew] @Crew iOS is the agent Crew iOS (Codex, ~/Work/crew/ios, on mac)."))
+        XCTAssertTrue(out.contains("[crew] @fulldna is the agent FullDNA (Claude Code, ~/Projects/FullDNA, on hetzner)."))
+        XCTAssertFalse(out.contains("is the agent Crew ("))
+    }
 }

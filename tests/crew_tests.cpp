@@ -2593,8 +2593,14 @@ private slots:
         QVERIFY(voice.language().isEmpty());
         QCOMPARE(voice.speaks(), voice.automaticLanguage());
         // A key pasted in is kept for the person alone, and clears the error
-        // that asked for one.
+        // that asked for one. Scroll down first so keyField sits inside the
+        // Flickable viewport regardless of system font metrics.
         QCOMPARE(voice.keySource(), QString());
+        if (auto *flick = item(window->contentItem(), "settingsFlick")) {
+            const qreal overflow = flick->property("contentHeight").toReal() - flick->height();
+            if (overflow > 0)
+                flick->setProperty("contentY", overflow);
+        }
         click("keyField");
         for (const char c : QByteArray("test-key-123"))
             QTest::keyClick(window, c);
