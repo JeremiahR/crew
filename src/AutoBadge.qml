@@ -6,11 +6,11 @@ import QtQuick.Controls
 Rectangle {
     id: badge
 
-    // In the top bar: says what it means, not only "auto".
+    // In the top bar: a little larger.
     property bool large: false
 
-    implicitWidth: label.implicitWidth + (large ? 16 : 10)
-    implicitHeight: large ? 22 : 16
+    implicitWidth: label.implicitWidth + (large ? 12 : 10)
+    implicitHeight: large ? 20 : 16
     radius: win.smallRadius
     color: Qt.alpha(win.danger, large ? 0.16 : 0.13)
     border.width: 1
@@ -19,7 +19,7 @@ Rectangle {
     Text {
         id: label
         anchors.centerIn: parent
-        text: badge.large ? qsTr("Auto: runs without asking") : qsTr("auto")
+        text: badge.large ? qsTr("Auto") : qsTr("auto")
         color: win.danger
         font.pixelSize: badge.large ? 12 : 10
         font.weight: Font.DemiBold
