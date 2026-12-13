@@ -9,6 +9,8 @@
         <file alias="HelpOverlay.qml">HelpOverlay.qml</file>
         <file alias="CommandPalette.qml">CommandPalette.qml</file>
         <file alias="Settings.qml">Settings.qml</file>
+        <file alias="HostHeader.qml">HostHeader.qml</file>
+        <file alias="HostPage.qml">HostPage.qml</file>
         <file alias="StatusDot.qml">StatusDot.qml</file>
         <file alias="crew.svg">../share/crew.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>

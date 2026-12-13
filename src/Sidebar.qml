@@ -33,6 +33,21 @@ Rectangle {
         renaming = index
     }
 
+    // The computers with no agents listed that come before `key` in the
+    // list, after the last one with agents; all those at the end for "".
+    function emptyHostsBefore(key) {
+        let empty = []
+        for (const host of backend.hosts) {
+            if (host.key === key)
+                return empty
+            if (host.sessionCount > 0)
+                empty = []
+            else
+                empty.push(host)
+        }
+        return key.length ? [] : empty
+    }
+
     function matches(session) {
         if (!filter.length)
             return true
@@ -186,38 +201,42 @@ Rectangle {
 
             section.property: "hostKey"
             section.criteria: ViewSection.FullString
-            section.delegate: Item {
+            // Each computer's name above its agents, and before it any
+            // computers that list none, so every computer keeps its place:
+            // one that can't be reached says so there.
+            section.delegate: Column {
                 id: header
                 required property string section
                 readonly property var host: backend.hosts.length >= 0 ? backend.host(section) : null
                 width: list.width
-                height: sidebar.grouped ? 30 : 0
                 visible: sidebar.grouped && !!host
+                height: sidebar.grouped && !!host ? implicitHeight : 0
 
-                // Only when the computer can't be reached: hollow while the
-                // window tries, red once it has failed.
-                Rectangle {
-                    readonly property bool trying: !!header.host && (header.host.status === "installing"
-                        || (header.host.status === "connecting" && !header.host.error.length))
-                    x: 18
-                    anchors.verticalCenter: label.verticalCenter
-                    width: 6; height: 6; radius: 3
-                    visible: !!header.host && !header.host.connected
-                    color: trying ? "transparent" : theme.colors.red
-                    border.width: trying ? 1 : 0
-                    border.color: win.faint
+                Repeater {
+                    model: sidebar.filter.length ? [] : sidebar.emptyHostsBefore(header.section)
+                    delegate: HostHeader {
+                        required property var modelData
+                        width: header.width
+                        host: modelData
+                    }
                 }
-                Text {
-                    id: label
-                    x: 30
-                    width: parent.width - 46
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 6
-                    text: header.host ? header.host.name : ""
-                    color: win.dim
-                    font.pixelSize: 12
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
+                HostHeader {
+                    width: header.width
+                    host: header.host
+                }
+            }
+
+            // The computers after the last that lists agents.
+            footer: Column {
+                width: list.width
+                visible: sidebar.grouped && !sidebar.filter.length
+                Repeater {
+                    model: sidebar.emptyHostsBefore("")
+                    delegate: HostHeader {
+                        required property var modelData
+                        width: list.width
+                        host: modelData
+                    }
                 }
             }
 
@@ -238,7 +257,7 @@ Rectangle {
                 required property var modelData
 
                 readonly property var session: modelData
-                readonly property bool chosen: index === backend.current
+                readonly property bool chosen: index === backend.current && !win.hostPage
                 readonly property bool shown: sidebar.matches(session)
                 readonly property bool editing: sidebar.renaming === index
 
@@ -373,7 +392,7 @@ Rectangle {
                                                : qsTr("Waiting for you"))
                             : entry.session.title.length ? entry.session.title
                             : entry.session.displayDirectory
-                        color: entry.session.error.length ? theme.colors.red
+                        color: entry.session.error.length ? win.danger
                             : entry.waiting ? win.amber : win.faint
                         font.pixelSize: 12
                         elide: Text.ElideRight
@@ -407,7 +426,7 @@ Rectangle {
                     }
                 }
                 TapHandler {
-                    onTapped: { backend.current = entry.index; sidebar.finished() }
+                    onTapped: { win.hostPage = null; backend.current = entry.index; sidebar.finished() }
                     onDoubleTapped: sidebar.rename(entry.index)
                 }
                 TapHandler {
@@ -426,67 +445,6 @@ Rectangle {
                 color: win.faint
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
-            }
-        }
-
-        // Computers the window can't reach just now, and why.
-        Repeater {
-            model: backend.hosts
-            delegate: Item {
-                id: trouble
-                required property var modelData
-                readonly property var host: modelData
-                readonly property bool shown: host.status === "installing"
-                                              || (!host.dismissed && (host.status === "offline"
-                                                                      || (!host.connected && host.error.length > 0)))
-                readonly property bool installing: host.status === "installing"
-                objectName: "hostTrouble:" + host.key
-                Layout.fillWidth: true
-                Layout.preferredHeight: shown ? troubleColumn.implicitHeight + 20 : 0
-                visible: shown
-
-                Rectangle { width: parent.width; height: 1; color: win.line }
-                ColumnLayout {
-                    id: troubleColumn
-                    x: 16
-                    y: 10
-                    width: parent.width - 30
-                    spacing: 8
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        Text {
-                            Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignTop
-                            text: trouble.installing ? trouble.host.progress
-                                : qsTr("Can't reach %1. %2").arg(trouble.host.name).arg(trouble.host.error)
-                            color: trouble.installing ? win.faint : theme.colors.red
-                            font.pixelSize: 12
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 3
-                            elide: Text.ElideRight
-                        }
-                        // Puts the note away; Crew keeps trying meanwhile.
-                        FlatButton {
-                            objectName: "dismissTrouble:" + trouble.host.key
-                            Layout.alignment: Qt.AlignTop
-                            visible: !trouble.installing
-                            implicitWidth: 24
-                            implicitHeight: 24
-                            label: "×"
-                            description: qsTr("Dismiss")
-                            onClicked: trouble.host.dismiss()
-                        }
-                    }
-                    FlatButton {
-                        objectName: "retryTrouble:" + trouble.host.key
-                        visible: !trouble.installing
-                        label: !trouble.host.installable ? qsTr("Try again")
-                            : trouble.host.incompatible ? qsTr("Update crewd") : qsTr("Install crewd")
-                        onClicked: trouble.host.installable ? trouble.host.install() : trouble.host.retry()
-                    }
-                }
             }
         }
 

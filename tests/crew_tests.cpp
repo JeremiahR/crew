@@ -1091,6 +1091,94 @@ private slots:
         qunsetenv("CREW_SSH");
     }
 
+    void windowShowsAComputerItCantReachInItsPlace() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Rig rig;
+        QTemporaryDir far;
+        qputenv("CREW_SSH", fakeSsh(far.path(), "echo 'ssh: connect to host bare port 22: No route to host' >&2; exit 255\n").toLocal8Bit());
+        QVERIFY(QDir(rig.dir.path()).mkpath("window"));
+        QVERIFY(write(rig.dir.path() + "/window/window.json", "{\"hosts\": [\"bare\"]}"));
+        rig.startWindow();
+        Backend &backend = *rig.backend;
+        auto *bare = qobject_cast<Host *>(backend.host("bare"));
+        QVERIFY(bare);
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        const auto centre = [](QQuickItem *target) {
+            return target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint();
+        };
+
+        // It keeps its place in the list, under this computer, with a red
+        // mark for its dot.
+        QTRY_COMPARE(bare->status(), QString("offline"));
+        QVERIFY(!bare->error().isEmpty());
+        QQuickItem *local = nullptr, *header = nullptr;
+        QTRY_VERIFY((local = item(window->contentItem(), "hostHeader:local")) && local->isVisible());
+        QTRY_VERIFY((header = item(window->contentItem(), "hostHeader:bare")) && header->isVisible());
+        QVERIFY(header->mapToScene({0, 0}).y() > local->mapToScene({0, 0}).y());
+        auto *mark = item(window->contentItem(), "hostMark:bare");
+        QTRY_VERIFY(mark && mark->isVisible());
+        QVERIFY(!item(window->contentItem(), "hostMark:local")->isVisible());
+
+        // Hovering says why.
+        QObject *tip = header->findChild<QObject *>("hostTip:bare");
+        QVERIFY(tip);
+        QTest::mouseMove(window, centre(mark));
+        QTRY_VERIFY(tip->property("visible").toBool());
+
+        // A click opens its page in place of the terminal.
+        auto *page = item(window->contentItem(), "hostPage");
+        QVERIFY(page && !page->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, {}, centre(mark));
+        QTRY_VERIFY(page->isVisible());
+        QCOMPARE(item(window->contentItem(), "hostError")->property("text").toString(), bare->error());
+        QTRY_VERIFY(page->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!page->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, {}, centre(header));
+        QTRY_VERIFY(page->isVisible());
+
+        // Try again tries again.
+        QFile::remove(far.path() + "/ssh.pid");
+        QMetaObject::invokeMethod(item(window->contentItem(), "hostRetry"), "clicked");
+        QTRY_VERIFY(QFile::exists(far.path() + "/ssh.pid"));
+        QTRY_COMPARE(bare->status(), QString("offline"));
+
+        // Removing asks first, then forgets it.
+        QMetaObject::invokeMethod(item(window->contentItem(), "hostRemove"), "clicked");
+        auto *confirm = item(window->contentItem(), "hostRemoveConfirm");
+        QTRY_VERIFY(confirm && confirm->isVisible());
+        QCOMPARE(backend.hosts().size(), 2);
+        QMetaObject::invokeMethod(confirm, "clicked");
+        QTRY_COMPARE(backend.hosts().size(), 1);
+        QTRY_VERIFY(!page->isVisible());
+
+        qunsetenv("CREW_SSH");
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
     void windowInstallsCrewdOnAComputerItAdds() {
         Rig rig;
         QTemporaryDir far;

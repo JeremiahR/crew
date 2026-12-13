@@ -14,7 +14,7 @@ Item {
     readonly property color tint: phase === "blocked" ? win.amber
         : phase === "working" ? theme.colors.green
         : phase === "unread" ? win.unread
-        : phase === "failed" ? theme.colors.red
+        : phase === "failed" ? win.danger
         : win.faint
 
     width: 8

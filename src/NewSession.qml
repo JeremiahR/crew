@@ -245,7 +245,7 @@ Rectangle {
                     text: dialog.skipPermissions
                           ? qsTr("It won't ask before it runs commands or changes files.")
                           : win.mac ? qsTr("Ctrl+D switches").replace("Ctrl+", "\u2318") : qsTr("Ctrl+D switches")
-                    color: dialog.skipPermissions ? theme.colors.red : win.faint
+                    color: dialog.skipPermissions ? win.danger : win.faint
                     font.pixelSize: 12
                     wrapMode: Text.Wrap
                 }
@@ -365,7 +365,7 @@ Rectangle {
                     : dialog.hostObject.status === "connecting" && !dialog.hostObject.error.length
                         ? qsTr("Connecting to %1…").arg(dialog.hostObject.name)
                         : dialog.hostObject.error
-                color: waiting ? win.faint : theme.colors.red
+                color: waiting ? win.faint : win.danger
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
             }
@@ -501,7 +501,7 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: dialog.error.length > 0
                 text: dialog.error
-                color: theme.colors.red
+                color: win.danger
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
             }

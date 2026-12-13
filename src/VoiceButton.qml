@@ -9,7 +9,7 @@ Rectangle {
 
     readonly property string state_: voice.state
     readonly property bool lit: state_ === "listening" || state_ === "thinking" || state_ === "speaking"
-    readonly property color tint: state_ === "error" ? theme.colors.red
+    readonly property color tint: state_ === "error" ? win.danger
         : state_ === "speaking" ? theme.accentForeground
         : lit ? theme.accent
         : state_ === "connecting" ? win.dim
@@ -22,7 +22,7 @@ Rectangle {
          : area.pressed ? win.line
          : area.containsMouse ? win.raised : "transparent"
     border.width: state_ === "speaking" ? 0 : 1
-    border.color: state_ === "error" ? Qt.alpha(theme.colors.red, 0.6) : lit ? theme.accent : win.line
+    border.color: state_ === "error" ? Qt.alpha(win.danger, 0.6) : lit ? theme.accent : win.line
     Accessible.role: Accessible.Button
     Accessible.name: qsTr("Voice")
 

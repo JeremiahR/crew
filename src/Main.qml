@@ -30,6 +30,15 @@ ApplicationWindow {
     readonly property color faint: Qt.tint(bg, Qt.alpha(theme.foreground, 0.45))
     readonly property color scrim: theme.light ? "#80000000" : "#c0000000"
     readonly property int smallRadius: Math.min(4, theme.radius)
+    // For what went wrong: the theme's red, unless it's really pink or
+    // magenta, as some terminal palettes' red is, which reads as decoration.
+    readonly property color danger: {
+        const red = theme.colors.red
+        if (red === undefined)
+            return "#e5484d"
+        const hue = red.hslHue
+        return hue >= 0 && (hue < 0.045 || hue > 0.96) && red.hslSaturation > 0.35 ? red : "#e5484d"
+    }
     // For an agent that waits for you.
     readonly property color amber: theme.colors.yellow !== undefined ? theme.colors.yellow
         : theme.colors.orange !== undefined ? theme.colors.orange : "#e0af68"
@@ -89,8 +98,20 @@ ApplicationWindow {
     function toggleSidebar() { sidebarVisible = !showSidebar; focusTerminal() }
 
     function focusTerminal() {
-        if (!overlayOpen && sidebar.renaming < 0)
+        if (overlayOpen || sidebar.renaming >= 0)
+            return
+        if (hostPage)
+            hostPageView.forceActiveFocus()
+        else
             terminal.forceActiveFocus()
+    }
+
+    // The computer whose page stands in place of the terminal: one that
+    // can't be reached, opened from its mark in the sidebar.
+    property var hostPage: null
+    function showHost(host) {
+        hostPage = host
+        Qt.callLater(focusTerminal)
     }
 
     function openSettings() { settingsSheet.open() }
@@ -143,10 +164,26 @@ ApplicationWindow {
 
     Connections {
         target: backend
-        function onCurrentChanged() { Qt.callLater(win.focusTerminal) }
+        function onCurrentChanged() { win.hostPage = null; Qt.callLater(win.focusTerminal) }
+        // A computer removed takes its page with it.
+        function onHostsChanged() {
+            if (win.hostPage && backend.hosts.indexOf(win.hostPage) < 0)
+                win.hostPage = null
+        }
         // An agent waits for you: when you're elsewhere, ask the desktop to
         // mark the window.
         function onBlocked() { if (!win.active) win.alert(0) }
+    }
+
+    // Reached again: back to the terminal.
+    Connections {
+        target: win.hostPage
+        function onStateChanged() {
+            if (win.hostPage && win.hostPage.connected) {
+                win.hostPage = null
+                Qt.callLater(win.focusTerminal)
+            }
+        }
     }
 
     Connections {
@@ -310,7 +347,7 @@ ApplicationWindow {
                                     : win.session.error.length ? win.session.error
                                     : win.session.exitCode === 0 ? qsTr("%1 has stopped.").arg(win.session.agentName)
                                     : qsTr("%1 stopped with code %2.").arg(win.session.agentName).arg(win.session.exitCode)
-                                color: win.session && (win.session.error.length || win.session.exitCode !== 0) ? theme.colors.red : win.dim
+                                color: win.session && (win.session.error.length || win.session.exitCode !== 0) ? win.danger : win.dim
                                 font.pixelSize: 13
                                 elide: Text.ElideRight
                             }
@@ -355,7 +392,7 @@ ApplicationWindow {
                                     : host.status === "installing" ? host.progress
                                     : host.status === "connecting" && !host.error.length ? qsTr("Connecting to %1…").arg(host.name)
                                     : qsTr("Can't reach %1. %2").arg(host.name).arg(host.error)
-                                color: waiting ? win.dim : theme.colors.red
+                                color: waiting ? win.dim : win.danger
                                 font.pixelSize: 13
                                 elide: Text.ElideRight
                             }
@@ -370,6 +407,15 @@ ApplicationWindow {
                                 onClicked: reachNote.host.installable ? reachNote.host.install() : reachNote.host.retry()
                             }
                         }
+                    }
+
+                    HostPage {
+                        id: hostPageView
+                        z: 2
+                        anchors.fill: parent
+                        visible: !!win.hostPage
+                        host: win.hostPage
+                        onClosed: { win.hostPage = null; Qt.callLater(win.focusTerminal) }
                     }
 
                     // Before there are any agents.

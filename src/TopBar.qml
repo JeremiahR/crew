@@ -7,7 +7,8 @@ Rectangle {
     id: bar
     color: win.bg
 
-    readonly property var session: backend.currentSession
+    // Nothing of an agent while a computer's page stands in for its terminal.
+    readonly property var session: win.hostPage ? null : backend.currentSession
 
     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.line }
 

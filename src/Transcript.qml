@@ -130,7 +130,7 @@ Rectangle {
             Text {
                 Layout.fillWidth: true
                 text: voice.error
-                color: voice.state === "error" ? theme.colors.red : win.dim
+                color: voice.state === "error" ? win.danger : win.dim
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
             }
