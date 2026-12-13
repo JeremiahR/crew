@@ -133,7 +133,9 @@ public:
     Q_INVOKABLE void send(const QString &text);
     // The message as it goes to the model: with a [crew] line naming each
     // agent it @mentions.
-    static QString withMentions(const QString &text, const QList<voice::Agent> &agents);
+    static QString withMentions(const QString &text, const QList<voice::Agent> &agents,
+                                QStringList *mentionedIds = nullptr);
+    static QString trimScreen(const QStringList &rows, int maxLines);
 
     // A piece of 16 kHz mono sound, as the microphone gives it.
     void hear(const QByteArray &pcm);
@@ -173,7 +175,10 @@ private:
     void stopInput();
     void startSession();
     void announce();
+    void flushScreenUpdates();
+    void scheduleScreenUpdate(const QString &id, qint64 delayMs);
     void tell(const QString &text);
+    void tellSilent(const QString &text);
     void note(const QString &who, const QString &text, bool append = false);
     void endTurn();
 
@@ -208,8 +213,13 @@ private:
     // Where the conversation is.
     QSet<QString> m_calls;
     bool m_modelTalking = false, m_awaitingReply = false, m_expectingReply = false;
+    bool m_announcing = false, m_sendingScreenUpdate = false;
     qint64 m_lastHeard = 0, m_lastSpoke = 0, m_waitingSince = 0;
     qint64 m_audioReceived = 0;
+    // Screen awareness: debounced dirty terminals and last text sent per agent.
+    QHash<QString, qint64> m_dirtyScreens;
+    QHash<QString, QString> m_lastSentScreen;
+    QString m_lastFocusedId;
 
     QVariantList m_transcript;
     QString m_openWho;

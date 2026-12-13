@@ -64,6 +64,12 @@ final class VoiceModel {
         app.onAgentsChanged = { [weak self] in
             MainActor.assumeIsolated { self?.session.agentsChanged() }
         }
+        app.onScreenChanged = { [weak self] id in
+            MainActor.assumeIsolated { self?.session.screenChanged(id) }
+        }
+        app.onFocusChanged = { [weak self] in
+            MainActor.assumeIsolated { self?.session.focusChanged() }
+        }
     }
 
     var isOn: Bool { state != .off && !isStoppedError }

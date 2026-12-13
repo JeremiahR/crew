@@ -230,6 +230,19 @@ public final class Connection {
         }
     }
 
+    /// Reads the last `lines` non-blank lines across scrollback + screen without
+    /// attaching, resizing, or starting the agent.
+    public func peek(_ id: String, lines: Int = 120, completion: @escaping ([String]?) -> Void) {
+        let clamped = max(1, min(200, lines))
+        request(["t": "peek", "id": CBOR(id), "lines": CBOR(clamped)]) { reply in
+            if reply["lines"].array.isEmpty && !reply.contains("lines") {
+                completion(nil)
+            } else {
+                completion(reply["lines"].array.map(\.string))
+            }
+        }
+    }
+
     public func close(_ id: String) { send(["t": "close", "id": CBOR(id)]) }
     public func restart(_ id: String) { send(["t": "restart", "id": CBOR(id)]) }
     public func rename(_ id: String, to name: String) { send(["t": "rename", "id": CBOR(id), "name": CBOR(name)]) }

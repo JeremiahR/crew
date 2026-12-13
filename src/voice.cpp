@@ -80,11 +80,31 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
                                                                      : m_options.systemLanguages);
     m_announcer.update(m_agents->agents(), now());
     connect(m_agents, &VoiceAgents::changed, this, [this] {
-        m_announcer.update(m_agents->agents(), now());
-        if (!m_on)
+        const QList<voice::Agent> list = m_agents->agents();
+        m_announcer.update(list, now());
+        if (!m_on) {
             m_announcer.clear();
+            return;
+        }
+        for (const voice::Agent &agent : list) {
+            if (agent.focused && agent.id != m_lastFocusedId) {
+                m_lastFocusedId = agent.id;
+                scheduleScreenUpdate(agent.id, 300);
+                break;
+            }
+        }
     });
-    connect(&m_tools, &VoiceTools::acted, this, [this](const QString &id) { m_announcer.acted(id, now()); });
+    connect(m_agents, &VoiceAgents::screenChanged, this, [this](const QString &id) {
+        if (!m_on || id.isEmpty())
+            return;
+        if (id == m_lastFocusedId || id == m_tools.lastActedOn())
+            scheduleScreenUpdate(id, 2500);
+    });
+    connect(&m_tools, &VoiceTools::acted, this, [this](const QString &id) {
+        m_announcer.acted(id, now());
+        if (m_on && !id.isEmpty())
+            scheduleScreenUpdate(id, 2500);
+    });
 
     // A sample that never comes stops waiting.
     m_previewTimeout.setSingleShot(true);
@@ -101,6 +121,7 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
             updateState();
         }
         announce();
+        flushScreenUpdates();
     });
 }
 
@@ -441,22 +462,78 @@ void Voice::setVoiceOn(bool on) {
     updateState();
 }
 
+QString Voice::trimScreen(const QStringList &rows, int maxLines) {
+    QStringList kept;
+    for (const QString &row : rows) {
+        QString line = row;
+        while (!line.isEmpty() && line.back().isSpace())
+            line.chop(1);
+        if (!line.trimmed().isEmpty())
+            kept << line;
+    }
+    return kept.mid(qMax(0, int(kept.size()) - maxLines)).join('\n');
+}
+
 void Voice::send(const QString &typed) {
     const QString text = typed.trimmed();
     if (text.isEmpty())
         return;
     note("you", text);
     m_openWho.clear();
-    const QString message = withMentions(text, m_agents->agents());
+    const QList<voice::Agent> agents = m_agents->agents();
+    QStringList mentionedIds;
+    const QString baseMessage = withMentions(text, agents, &mentionedIds);
     if (!m_on || m_failed)
         startSession();
-    if (m_ready)
-        tell(message);
-    else
-        m_outbox << message;
+
+    // Attach current screen tail of the first @mentioned agent (or focused
+    // agent) when its rendered text changed since we last sent it.
+    voice::Agent target;
+    if (!mentionedIds.isEmpty()) {
+        for (const voice::Agent &a : agents)
+            if (a.id == mentionedIds.first()) {
+                target = a;
+                break;
+            }
+    } else {
+        for (const voice::Agent &a : agents)
+            if (a.focused) {
+                target = a;
+                break;
+            }
+    }
+
+    auto dispatch = [this](const QString &msg) {
+        if (!m_on)
+            return;
+        if (m_ready)
+            tell(msg);
+        else
+            m_outbox << msg;
+    };
+
+    if (target.id.isEmpty()) {
+        dispatch(baseMessage);
+        return;
+    }
+
+    QPointer<Voice> guard(this);
+    m_agents->screen(target.id, [this, guard, target, baseMessage, dispatch](const QStringList &rows) {
+        if (!guard)
+            return;
+        QString message = baseMessage;
+        const QString tail = trimScreen(rows, 30);
+        if (!tail.isEmpty() && tail != m_lastSentScreen.value(target.id)) {
+            m_lastSentScreen.insert(target.id, tail);
+            m_dirtyScreens.remove(target.id);
+            message += QStringLiteral("\n\n[crew] Current screen of %1 (on %2):\n%3")
+                           .arg(target.name, target.computer, tail);
+        }
+        dispatch(message);
+    });
 }
 
-QString Voice::withMentions(const QString &text, const QList<voice::Agent> &agents) {
+QString Voice::withMentions(const QString &text, const QList<voice::Agent> &agents, QStringList *mentionedIds) {
     QStringList lines;
     QSet<QString> seen;
     // Longest names first, so "@Crew iOS" isn't taken for an agent called Crew.
@@ -489,6 +566,8 @@ QString Voice::withMentions(const QString &text, const QList<voice::Agent> &agen
         if (!found || seen.contains(found->id))
             continue;
         seen.insert(found->id);
+        if (mentionedIds)
+            *mentionedIds << found->id;
         lines << QStringLiteral("[crew] @%1 is the agent %2 (%3, %4, on %5).")
                      .arg(typedAs, found->name, found->agent, found->folder, found->computer);
     }
@@ -508,6 +587,16 @@ void Voice::startSession() {
     m_introduce.clear();
     m_backoff = 1;
     m_announcer.clear();
+    m_dirtyScreens.clear();
+    m_lastSentScreen.clear();
+    m_lastFocusedId.clear();
+    m_announcing = false;
+    m_sendingScreenUpdate = false;
+    for (const voice::Agent &agent : m_agents->agents())
+        if (agent.focused) {
+            m_lastFocusedId = agent.id;
+            break;
+        }
     if (key().isEmpty()) {
         fail(tr("The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.")
                  .arg(QDir::toNativeSeparators(m_options.keyFile)));
@@ -589,6 +678,10 @@ void Voice::stop() {
         m_speaker->flush();
     m_calls.clear();
     m_modelTalking = m_awaitingReply = m_expectingReply = false;
+    m_announcing = m_sendingScreenUpdate = false;
+    m_dirtyScreens.clear();
+    m_lastSentScreen.clear();
+    m_lastFocusedId.clear();
     m_handle.clear();
     endTurn();
     updateState();
@@ -608,6 +701,10 @@ void Voice::fail(const QString &reason) {
     if (m_speaker)
         m_speaker->flush();
     m_on = false;
+    m_announcing = m_sendingScreenUpdate = false;
+    m_dirtyScreens.clear();
+    m_lastSentScreen.clear();
+    m_lastFocusedId.clear();
     if (m_voiceOn) {
         m_voiceOn = false;
         emit voiceOnChanged();
@@ -647,6 +744,7 @@ void Voice::reconnect(bool immediately) {
     dropSocket();
     m_calls.clear();
     m_modelTalking = m_awaitingReply = m_expectingReply = false;
+    m_announcing = m_sendingScreenUpdate = false;
     endTurn();
     if (immediately) {
         connectNow();
@@ -669,6 +767,7 @@ void Voice::closed() {
     if (!wasReady && (code == QWebSocketProtocol::CloseCodeWrongDatatype || code == QWebSocketProtocol::CloseCodePolicyViolated)) {
         if (!m_handle.isEmpty()) {
             m_handle.clear();
+            m_lastSentScreen.clear();
             reconnect(true);
             return;
         }
@@ -750,8 +849,10 @@ void Voice::received(const QByteArray &data) {
         if (!m_introduce.isEmpty())
             tell(std::exchange(m_introduce, QString()));
         // What was typed while it connected.
-        for (const QString &message : std::exchange(m_outbox, {}))
-            tell(message);
+        for (const QString &msg : std::exchange(m_outbox, {}))
+            tell(msg);
+        if (!m_lastFocusedId.isEmpty() && !m_lastSentScreen.contains(m_lastFocusedId))
+            scheduleScreenUpdate(m_lastFocusedId, 300);
     }
     if (const QJsonObject update = message.value("sessionResumptionUpdate").toObject();
         update.value("resumable").toBool() && !update.value("newHandle").toString().isEmpty())
@@ -846,15 +947,95 @@ void Voice::toolCall(const QJsonObject &call) {
 
 // Tells the supervisor what changed, once nobody's talking.
 void Voice::announce() {
-    if (!m_ready || m_state != "listening" || !m_announcer.pending())
+    if (!m_ready || m_state != "listening" || m_announcing || !m_announcer.pending())
         return;
     if (now() - m_lastHeard < 1500 || now() - m_lastSpoke < 500)
         return;
-    const QString text = m_announcer.take();
+    QStringList ids;
+    const QString text = m_announcer.take(&ids);
     for (const QString &line : text.split('\n'))
         note("note", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
-    tell(text);
-    updateState();
+    if (ids.isEmpty()) {
+        tell(text);
+        updateState();
+        return;
+    }
+    const QString primaryId = ids.first();
+    voice::Agent primary;
+    for (const voice::Agent &a : m_agents->agents())
+        if (a.id == primaryId) {
+            primary = a;
+            break;
+        }
+    m_announcing = true;
+    QPointer<Voice> guard(this);
+    const QPointer<QWebSocket> socket = m_socket;
+    m_agents->screen(primaryId, [this, guard, socket, text, primaryId, primary](const QStringList &rows) {
+        if (!guard)
+            return;
+        m_announcing = false;
+        if (!m_ready || socket != m_socket)
+            return;
+        QString payload = text;
+        const QString tail = trimScreen(rows, 25);
+        if (!tail.isEmpty()) {
+            m_lastSentScreen.insert(primaryId, tail);
+            m_dirtyScreens.remove(primaryId);
+            const QString label = primary.name.isEmpty() ? primaryId : primary.name;
+            const QString where = primary.computer.isEmpty() ? QString() : QStringLiteral(" (on %1)").arg(primary.computer);
+            payload += QStringLiteral("\n\n[crew] Current screen of %1%2:\n%3").arg(label, where, tail);
+        }
+        tell(payload);
+        updateState();
+    });
+}
+
+void Voice::scheduleScreenUpdate(const QString &id, qint64 delayMs) {
+    if (!m_on || id.isEmpty())
+        return;
+    m_dirtyScreens.insert(id, now() + delayMs);
+}
+
+void Voice::flushScreenUpdates() {
+    if (!m_ready || m_state != "listening" || !m_calls.isEmpty() || m_awaitingReply || m_expectingReply
+        || m_modelTalking || m_announcing || m_sendingScreenUpdate || m_dirtyScreens.isEmpty())
+        return;
+    const qint64 t = now();
+    QString readyId;
+    for (auto it = m_dirtyScreens.constBegin(); it != m_dirtyScreens.constEnd(); ++it) {
+        if (it.value() <= t) {
+            readyId = it.key();
+            break;
+        }
+    }
+    if (readyId.isEmpty())
+        return;
+    m_dirtyScreens.remove(readyId);
+
+    voice::Agent target;
+    for (const voice::Agent &a : m_agents->agents())
+        if (a.id == readyId) {
+            target = a;
+            break;
+        }
+    if (target.id.isEmpty())
+        return;
+
+    m_sendingScreenUpdate = true;
+    QPointer<Voice> guard(this);
+    const QPointer<QWebSocket> socket = m_socket;
+    m_agents->screen(readyId, [this, guard, socket, target](const QStringList &rows) {
+        if (!guard)
+            return;
+        m_sendingScreenUpdate = false;
+        if (!m_ready || socket != m_socket)
+            return;
+        const QString tail = trimScreen(rows, 25);
+        if (tail.isEmpty() || tail == m_lastSentScreen.value(target.id))
+            return;
+        m_lastSentScreen.insert(target.id, tail);
+        tellSilent(QStringLiteral("[crew] Screen update for %1 (on %2):\n%3").arg(target.name, target.computer, tail));
+    });
 }
 
 // Says something to the supervisor as Crew, which it answers out loud.
@@ -865,6 +1046,14 @@ void Voice::tell(const QString &text) {
                        {"turnComplete", true}}}});
     m_awaitingReply = true;
     m_waitingSince = now();
+}
+
+// Sends background terminal context without triggering a reply.
+void Voice::tellSilent(const QString &text) {
+    send({{"clientContent",
+           QJsonObject{{"turns", QJsonArray{QJsonObject{{"role", "user"},
+                                                        {"parts", QJsonArray{QJsonObject{{"text", text}}}}}}},
+                       {"turnComplete", false}}}});
 }
 
 void Voice::note(const QString &who, const QString &text, bool append) {

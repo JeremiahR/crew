@@ -342,6 +342,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"v", protocolVersion},
                                  {"version", version},
                                  {"id", m_id},
+                                 {"peek", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
@@ -375,6 +376,24 @@ void Daemon::handle(Client *client, const Value &message) {
         send(client, Value::map({{"t", "reply"},
                                  {"r", request},
                                  {"list", Value::strings(completions(message["partial"].toString()))}}));
+    } else if (type == "peek") {
+        Strings out;
+        if (terminal && terminal->started()) {
+            const int want = std::clamp(message.contains("lines") ? number("lines") : 40, 1, 200);
+            const int total = terminal->scrollbackLines() + terminal->rows();
+            const int cols = terminal->cols();
+            if (cols > 0 && total > 0) {
+                for (int line = total - 1; line >= 0 && int(out.size()) < want; --line) {
+                    std::string row = terminal->text(line, 0, line, cols - 1);
+                    while (!row.empty() && (row.back() == ' ' || row.back() == '\t' || row.back() == '\r'))
+                        row.pop_back();
+                    if (!trimmed(row).empty())
+                        out.push_back(std::move(row));
+                }
+                std::reverse(out.begin(), out.end());
+            }
+        }
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"lines", Value::strings(out)}}));
     } else if (!terminal) {
         return;
     } else if (type == "close") {

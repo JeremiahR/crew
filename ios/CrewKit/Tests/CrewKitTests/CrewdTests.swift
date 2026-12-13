@@ -148,5 +148,43 @@ final class CrewdTests: XCTestCase {
         guard case .failed(let reason) = on({ missing.state }) else { return }
         XCTAssertTrue(crewdIsMissing(reason ?? ""), reason ?? "no reason")
     }
+
+    func testPeeksScrollbackWithoutAttaching() throws {
+        on { connection.connect() }
+        wait("the welcome") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsPeek }, true)
+
+        guard case .success(let id)? = create("~/project") else { return XCTFail("create failed") }
+        wait("the new agent in the list") { connection.agent(id) != nil }
+
+        // Peeking an unstarted agent returns empty without starting it.
+        var unstarted: [String]?
+        on { connection.peek(id, lines: 20) { unstarted = $0 } }
+        wait("unstarted peek") { unstarted != nil }
+        XCTAssertEqual(unstarted, [])
+        XCTAssertEqual(on { connection.agent(id)?.started }, false)
+
+        // Attach to a short 5-row terminal and produce >10 lines so earlier ones scroll into scrollback.
+        on { connection.attach(id, rows: 5, columns: 50) }
+        wait("the greeting") { connection.screens[id]?.text.contains("hello from the fake agent") == true }
+        for n in 1...12 {
+            on { connection.say(id, "row-\(n)") }
+        }
+        wait("the last echoed row") { connection.screens[id]?.text.contains("got: row-12") == true }
+
+        // Detach so there is no attached screen, then peek scrollback + visible rows.
+        on { connection.detach(id) }
+        var peeked: [String]?
+        on { connection.peek(id, lines: 40) { peeked = $0 } }
+        wait("peeked screen") { peeked != nil }
+        XCTAssertTrue(peeked?.contains("hello from the fake agent") == true, "scrollback missing: \(peeked ?? [])")
+        XCTAssertTrue(peeked?.contains("got: row-12") == true, "visible tail missing: \(peeked ?? [])")
+
+        var smallTail: [String]?
+        on { connection.peek(id, lines: 3) { smallTail = $0 } }
+        wait("small peek") { smallTail != nil }
+        XCTAssertEqual(smallTail?.count, 3)
+        XCTAssertEqual(smallTail?.last, "got: row-12")
+    }
 }
 #endif

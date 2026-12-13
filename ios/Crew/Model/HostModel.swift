@@ -30,6 +30,8 @@ final class HostModel {
     @ObservationIgnored var onHostKey: ((String) -> Void)?
     /// The state or the agents changed.
     @ObservationIgnored var onChange: (() -> Void)?
+    /// An agent's rendered terminal screen changed (qualified id: "computer/agent").
+    @ObservationIgnored var onScreenChange: ((String) -> Void)?
     /// Terminals a view has attached, and ones the voice supervisor is
     /// reading: each is detached only when neither wants it.
     @ObservationIgnored private var viewAttached: Set<String> = []
@@ -61,6 +63,7 @@ final class HostModel {
                 guard let self else { return }
                 self.screenVersions[id, default: 0] += 1
                 self.screenWatchers[id]?()
+                self.onScreenChange?("\(self.computer.id)/\(id)")
             }
         }
     }
@@ -156,9 +159,16 @@ final class HostModel {
     /// The visible screen, one string per row, for the voice supervisor.
     /// A terminal nothing here watches is attached for the moment it takes.
     func readScreen(_ id: String) async -> [String]? {
-        guard state == .connected, agent(id) != nil else { return nil }
+        guard state == .connected, let found = agent(id) else { return nil }
         if let screen = connection.screens[id], screen.hasContent {
-            return screen.screen.map(Rows.text)
+            return Self.extractLines(from: screen, limit: 200)
+        }
+        guard found.started else { return [] }
+        // Prefer crewd's `peek` RPC: includes scrollback, no resize, no redraw wait.
+        if connection.welcome?.supportsPeek == true {
+            return await withCheckedContinuation { continuation in
+                connection.peek(id, lines: 120) { continuation.resume(returning: $0) }
+            }
         }
         voiceReading[id, default: 0] += 1
         defer {
@@ -176,9 +186,23 @@ final class HostModel {
             if connection.screens[id]?.hasContent == true { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        guard connection.screens[id]?.hasContent == true else { return nil }
+        guard let screen = connection.screens[id], screen.hasContent else { return nil }
         try? await Task.sleep(for: .milliseconds(400))
-        return connection.screens[id]?.screen.map(Rows.text)
+        return connection.screens[id].map { Self.extractLines(from: $0, limit: 200) }
+    }
+
+    private static func extractLines(from screen: Screen, limit: Int) -> [String] {
+        var collected: [String] = []
+        let allRows = screen.scrollback + screen.screen
+        for row in allRows.reversed() {
+            var line = Rows.text(row)
+            while let last = line.last, last.isWhitespace { line.removeLast() }
+            if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                collected.append(line)
+                if collected.count >= limit { break }
+            }
+        }
+        return collected.reversed()
     }
     func view(_ id: String) { connection.view(id) }
     func unview(_ id: String) { connection.unview(id) }

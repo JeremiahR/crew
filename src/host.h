@@ -84,6 +84,8 @@ public:
     void setAddress(const QString &address);
     QString directoryId() const { return m_directoryId; }
     void setDirectoryId(const QString &id);
+    bool supportsPeek() const { return m_supportsPeek; }
+    void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
     bool isLocal() const { return m_local; }
     QString status() const { return m_status; }
     bool connected() const { return m_status == QLatin1String("connected"); }
@@ -140,6 +142,7 @@ private:
     QString m_status = QStringLiteral("connecting");
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
+    bool m_supportsPeek = false;
     // ssh found no crewd there.
     bool m_missing = false;
     bool m_installWhenMissing = false;

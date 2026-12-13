@@ -7,6 +7,8 @@ public struct Welcome: Equatable, Sendable {
     public var crewdVersion: String
     /// This computer's stable id, made once by crewd. Empty from older crewds.
     public var id: String
+    /// True when crewd supports the non-intrusive `peek` request.
+    public var supportsPeek: Bool
     public var host: String
     public var home: String
 
@@ -14,6 +16,7 @@ public struct Welcome: Equatable, Sendable {
         version = message["v"].intValue
         crewdVersion = message["version"].string
         id = message["id"].string
+        supportsPeek = message["peek"].bool
         host = message["host"].string
         home = message["home"].string
     }

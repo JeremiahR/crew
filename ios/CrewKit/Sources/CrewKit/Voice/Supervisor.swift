@@ -156,11 +156,15 @@ public final class VoiceTools {
     private var states: [String: VoiceAgent] = [:]
     /// The agent that most recently started needing the person.
     public private(set) var lastAsked: String?
+    /// The agent the last `say` or `answer` went to.
+    public private(set) var lastActedOn: String?
     /// When the person last told each agent something, by id.
     private var acted: [String: Date] = [:]
 
     /// What one of the tools did, for the transcript: one line.
     public var onAction: ((String) -> Void)?
+    /// Called with an agent's id after `say` or `answer` acted on it.
+    public var onActed: ((String) -> Void)?
 
     public init(source: VoiceAgentSource?, now: @escaping () -> Date = Date.init) {
         self.source = source
@@ -379,7 +383,9 @@ public final class VoiceTools {
             return ["needs_confirmation": true, "readback": .string("Tell \(spokenName(agent)): \(text)")]
         }
         acted[agent.id] = now()
+        lastActedOn = agent.id
         source?.type(agent.id, text)
+        onActed?(agent.id)
         onAction?("Told \(agent.name): \(text)")
         return ["ok": true]
     }
@@ -460,7 +466,9 @@ public final class VoiceTools {
                 }
             }
             self.acted[agent.id] = self.now()
+            self.lastActedOn = agent.id
             self.source?.press(agent.id, input)
+            self.onActed?(agent.id)
             self.onAction?("Answered \(agent.name): \(choice)")
             completion(["ok": true])
         }
@@ -633,13 +641,18 @@ public struct AnnouncementQueue {
         items.append(announcement)
     }
 
+    /// All still-true announcements, needs-you first; empties the queue.
+    public mutating func takeItems(stillTrue: (Announcement) -> Bool) -> [Announcement] {
+        let ready = items.filter(stillTrue)
+        items.removeAll()
+        return ready.filter { $0.reason == .needsYou } + ready.filter { $0.reason == .done }
+    }
+
     /// All of them, needs-you first, as one message; nil when none still
     /// hold.
     public mutating func take(stillTrue: (Announcement) -> Bool) -> String? {
-        let ready = items.filter(stillTrue)
-        items.removeAll()
-        guard !ready.isEmpty else { return nil }
-        let ordered = ready.filter { $0.reason == .needsYou } + ready.filter { $0.reason == .done }
+        let ordered = takeItems(stillTrue: stillTrue)
+        guard !ordered.isEmpty else { return nil }
         return ordered.map { "[crew] " + $0.text }.joined(separator: "\n")
     }
 }

@@ -13,9 +13,19 @@ final class AppModel {
     /// The phone's ssh key; nil, with `keyError`, if the keychain refused.
     private(set) var key: PhoneKey?
     private(set) var keyError: String?
-    var path: [AgentRef] = []
+    var path: [AgentRef] = [] {
+        didSet {
+            if path.last != oldValue.last {
+                onFocusChanged?()
+            }
+        }
+    }
     /// Some computer's state or agents changed (for the voice supervisor).
     @ObservationIgnored var onAgentsChanged: (() -> Void)?
+    /// An agent's rendered terminal output changed (qualified id).
+    @ObservationIgnored var onScreenChanged: ((String) -> Void)?
+    /// The focused agent on screen changed.
+    @ObservationIgnored var onFocusChanged: (() -> Void)?
     /// Sync model that mirrors local directory edits to the hub when signed in.
     @ObservationIgnored weak var sync: SyncModel?
 
@@ -34,6 +44,7 @@ final class AppModel {
         let host = HostModel(computer: computer, key: key)
         host.onHostKey = { [weak self] hostKey in self?.pin(computer.id, hostKey) }
         host.onChange = { [weak self] in self?.onAgentsChanged?() }
+        host.onScreenChange = { [weak self] id in self?.onScreenChanged?(id) }
         hosts[computer.id] = host
     }
 

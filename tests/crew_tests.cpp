@@ -1961,7 +1961,8 @@ private slots:
             lines << entry.toMap().value("who").toString() + ": " + entry.toMap().value("text").toString();
         QCOMPARE(lines, QStringList({"you: Tell crew to run ls", "action: sent crew: run ls", "crew: Sent."}));
 
-        // An agent that starts needing the person is told, once it's quiet.
+        // An agent that starts needing the person is told, once it's quiet,
+        // along with its current screen tail (while the transcript stays brief).
         agents.list[1].state = "needs you";
         agents.list[1].question = "Allow Bash(npm test)?";
         emit agents.changed();
@@ -1969,7 +1970,10 @@ private slots:
         const QJsonObject turn = gemini.received.takeFirst().value("clientContent").toObject();
         QVERIFY(turn.value("turnComplete").toBool());
         QCOMPARE(turn.value("turns").toArray().at(0).toObject().value("parts").toArray().at(0).toObject()
-                     .value("text").toString(), QString("[crew] auneme needs you: Allow Bash(npm test)?"));
+                     .value("text").toString(),
+                 QString("[crew] auneme needs you: Allow Bash(npm test)?\n\n[crew] Current screen of auneme (on omarchy):\nbusy"));
+        QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
+                 QString("auneme needs you: Allow Bash(npm test)?"));
         gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "auneme needs you."}}}}}});
         gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
         QTRY_COMPARE(voice.state(), QString("listening"));
@@ -2093,6 +2097,88 @@ private slots:
                  QString("how's @hetzner.\n\n[crew] @hetzner is the agent Hetzner (Claude Code, ~, on hetzner)."));
         QCOMPARE(Voice::withMentions("mail me@example.com", agents.list), QString("mail me@example.com"));
         QCOMPARE(Voice::withMentions("@nobody there", agents.list), QString("@nobody there"));
+    }
+
+    void supervisorSeesRenderedScreen() {
+        FakeGemini gemini;
+        FakeAgents agents;
+        agents.list = {{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true},
+                       {"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "idle", {}, false}};
+        agents.screens["a1"] = QStringList{"build started", "compiling main.cpp"};
+        agents.screens["a2"] = QStringList{"tests: 12 passed", "ready>"};
+        Voice::Options options;
+        options.url = gemini.url();
+        options.key = "test-key";
+        options.audio = false;
+        Voice voice(&agents, options);
+        voice.start();
+
+        QTRY_COMPARE(gemini.received.size(), 1);
+        gemini.received.clear();
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
+        // Initial focused screen is pushed silently (turnComplete: false) once ready.
+        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 2000);
+        const QJsonObject initial = gemini.received.takeFirst().value("clientContent").toObject();
+        QVERIFY(!initial.value("turnComplete").toBool());
+        const QString initialText = initial.value("turns").toArray().at(0).toObject()
+                                        .value("parts").toArray().at(0).toObject().value("text").toString();
+        QVERIFY2(initialText.contains("[crew] Screen update for crew (on omarchy):\nbuild started\ncompiling main.cpp"),
+                 qPrintable(initialText));
+
+        // Typing a message when screen hasn't changed does not duplicate the tail.
+        voice.send("status?");
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QString firstTyped = gemini.received.takeFirst().value("clientContent").toObject()
+                                       .value("turns").toArray().at(0).toObject()
+                                       .value("parts").toArray().at(0).toObject().value("text").toString();
+        QCOMPARE(firstTyped, QString("status?"));
+        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Compiling."}}},
+                                                   {"turnComplete", true}}}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
+        // When the focused screen changes, the next typed turn attaches it.
+        agents.screens["a1"] = QStringList{"build started", "error: missing semicolon"};
+        voice.send("what broke?");
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QString secondTyped = gemini.received.takeFirst().value("clientContent").toObject()
+                                        .value("turns").toArray().at(0).toObject()
+                                        .value("parts").toArray().at(0).toObject().value("text").toString();
+        QVERIFY2(secondTyped.contains("[crew] Current screen of crew (on omarchy):\nbuild started\nerror: missing semicolon"),
+                 qPrintable(secondTyped));
+        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Missing semicolon."}}},
+                                                   {"turnComplete", true}}}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
+        // Mentioning another agent attaches that agent's screen tail.
+        voice.send("check @auneme");
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QString thirdTyped = gemini.received.takeFirst().value("clientContent").toObject()
+                                       .value("turns").toArray().at(0).toObject()
+                                       .value("parts").toArray().at(0).toObject().value("text").toString();
+        QVERIFY2(thirdTyped.contains("[crew] @auneme is the agent auneme"), qPrintable(thirdTyped));
+        QVERIFY2(thirdTyped.contains("[crew] Current screen of auneme (on omarchy):\ntests: 12 passed\nready>"),
+                 qPrintable(thirdTyped));
+        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "12 tests passed."}}},
+                                                   {"turnComplete", true}}}});
+        QTRY_COMPARE(voice.state(), QString("listening"));
+
+        // Terminal output settling on the focused agent pushes a silent screen update.
+        agents.screens["a1"] = QStringList{"error fixed", "build succeeded"};
+        emit agents.screenChanged("a1");
+        QTest::qWait(500);
+        QVERIFY(gemini.received.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 4000);
+        const QJsonObject settled = gemini.received.takeFirst().value("clientContent").toObject();
+        QVERIFY(!settled.value("turnComplete").toBool());
+        QVERIFY(settled.value("turns").toArray().at(0).toObject().value("parts").toArray().at(0).toObject()
+                    .value("text").toString().contains("build succeeded"));
+
+        // Unchanged screen does not send a duplicate update.
+        emit agents.screenChanged("a1");
+        QTest::qWait(2800);
+        QVERIFY(gemini.received.isEmpty());
     }
 
     void voicePlaysASampleOfAVoice() {
@@ -2246,6 +2332,47 @@ private slots:
         QTRY_VERIFY(rows.contains("hello there"));
         agents.press(session->id(), "x\r");
         QTRY_VERIFY(screen(session).contains("\nx\nx"));
+    }
+
+    void crewdPeeksScrollbackWithoutAttaching() {
+        Rig rig({{"claude", {"/bin/sh", "-c", "i=1; while [ $i -le 25 ]; do printf 'line-%02d\\n' $i; i=$((i+1)); done; sleep 30"}}});
+        QTemporaryDir dir;
+        QTRY_VERIFY(rig.local()->connected());
+        QVERIFY(rig.local()->supportsPeek());
+
+        // Peeking an unstarted agent returns empty without starting it.
+        QCOMPARE(create(*rig.backend, "local", "claude", dir.path(), "scroller"), QString());
+        QTRY_COMPARE(rig.backend->sessions().size(), 1);
+        Session *session = rig.backend->session(0);
+        QStringList peeked{"unset"};
+        rig.local()->peek(session->id(), 30, [&](const QStringList &lines) { peeked = lines; });
+        QTRY_VERIFY(peeked.isEmpty());
+        QVERIFY(!session->started());
+
+        // Start it on a 6-row terminal so most lines scroll into scrollback.
+        const QString id = session->id();
+        session->attach(6, 40);
+        QTRY_VERIFY(screen(session).contains("line-25"));
+        // Reopen the window so the session is running in crewd but not attached
+        // locally; BackendAgents::screen must use crewd's peek RPC (including scrollback).
+        rig.backend.reset();
+        rig.startWindow();
+        QTRY_VERIFY(rig.local()->connected());
+        QTRY_COMPARE(rig.backend->sessions().size(), 1);
+        Session *reopened = rig.backend->session(0);
+        QCOMPARE(reopened->id(), id);
+        QVERIFY(!reopened->hasScreen());
+        BackendAgents agents(rig.backend.get());
+        QStringList rows;
+        agents.screen(id, [&](const QStringList &r) { rows = r; });
+        QTRY_VERIFY(rows.contains("line-25"));
+        QVERIFY(!reopened->hasScreen());
+        // Scrollback lines above the 6 visible rows are included too.
+        QVERIFY2(rows.contains("line-05"), qPrintable(rows.join('\n')));
+        // Calling peek directly with a smaller limit returns only the tail.
+        QStringList tail;
+        rig.local()->peek(id, 4, [&](const QStringList &lines) { tail = lines; });
+        QTRY_COMPARE(tail, QStringList({"line-22", "line-23", "line-24", "line-25"}));
     }
 
     void windowStartsAnAgentAndShowsIt() {

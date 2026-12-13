@@ -200,7 +200,13 @@ void BackendAgents::watch() {
         connect(session, &Session::activityChanged, this, &VoiceAgents::changed, Qt::UniqueConnection);
         connect(session, &Session::nameChanged, this, &VoiceAgents::changed, Qt::UniqueConnection);
         connect(session, &Session::metaChanged, this, &VoiceAgents::changed, Qt::UniqueConnection);
+        connect(session, &Session::damaged, this, &BackendAgents::sessionDamaged, Qt::UniqueConnection);
     }
+}
+
+void BackendAgents::sessionDamaged() {
+    if (auto *session = qobject_cast<Session *>(sender()))
+        emit screenChanged(session->id());
 }
 
 QList<voice::Agent> BackendAgents::agents() const {
@@ -245,18 +251,33 @@ void BackendAgents::screen(const QString &id, std::function<void(const QStringLi
         QStringList lines;
         if (!guard || !guard->hasScreen())
             return lines;
-        const int top = guard->scrollbackLines();
-        for (int row = 0; row < guard->rows(); ++row)
-            lines << guard->text(top + row, 0, top + row, guard->cols() - 1);
+        // Include scrollback + visible screen (up to 200 non-blank lines from
+        // the bottom) so long errors or plans that scrolled up aren't cut off.
+        const int total = guard->scrollbackLines() + guard->rows();
+        const int cols = guard->cols();
+        if (cols <= 0 || total <= 0)
+            return lines;
+        for (int line = total - 1; line >= 0 && lines.size() < 200; --line) {
+            QString text = guard->text(line, 0, line, cols - 1);
+            while (!text.isEmpty() && text.back().isSpace())
+                text.chop(1);
+            if (!text.trimmed().isEmpty())
+                lines << text;
+        }
+        std::reverse(lines.begin(), lines.end());
         return lines;
     };
-    // An agent the window hasn't shown has no copy of its screen yet: watch
-    // it, at the size the window shows agents, as showing it would. One that
-    // hasn't started stays that way.
     if (session->hasScreen() || !session->started() || !session->running() || !session->reachable()) {
         done(rows());
         return;
     }
+    // Prefer crewd's non-intrusive `peek` RPC so unshown agents are read with
+    // scrollback, without attaching or resizing their terminal.
+    if (Host *host = session->host(); host && host->supportsPeek()) {
+        host->peek(session->id(), 120, done);
+        return;
+    }
+    // Fallback for older crewds without `peek`: temporarily attach.
     auto *shown = qobject_cast<Session *>(m_backend->currentSession());
     const bool sized = shown && shown->hasScreen();
     session->attach(sized ? shown->rows() : 40, sized ? shown->cols() : 120);
@@ -717,12 +738,15 @@ void VoiceAnnouncer::acted(const QString &id, qint64 now) {
     m_actedAt = now;
 }
 
-QString VoiceAnnouncer::take() {
+QString VoiceAnnouncer::take(QStringList *ids) {
     std::stable_sort(m_queue.begin(), m_queue.end(),
                      [](const Line &a, const Line &b) { return a.needsYou && !b.needsYou; });
     QStringList lines;
-    for (const Line &line : std::as_const(m_queue))
+    for (const Line &line : std::as_const(m_queue)) {
         lines << line.text;
+        if (ids)
+            *ids << line.id;
+    }
     m_queue.clear();
     return lines.join('\n');
 }

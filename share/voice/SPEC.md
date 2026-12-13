@@ -187,19 +187,31 @@ after it matched as a spoken name is. With voice off the session is the same,
 with no audio sent and the audio that comes not played: what it says is read
 from `outputTranscription`.
 
-## Announcements
+## Announcements and screen awareness
 
-Watch every session's state. When one enters `needs you`, or goes from
-`working` to `done`, queue an announcement. Deliver it when the supervisor is
-not speaking and the person hasn't spoken for 1.5 s:
+Watch every session's state and rendered output:
 
-```json
-{"clientContent": {"turns": [{"role": "user", "parts": [{"text": "[crew] auneme needs you: Allow Bash(rm -rf build)?"}]}], "turnComplete": true}}
-```
+- **Announcements:** When an agent enters `needs you`, or goes from `working` to
+  `done`, queue an announcement. Deliver it when the supervisor is not speaking
+  and the person hasn't spoken for 1.5 s, attaching the last ~25 non-blank
+  lines of that agent's screen (via `crewd` `peek` or local scrollback + screen)
+  so the supervisor immediately knows what finished or what choices are shown:
 
-`needs you` goes before `done`. Collapse repeats for the same agent. Don't
-announce the agent the person is talking to right then about a change their
-own instruction just caused within 3 s (they know).
+  ```json
+  {"clientContent": {"turns": [{"role": "user", "parts": [{"text": "[crew] auneme needs you: Allow Bash(rm -rf build)?\n\n[crew] Current screen of auneme (on omarchy):\n..."}]}], "turnComplete": true}}
+  ```
+
+  `needs you` goes before `done`. Collapse repeats for the same agent. Don't
+  announce the agent the person is talking to right then about a change their
+  own instruction just caused within 3 s (they know).
+- **User turn context:** When the person types a message, attach the last ~30
+  non-blank lines of the `@mentioned` (or focused) agent's screen if it changed
+  since last sent.
+- **Silent debounced screen updates:** While the session is active, watch the
+  focused agent and any agent recently acted on. After rendered output settles
+  for ~2.5 s (or ~0.3 s after switching focus), send the changed screen tail
+  with `"turnComplete": false` so the supervisor stays current without speaking
+  unprompted.
 
 ## States the UI shows
 

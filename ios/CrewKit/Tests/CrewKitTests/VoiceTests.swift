@@ -694,4 +694,87 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertTrue(out.contains("[crew] @fulldna is the agent FullDNA (Claude Code, ~/Projects/FullDNA, on hetzner)."))
         XCTAssertFalse(out.contains("is the agent Crew ("))
     }
+
+    func testSupervisorSeesRenderedScreen() {
+        agents.screens["o/1"] = ["build started", "compiling main.swift"]
+        agents.screens["o/2"] = ["tests: 8 passed", "ready>"]
+        agents.focusedAgent = "o/1"
+        session.start(configuration, voiceOn: false)
+        socket.server(#"{"setupComplete": {}}"#)
+
+        // Initial focused screen is pushed silently (turnComplete: false) after 0.3 s.
+        session.tick()
+        XCTAssertTrue(socket.sent("clientContent").isEmpty)
+        clock.advance(0.4)
+        session.tick()
+        let initial = socket.sent("clientContent")
+        XCTAssertEqual(initial.count, 1)
+        XCTAssertEqual(initial[0]["clientContent"]["turnComplete"], false)
+        XCTAssertEqual(initial[0]["clientContent"]["turns"][0]["parts"][0]["text"],
+                       "[crew] Screen update for crew (on omarchy):\nbuild started\ncompiling main.swift")
+
+        // Typed turn when screen is unchanged doesn't duplicate it.
+        session.sendText("status?")
+        XCTAssertEqual(socket.sent("clientContent").count, 2)
+        XCTAssertEqual(socket.sent("clientContent").last?["clientContent"]["turns"][0]["parts"][0]["text"], "status?")
+        socket.server(#"{"serverContent": {"outputTranscription": {"text": "Compiling."}, "turnComplete": true}}"#)
+
+        // Typed turn after focused screen changes attaches the new tail.
+        agents.screens["o/1"] = ["build started", "error: missing brace"]
+        session.sendText("what failed?")
+        let typedText = socket.sent("clientContent").last?["clientContent"]["turns"][0]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(typedText.contains("[crew] Current screen of crew (on omarchy):\nbuild started\nerror: missing brace"))
+        socket.server(#"{"serverContent": {"outputTranscription": {"text": "Missing brace."}, "turnComplete": true}}"#)
+
+        // Mentioning another agent attaches that agent's screen tail.
+        session.sendText("check @auneme")
+        let mentionText = socket.sent("clientContent").last?["clientContent"]["turns"][0]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(mentionText.contains("[crew] @auneme is the agent auneme"))
+        XCTAssertTrue(mentionText.contains("[crew] Current screen of auneme (on omarchy):\ntests: 8 passed\nready>"))
+        socket.server(#"{"serverContent": {"outputTranscription": {"text": "8 tests passed."}, "turnComplete": true}}"#)
+
+        // Terminal output settling on focused agent pushes silent screen update after 2.5 s.
+        let beforeSilent = socket.sent("clientContent").count
+        agents.screens["o/1"] = ["error fixed", "build succeeded"]
+        session.screenChanged("o/1")
+        clock.advance(1.0)
+        session.tick()
+        XCTAssertEqual(socket.sent("clientContent").count, beforeSilent, "still settling")
+        clock.advance(2.0)
+        session.tick()
+        XCTAssertEqual(socket.sent("clientContent").count, beforeSilent + 1)
+        let settled = socket.sent("clientContent").last!["clientContent"]
+        XCTAssertEqual(settled["turnComplete"], false)
+        XCTAssertTrue(settled["turns"][0]["parts"][0]["text"].string?.contains("build succeeded") == true)
+
+        // Identical screen doesn't send a duplicate update.
+        session.screenChanged("o/1")
+        clock.advance(3.0)
+        session.tick()
+        XCTAssertEqual(socket.sent("clientContent").count, beforeSilent + 1)
+
+        // Switching focus pushes the newly focused agent's screen when changed.
+        agents.screens["o/2"] = ["tests: 9 passed", "done!"]
+        agents.focusedAgent = "o/2"
+        session.focusChanged()
+        clock.advance(0.4)
+        session.tick()
+        let focusedPush = socket.sent("clientContent").last!["clientContent"]
+        XCTAssertEqual(focusedPush["turnComplete"], false)
+        XCTAssertTrue(focusedPush["turns"][0]["parts"][0]["text"].string?.contains("Screen update for auneme (on omarchy):\ntests: 9 passed\ndone!") == true)
+
+        // Announcements attach the primary agent's screen tail while keeping transcript notice clean.
+        agents.screens["o/2"] = ["Allow Bash(git push)?", "1. Allow  2. Deny"]
+        agents.set("o/2", .needsYou, question: "Allow Bash(git push)?")
+        session.agentsChanged()
+        clock.advance(VoiceSession.quietBeforeAnnouncing + 0.1)
+        session.tick()
+        let announced = socket.sent("clientContent").last!["clientContent"]
+        XCTAssertEqual(announced["turnComplete"], true)
+        let announcedText = announced["turns"][0]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(announcedText.contains("[crew] auneme needs you: Allow Bash(git push)?"))
+        XCTAssertTrue(announcedText.contains("[crew] Current screen of auneme (on omarchy):\nAllow Bash(git push)?\n1. Allow  2. Deny"))
+        XCTAssertEqual(session.transcript.last?.role, .notice)
+        XCTAssertEqual(session.transcript.last?.text, "auneme needs you: Allow Bash(git push)?")
+    }
 }

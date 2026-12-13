@@ -113,11 +113,20 @@ public final class VoiceSession {
     private var announcements = AnnouncementQueue()
     private var outbox: [String] = []
     private var nextLine = 0
+    /// Agent ids whose screen changed and should be pushed silently once output settles.
+    private var dirtyScreens: [String: Date] = [:]
+    /// Last screen tail sent to Gemini for each agent id (for deduplication).
+    private var lastSentScreen: [String: String] = [:]
+    private var lastFocusedAgent: String?
+    private var readingAnnouncement = false
+    private var readingScreenUpdate = false
 
     /// How long without hearing the person before an announcement may go.
     public static let quietBeforeAnnouncing: TimeInterval = 1.5
     /// And without the supervisor speaking.
     public static let quietAfterSupervisor: TimeInterval = 0.5
+    /// How long terminal output must settle before pushing a silent screen update.
+    public static let screenSettleDelay: TimeInterval = 2.5
     /// Longest to show "thinking" for a reply that doesn't come.
     public static let replyTimeout: TimeInterval = 12
 
@@ -136,6 +145,7 @@ public final class VoiceSession {
         self.after = after
         self.makeSocket = makeSocket
         tools.onAction = { [weak self] text in self?.append(.action, text, open: false) }
+        tools.onActed = { [weak self] id in self?.scheduleScreenUpdate(id, delay: Self.screenSettleDelay) }
     }
 
     public var isOn: Bool { configuration != nil }
@@ -153,6 +163,11 @@ public final class VoiceSession {
         failures = 0
         retriedFresh = false
         handle = nil
+        dirtyScreens.removeAll()
+        lastSentScreen.removeAll()
+        lastFocusedAgent = tools.source?.focusedAgent
+        readingAnnouncement = false
+        readingScreenUpdate = false
         _ = tools.update()
         connect()
     }
@@ -164,6 +179,11 @@ public final class VoiceSession {
         pendingCalls.removeAll()
         announcements = AnnouncementQueue()
         outbox.removeAll()
+        dirtyScreens.removeAll()
+        lastSentScreen.removeAll()
+        lastFocusedAgent = nil
+        readingAnnouncement = false
+        readingScreenUpdate = false
         voiceOn = false
         awaitingReplySince = nil
         modelTurn = false
@@ -219,12 +239,15 @@ public final class VoiceSession {
         pendingCalls.removeAll()
         awaitingReplySince = nil
         modelTurn = false
+        readingAnnouncement = false
+        readingScreenUpdate = false
         let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // Refused before setup completed: a bad key, a bad setup, or a
         // handle it won't resume from.
         if !wasReady, let refusal = VoiceSession.refusal(code: code, reason: reason) {
             if usedHandle && !retriedFresh {
                 handle = nil
+                lastSentScreen.removeAll()
                 retriedFresh = true
                 append(.notice, "Couldn't resume the conversation; starting a new one.", open: false)
                 connect()
@@ -284,6 +307,9 @@ public final class VoiceSession {
                     send(GeminiLive.text(message))
                     awaitingReplySince = now()
                 }
+            }
+            if let focused = tools.source?.focusedAgent, !focused.isEmpty, lastSentScreen[focused] == nil {
+                scheduleScreenUpdate(focused, delay: 0.3)
             }
             updateState()
         case .audio(let pcm):
@@ -366,19 +392,50 @@ public final class VoiceSession {
     }
 
     /// Sends a typed message to the supervisor, expanding `@mentions` to name
-    /// the exact agent(s). Queues until setup finishes if still connecting.
+    /// the exact agent(s) and attaching the current screen tail when changed.
+    /// Queues until setup finishes if still connecting.
     public func sendText(_ typed: String) {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         append(.you, text, open: false)
         let agents = tools.source?.voiceAgents ?? []
-        let message = VoiceSession.withMentions(text, agents: agents)
-        if ready {
-            send(GeminiLive.text(message))
-            awaitingReplySince = now()
-            updateState()
+        let resolved = VoiceSession.resolveMentions(text, agents: agents)
+        let baseMessage = resolved.text
+        let target: VoiceAgent?
+        if let firstMentioned = resolved.ids.first {
+            target = agents.first { $0.id == firstMentioned }
+        } else if let focused = tools.source?.focusedAgent {
+            target = agents.first { $0.id == focused }
         } else {
-            outbox.append(message)
+            target = nil
+        }
+
+        let dispatch: (String) -> Void = { [weak self] message in
+            guard let self, self.isOn else { return }
+            if self.ready {
+                self.send(GeminiLive.text(message))
+                self.awaitingReplySince = self.now()
+                self.updateState()
+            } else {
+                self.outbox.append(message)
+            }
+        }
+
+        guard let target, let source = tools.source else {
+            dispatch(baseMessage)
+            return
+        }
+        let current = generation
+        source.readScreen(target.id) { [weak self] lines in
+            guard let self, self.isOn, self.generation == current else { return }
+            var message = baseMessage
+            let tail = VoiceTools.lastLines(lines ?? [], 30)
+            if !tail.isEmpty, tail != self.lastSentScreen[target.id] {
+                self.lastSentScreen[target.id] = tail
+                self.dirtyScreens.removeValue(forKey: target.id)
+                message += "\n\n[crew] Current screen of \(target.name) (on \(target.computer)):\n\(tail)"
+            }
+            dispatch(message)
         }
     }
 
@@ -386,7 +443,11 @@ public final class VoiceSession {
     /// knows exactly which agent the person meant, matching desktop's
     /// `Voice::withMentions`.
     public static func withMentions(_ text: String, agents: [VoiceAgent]) -> String {
-        guard !agents.isEmpty, text.contains("@") else { return text }
+        resolveMentions(text, agents: agents).text
+    }
+
+    static func resolveMentions(_ text: String, agents: [VoiceAgent]) -> (text: String, ids: [String]) {
+        guard !agents.isEmpty, text.contains("@") else { return (text, []) }
         // Longest names first, so "@Crew iOS" isn't taken for an agent called "Crew".
         let byLength = agents.enumerated().sorted { lhs, rhs in
             if lhs.element.name.count != rhs.element.name.count {
@@ -400,6 +461,7 @@ public final class VoiceSession {
         let byId = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
 
         var lines: [String] = []
+        var ids: [String] = []
         var seen: Set<String> = []
         var index = text.startIndex
         while index < text.endIndex {
@@ -451,10 +513,11 @@ public final class VoiceSession {
                 }
             }
             if let found, seen.insert(found.id).inserted {
+                ids.append(found.id)
                 lines.append("[crew] @\(typedAs) is the agent \(found.name) (\(found.agent), \(found.folder), on \(found.computer)).")
             }
         }
-        return lines.isEmpty ? text : text + "\n\n" + lines.joined(separator: "\n")
+        return (lines.isEmpty ? text : text + "\n\n" + lines.joined(separator: "\n"), ids)
     }
 
     public func setMuted(_ muted: Bool) {
@@ -494,17 +557,46 @@ public final class VoiceSession {
     public func agentsChanged() {
         guard isOn else { return }
         for announcement in tools.update() { announcements.add(announcement) }
+        focusChanged()
         deliver()
     }
 
+    /// Rendered terminal output changed for agent `id`. Schedules a debounced
+    /// silent screen update if it's the focused or most recently acted-on agent.
+    public func screenChanged(_ id: String) {
+        guard isOn, !id.isEmpty else { return }
+        if id == tools.source?.focusedAgent || id == tools.lastActedOn {
+            scheduleScreenUpdate(id, delay: Self.screenSettleDelay)
+        }
+    }
+
+    /// The focused agent changed: schedule a brief silent screen update for the
+    /// newly focused agent so the supervisor sees what's on screen.
+    public func focusChanged() {
+        guard isOn else { return }
+        let focused = tools.source?.focusedAgent
+        guard focused != lastFocusedAgent else { return }
+        lastFocusedAgent = focused
+        if let focused, !focused.isEmpty {
+            scheduleScreenUpdate(focused, delay: 0.3)
+        }
+    }
+
+    private func scheduleScreenUpdate(_ id: String, delay: TimeInterval) {
+        guard isOn, !id.isEmpty else { return }
+        dirtyScreens[id] = now().addingTimeInterval(delay)
+    }
+
     /// Call often (every quarter second): delivers announcements when the
-    /// moment comes, and gives up on replies that don't.
+    /// moment comes, pushes settled silent screen updates, and gives up on
+    /// replies that don't.
     public func tick() {
         if let since = awaitingReplySince, now().timeIntervalSince(since) > VoiceSession.replyTimeout {
             awaitingReplySince = nil
             updateState()
         }
         deliver()
+        flushScreenUpdates()
     }
 
     /// Whether an announcement may go now: connected, quiet, and the person
@@ -516,12 +608,60 @@ public final class VoiceSession {
     }
 
     private func deliver() {
-        guard !announcements.isEmpty, canAnnounce else { return }
-        guard let text = announcements.take(stillTrue: tools.stillTrue) else { return }
-        append(.notice, text.replacingOccurrences(of: "[crew] ", with: ""), open: false)
-        send(GeminiLive.text(text))
-        awaitingReplySince = now()
-        updateState()
+        guard !announcements.isEmpty, canAnnounce, !readingAnnouncement else { return }
+        let ordered = announcements.takeItems(stillTrue: tools.stillTrue)
+        guard !ordered.isEmpty else { return }
+        let baseText = ordered.map { "[crew] " + $0.text }.joined(separator: "\n")
+        append(.notice, ordered.map(\.text).joined(separator: "\n"), open: false)
+
+        let primaryId = ordered[0].id
+        let primary = tools.source?.voiceAgents.first { $0.id == primaryId }
+        guard let source = tools.source else {
+            send(GeminiLive.text(baseText))
+            awaitingReplySince = now()
+            updateState()
+            return
+        }
+        readingAnnouncement = true
+        let current = generation
+        source.readScreen(primaryId) { [weak self] lines in
+            guard let self else { return }
+            self.readingAnnouncement = false
+            guard self.ready, self.generation == current else { return }
+            var payload = baseText
+            let tail = VoiceTools.lastLines(lines ?? [], 25)
+            if !tail.isEmpty {
+                self.lastSentScreen[primaryId] = tail
+                self.dirtyScreens.removeValue(forKey: primaryId)
+                let label = (primary?.name.isEmpty == false) ? primary!.name : primaryId
+                let wherePart = (primary?.computer.isEmpty == false) ? " (on \(primary!.computer))" : ""
+                payload += "\n\n[crew] Current screen of \(label)\(wherePart):\n\(tail)"
+            }
+            self.send(GeminiLive.text(payload))
+            self.awaitingReplySince = self.now()
+            self.updateState()
+        }
+    }
+
+    private func flushScreenUpdates() {
+        guard ready, !paused, !playing, !modelTurn, pendingCalls.isEmpty, awaitingReplySince == nil,
+              !readingAnnouncement, !readingScreenUpdate, !dirtyScreens.isEmpty else { return }
+        let currentTime = now()
+        guard let readyId = dirtyScreens.first(where: { $0.value <= currentTime })?.key else { return }
+        dirtyScreens.removeValue(forKey: readyId)
+        guard let source = tools.source,
+              let target = source.voiceAgents.first(where: { $0.id == readyId }) else { return }
+        readingScreenUpdate = true
+        let current = generation
+        source.readScreen(readyId) { [weak self] lines in
+            guard let self else { return }
+            self.readingScreenUpdate = false
+            guard self.ready, self.generation == current else { return }
+            let tail = VoiceTools.lastLines(lines ?? [], 25)
+            guard !tail.isEmpty, tail != self.lastSentScreen[target.id] else { return }
+            self.lastSentScreen[target.id] = tail
+            self.send(GeminiLive.context("[crew] Screen update for \(target.name) (on \(target.computer)):\n\(tail)"))
+        }
     }
 
     public var pendingAnnouncements: Int { announcements.items.count }

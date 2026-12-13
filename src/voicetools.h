@@ -93,6 +93,8 @@ public:
 signals:
     // Any agent's state, name or question changed, or the list did.
     void changed();
+    // An agent's rendered terminal output changed.
+    void screenChanged(const QString &id);
 };
 
 // The window's agents, from every computer's crewd.
@@ -115,6 +117,7 @@ public:
 private:
     Session *find(const QString &id) const;
     void watch();
+    void sessionDamaged();
 
     Backend *m_backend;
     QHash<QString, qint64> m_asked;
@@ -160,8 +163,9 @@ public:
     // The person's own say or answer just went to this one.
     void acted(const QString &id, qint64 now);
     bool pending() const { return !m_queue.isEmpty(); }
-    // What to tell the supervisor, and an empty queue after.
-    QString take();
+    // What to tell the supervisor, and an empty queue after. If `ids` is given,
+    // receives the announced agents' ids in the same priority order.
+    QString take(QStringList *ids = nullptr);
     void clear() { m_queue.clear(); }
 
 private:

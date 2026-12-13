@@ -98,6 +98,12 @@ public enum GeminiLive {
         ["clientContent": ["turns": [["role": "user", "parts": [["text": .string(text)]]]], "turnComplete": true]]
     }
 
+    /// Background context from Crew (e.g. a silent terminal screen update)
+    /// added to the session without triggering a reply.
+    public static func context(_ text: String) -> JSON {
+        ["clientContent": ["turns": [["role": "user", "parts": [["text": .string(text)]]]], "turnComplete": false]]
+    }
+
     public static func toolResponse(id: String, name: String, response: JSON) -> JSON {
         ["toolResponse": ["functionResponses": [[
             "id": .string(id), "name": .string(name), "response": response, "scheduling": "WHEN_IDLE",

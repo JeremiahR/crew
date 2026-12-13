@@ -323,6 +323,15 @@ void Host::send(const QCborMap &message) {
         m_channel->send(message);
 }
 
+void Host::peek(const QString &id, int lines, std::function<void(const QStringList &)> done) {
+    request({{"t", "peek"}, {"id", id}, {"lines", qBound(1, lines, 200)}}, [done](const QCborMap &reply) {
+        QStringList out;
+        for (const QCborValue &value : reply.value("lines").toArray())
+            out << value.toString();
+        done(out);
+    });
+}
+
 void Host::request(QCborMap message, const std::function<void(const QCborMap &)> &reply) {
     if (!m_channel || !connected()) {
         reply({{"lost", true}});
@@ -383,6 +392,7 @@ void Host::received(const QCborMap &message) {
     if (type == "welcome") {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
+        m_supportsPeek = message.value("peek").toBool();
         const QString crewdId = message.value("id").toString();
         m_retryDelay = 500;
         m_missing = false;

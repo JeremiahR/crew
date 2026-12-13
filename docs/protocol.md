@@ -69,6 +69,7 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | `v` | Protocol version. |
 | `version` | crewd's own version (0.3.0 on). Informational. |
 | `id` | Persistent lowercase UUIDv4 identifying this computer (from `~/.config/crew/id`). Optional (omitted by older crewds). |
+| `peek` | `true` when this crewd supports the `peek` request. Optional. |
 | `host` | The computer's hostname, to show. |
 | `home` | The user's home folder there, to show paths as `~/…`. |
 | `pid` | crewd's process id. Informational. |
@@ -146,6 +147,15 @@ agent doesn't start until someone attaches.
 ```
 
 `complete`: the folders a partly typed path could go on to, for Tab.
+
+```
+→ {t: "peek", r: 9, id: "…", lines: 40}
+← {t: "reply", r: 9, lines: ["...", "..."]}
+```
+
+`peek`: the last `lines` (default 40, max 200) non-blank lines across
+scrollback and the visible screen, without attaching, resizing, or starting
+the agent. Returns an empty list if the agent hasn't started or doesn't exist.
 
 ### Commands
 
