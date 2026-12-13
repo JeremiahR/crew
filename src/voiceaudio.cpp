@@ -335,13 +335,15 @@ bool Speaker::open() {
     m_current = device;
     if (device.isNull())
         return false;
+    // Stereo, the voice in both ears: one channel goes to the left alone on
+    // PipeWire, which places it nowhere, and on AirPods too.
     QAudioFormat wanted;
     wanted.setSampleRate(voiceaudio::outputRate);
-    wanted.setChannelCount(1);
+    wanted.setChannelConfig(QAudioFormat::ChannelConfigStereo);
     wanted.setSampleFormat(QAudioFormat::Int16);
     m_format = device.isFormatSupported(wanted) ? wanted : device.preferredFormat();
     m_resampler.reset();
-    if (m_format != wanted)
+    if (m_format.sampleRate() != voiceaudio::outputRate)
         m_resampler = std::make_unique<voiceaudio::Resampler>(voiceaudio::outputRate, m_format.sampleRate());
     m_sink = new QAudioSink(device, m_format, this);
     // Enough to ride out a busy moment, little enough to stop quickly.
@@ -404,7 +406,11 @@ void Speaker::feed() {
     while (m_ready.size() < room && !m_queue.isEmpty()) {
         const QByteArray piece = m_queue.left(step);
         m_queue.remove(0, piece.size());
-        m_ready += m_resampler ? voiceaudio::fromMono(m_resampler->push(voiceaudio::fromPcm16(piece)), m_format) : piece;
+        // The same sound in every channel the device has.
+        QVector<float> samples = voiceaudio::fromPcm16(piece);
+        if (m_resampler)
+            samples = m_resampler->push(samples);
+        m_ready += voiceaudio::fromMono(samples, m_format);
     }
     if (room > 0 && !m_ready.isEmpty()) {
         const qint64 written = m_device->write(m_ready.constData(), qMin(room, m_ready.size()));
