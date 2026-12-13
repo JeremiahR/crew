@@ -167,6 +167,42 @@ QVector<float> fromPcm16(const QByteArray &pcm) {
 
 } // namespace voiceaudio
 
+namespace voiceaudio {
+
+QByteArray Gain::apply(const QByteArray &pcm) {
+    const int count = int(pcm.size() / 2);
+    if (count == 0)
+        return pcm;
+    const auto *in = reinterpret_cast<const qint16 *>(pcm.constData());
+    double sum = 0;
+    for (int i = 0; i < count; ++i) {
+        const double v = in[i] / 32768.0;
+        sum += v * v;
+    }
+    const double rms = std::sqrt(sum / count);
+    // Rise fast with speech, fall slowly (about 10 dB in 10 s of quiet),
+    // so pauses don't pump the background up.
+    const double seconds = double(count) / inputRate;
+    m_envelope = rms > m_envelope ? rms : m_envelope * std::pow(0.3, seconds / 10);
+    const double target = 0.1;  // -20 dBFS
+    const double wanted = m_envelope > 1e-6 ? std::clamp(target / m_envelope, 1.0, 10.0) : 1.0;
+    // Glide toward it.
+    m_gain += (wanted - m_gain) * std::min(1.0, seconds * 2);
+    if (m_gain <= 1.01)
+        return pcm;
+    QByteArray out(pcm.size(), Qt::Uninitialized);
+    auto *o = reinterpret_cast<qint16 *>(out.data());
+    for (int i = 0; i < count; ++i) {
+        // A soft limit near full scale instead of clipping.
+        double v = in[i] / 32768.0 * m_gain;
+        v = std::tanh(v * 1.2) / std::tanh(1.2);
+        o[i] = qint16(std::clamp(v * 32767.0, -32768.0, 32767.0));
+    }
+    return out;
+}
+
+} // namespace voiceaudio
+
 // The microphone.
 
 Microphone::~Microphone() { stop(); }
@@ -273,7 +309,7 @@ void Microphone::read() {
     else
         m_pending += voiceaudio::toPcm16(m_resampler->push(voiceaudio::toMono(raw, m_format)));
     while (m_pending.size() >= voiceaudio::chunkBytes) {
-        emit chunk(m_pending.left(voiceaudio::chunkBytes));
+        emit chunk(m_gain.apply(m_pending.left(voiceaudio::chunkBytes)));
         m_pending.remove(0, voiceaudio::chunkBytes);
     }
 }

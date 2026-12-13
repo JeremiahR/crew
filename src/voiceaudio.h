@@ -55,6 +55,22 @@ QVector<float> fromPcm16(const QByteArray &pcm);
 } // namespace voiceaudio
 
 // What the supervisor hears: 40 ms pieces of 16 kHz mono PCM.
+namespace voiceaudio {
+// Brings a quiet microphone up to a normal speaking level, for speech
+// recognition that otherwise hears a murmur in noise: it follows the
+// loudness of recent speech, slowly, and amplifies 16 kHz mono s16le
+// toward about -20 dBFS, by at most 20 dB, never clipping.
+class Gain {
+public:
+    QByteArray apply(const QByteArray &pcm);
+    double gain() const { return m_gain; }
+
+private:
+    double m_envelope = 0;  // recent speech's RMS, 0..1
+    double m_gain = 1;
+};
+} // namespace voiceaudio
+
 class VoiceInput : public QObject {
     Q_OBJECT
 public:
@@ -103,6 +119,7 @@ private:
     // How long only digital silence has come, and whether we said so.
     qint64 m_silentMs = 0;
     bool m_toldSilent = false;
+    voiceaudio::Gain m_gain;
     bool m_running = false;
 };
 
