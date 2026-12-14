@@ -62,4 +62,8 @@ const char *agentSkillMarkdown();
 // symlink managed elsewhere.
 void installAgentSkill(const std::string &homeDir);
 
+// Registers Crew's Antigravity (`agy`) conversation-tracking hook in
+// `<homeDir>/.gemini/config/hooks.json`, preserving all existing entries.
+void installAgyHook(const std::string &homeDir);
+
 } // namespace crewd::config

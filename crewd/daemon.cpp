@@ -128,6 +128,11 @@ bool startsWithFolded(const std::string &name, const std::string &prefix) {
     return startsWith(lowercase(name), lowercase(prefix));
 }
 
+bool isSafeConversationId(const std::string &id) {
+    return !id.empty() && id.size() <= 128 && id != "." && id != ".." && id.find('/') == std::string::npos
+        && id.find('\\') == std::string::npos && id.find('\0') == std::string::npos;
+}
+
 // Codex's session files for a conversation, anywhere under the folder.
 bool hasRollout(const std::string &folder, const std::string &suffix, int depth) {
     if (depth > 6)
@@ -218,6 +223,8 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
 
     m_codexWatch.setInterval(2000);
     m_codexWatch.setCallback([this] { findCodexConversations(); });
+    m_agyWatch.setInterval(2000);
+    m_agyWatch.setCallback([this] { findAgyConversations(); });
     loadId();
     load();
 }
@@ -486,9 +493,19 @@ void Daemon::handle(Client *client, const Value &message) {
     // `crewd --hook`, from a Claude Code hook: one message, no hello, and
     // it may have hung up already.
     if (type == "hook") {
-        if (Terminal *terminal = byId(message["id"].toString()))
+        if (Terminal *terminal = byId(message["id"].toString())) {
             terminal->hook(message["state"].toString(), message["kind"].toString(),
                            message["msg"].toString(), message["tool"].toString());
+            const std::string conv = trimmed(message["conversation"].toString());
+            if (!conv.empty() && (conv != terminal->id() || !terminal->conversation().empty()))
+                recordConversation(terminal, conv);
+        }
+        return;
+    }
+    // `crewd --hook-agy`, reporting an agent's active conversation id.
+    if (type == "conversation") {
+        if (Terminal *terminal = byId(message["id"].toString()))
+            recordConversation(terminal, trimmed(message["conversation"].toString()));
         return;
     }
     if (client->gone)
@@ -1322,6 +1339,18 @@ void Daemon::stateChanged(Terminal *terminal) {
             m_codexStarted.erase(terminal);
         }
     }
+    if (terminal->agent() == "agy" && terminal->conversation().empty()) {
+        if (terminal->running()) {
+            m_agyStarted[terminal] = nowMs();
+            m_agyHistoryMtime = -1;
+            m_agyHistorySize = -1;
+            if (!m_agyWatch.active())
+                m_agyWatch.start();
+        } else if (m_agyStarted.count(terminal)) {
+            findAgyConversations();
+            m_agyStarted.erase(terminal);
+        }
+    }
     if (!terminal->running() && m_restartPending.erase(terminal)) {
         terminal->setCommand(commandFor(terminal));
         terminal->start();
@@ -1347,7 +1376,8 @@ Strings Daemon::commandFor(const Terminal *terminal) const {
         // picks up its own conversation when crewd starts it again, even when
         // several share a folder. The conversation only exists once something
         // has been said; until then the id starts a new one.
-        script = "id=" + shellQuote(terminal->id()) + "\n"
+        const std::string cid = terminal->conversation().empty() ? terminal->id() : terminal->conversation();
+        script = "id=" + shellQuote(cid) + "\n"
                + "home=${CLAUDE_CONFIG_DIR:-}\n"
                  "if [ -z \"$home\" ] && command -v omarchy-agent-account-home >/dev/null 2>&1; then\n"
                  "  home=$(omarchy-agent-account-home claude 2>/dev/null)\n"
@@ -1359,6 +1389,9 @@ Strings Daemon::commandFor(const Terminal *terminal) const {
     } else if (terminal->agent() == "codex" && !terminal->conversation().empty()
                && codexConversationExists(terminal->conversation())) {
         script = "exec codex resume " + shellQuote(terminal->conversation()) + flags + "\n";
+    } else if (terminal->agent() == "agy" && !terminal->conversation().empty()
+               && agyConversationExists(terminal->conversation())) {
+        script = "exec agy --conversation " + shellQuote(terminal->conversation()) + flags + "\n";
     } else {
         script = "exec " + terminal->agent() + flags + "\n";
     }
@@ -1405,6 +1438,7 @@ void Daemon::close(Terminal *terminal) {
     terminal->stop();
     m_restartPending.erase(terminal);
     m_codexStarted.erase(terminal);
+    m_agyStarted.erase(terminal);
     for (const auto &client : m_clients) {
         client->watching.erase(terminal);
         if (client->viewing == terminal)
@@ -1669,6 +1703,126 @@ void Daemon::findCodexConversations() {
         saveLater();
     if (m_codexStarted.empty())
         m_codexWatch.stop();
+}
+
+void Daemon::recordConversation(Terminal *terminal, const std::string &conversation) {
+    if (!terminal || !isSafeConversationId(conversation))
+        return;
+    m_agyStarted.erase(terminal);
+    if (m_agyStarted.empty())
+        m_agyWatch.stop();
+    m_codexStarted.erase(terminal);
+    if (m_codexStarted.empty())
+        m_codexWatch.stop();
+    if (terminal->conversation() == conversation)
+        return;
+    terminal->setConversation(conversation);
+    terminal->setCommand(commandFor(terminal));
+    save();
+}
+
+std::string Daemon::agyDataDir() const {
+    if (const std::string dir = env("ANTIGRAVITY_APP_DATA_DIR"); !dir.empty())
+        return cleanPath(dir);
+    return homePath() + "/.gemini/antigravity-cli";
+}
+
+bool Daemon::agyConversationExists(const std::string &id) const {
+    return isSafeConversationId(id) && exists(agyDataDir() + "/conversations/" + id + ".db");
+}
+
+void Daemon::findAgyConversations() {
+    if (m_agyStarted.empty()) {
+        m_agyWatch.stop();
+        return;
+    }
+    int64_t earliest = nowMs();
+    for (const auto &entry : m_agyStarted)
+        earliest = std::min(earliest, entry.second);
+    earliest -= 2000;
+
+    const std::string historyFile = agyDataDir() + "/history.jsonl";
+    const int64_t mtime = modifiedMs(historyFile);
+    const int64_t size = fileSize(historyFile);
+    if (mtime < 0 || mtime < earliest || (mtime == m_agyHistoryMtime && size == m_agyHistorySize))
+        return;
+    m_agyHistoryMtime = mtime;
+    m_agyHistorySize = size;
+
+    std::string contents;
+    if (!readFile(historyFile, &contents))
+        return;
+
+    struct Found {
+        int64_t began;
+        std::string id, directory;
+    };
+    std::vector<Found> found;
+    std::set<std::string> taken;
+    for (const Terminal *terminal : m_terminals)
+        if (!terminal->conversation().empty())
+            taken.insert(terminal->conversation());
+
+    size_t pos = 0;
+    while (pos < contents.size()) {
+        size_t end = contents.find('\n', pos);
+        if (end == std::string::npos)
+            end = contents.size();
+        const std::string raw = contents.substr(pos, end - pos);
+        pos = end + 1;
+        if (raw.find("conversationId") == std::string::npos)
+            continue;
+        bool ok = false;
+        const Value line = Value::fromJson(raw, &ok);
+        if (!ok || !line.isMap())
+            continue;
+        const std::string id = trimmed(line["conversationId"].toString());
+        if (!isSafeConversationId(id))
+            continue;
+        const int64_t began = line["timestamp"].toInt(-1);
+        if (began < 0)
+            continue;
+        // Conversations already active before our waiting agents started can't belong to them.
+        if (began < earliest) {
+            taken.insert(id);
+            continue;
+        }
+        if (taken.count(id))
+            continue;
+        const std::string directory = canonicalPath(line["workspace"].toString());
+        if (directory.empty())
+            continue;
+        taken.insert(id);
+        found.push_back({began, id, directory});
+    }
+    std::stable_sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.began < b.began; });
+
+    std::vector<Terminal *> waiting;
+    for (Terminal *terminal : m_terminals)
+        if (m_agyStarted.count(terminal))
+            waiting.push_back(terminal);
+    std::stable_sort(waiting.begin(), waiting.end(),
+                     [this](Terminal *a, Terminal *b) { return m_agyStarted.at(a) < m_agyStarted.at(b); });
+
+    bool changed = false;
+    for (Terminal *terminal : waiting) {
+        const int64_t started = m_agyStarted.at(terminal) - 2000;
+        const std::string directory = canonicalPath(terminal->directory());
+        for (size_t i = 0; i < found.size(); ++i) {
+            if (found[i].began < started || found[i].directory != directory)
+                continue;
+            terminal->setConversation(found[i].id);
+            terminal->setCommand(commandFor(terminal));
+            m_agyStarted.erase(terminal);
+            found.erase(found.begin() + long(i));
+            changed = true;
+            break;
+        }
+    }
+    if (changed)
+        save();
+    if (m_agyStarted.empty())
+        m_agyWatch.stop();
 }
 
 // Collapse whitespace to single spaces and truncate to 200 bytes for one-line questions.

@@ -48,11 +48,16 @@ std::vector<std::string> agentEnvironment(const std::vector<std::string> &extra)
     for (char **entry = environ; entry && *entry; ++entry) {
         const std::string text = *entry;
         const std::string name = text.substr(0, text.find('='));
-        // Crew sets these three. The other two are set when crewd itself was
-        // started from an agent; the agent would take them to mean it is
+        // Crew sets these three. The others are set when crewd itself was
+        // started from an agent; a child agent would take them to mean it is
         // running nested inside another.
         if (name == "TERM" || name == "COLORTERM" || name == "TERM_PROGRAM" || name == "CLAUDECODE"
-            || name == "CLAUDE_CODE_ENTRYPOINT"
+            || name == "CLAUDE_CODE_ENTRYPOINT" || name == "ANTIGRAVITY_AGENT"
+            || name == "ANTIGRAVITY_CONVERSATION_ID" || name == "ANTIGRAVITY_ROOT_CONVERSATION_ID"
+            || name == "ANTIGRAVITY_TRAJECTORY_ID" || name == "ANTIGRAVITY_LS_ADDRESS"
+            || name == "ANTIGRAVITY_CSRF_TOKEN" || name == "ANTIGRAVITY_SOURCE_METADATA"
+            || name == "ANTIGRAVITY_PROJECT_ID" || name == "ANTIGRAVITY_AGENTAPI_EXE"
+            || name == "ANTIGRAVITY_LS_VERSION"
             || std::find(overridden.begin(), overridden.end(), name) != overridden.end())
             continue;
         entries.push_back(text);

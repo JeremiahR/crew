@@ -1204,6 +1204,202 @@ private slots:
         qunsetenv("CODEX_HOME");
     }
 
+    void agyHookCapturesAndResumesConversation() {
+        QTemporaryDir state, work, agyData;
+        const QString sock = state.path() + "/crewd.sock";
+        const std::string folder = local8(state.path()), socket = local8(sock);
+        qputenv("ANTIGRAVITY_APP_DATA_DIR", agyData.path().toLocal8Bit());
+
+        // Outside Crew, --hook-agy is a quiet no-op that still prints valid JSON.
+        {
+            QProcess outside;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.remove("CREW_SESSION");
+            env.remove("CREW_SOCKET");
+            outside.setProcessEnvironment(env);
+            outside.start(CREWD_PROGRAM, {"--hook-agy"});
+            outside.closeWriteChannel();
+            QVERIFY(outside.waitForFinished(5000));
+            QCOMPARE(outside.exitCode(), 0);
+            QCOMPARE(QString::fromUtf8(outside.readAllStandardOutput()).trimmed(), QString("{}"));
+        }
+
+        const auto runAgyHook = [&](const std::string &sessionId, const QByteArray &payload) {
+            QProcess process;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("CREW_SESSION", QString::fromStdString(sessionId));
+            env.insert("CREW_SOCKET", sock);
+            process.setProcessEnvironment(env);
+            process.start(CREWD_PROGRAM, {"--hook-agy"});
+            process.write(payload);
+            process.closeWriteChannel();
+            QVERIFY(process.waitForFinished(5000));
+            QCOMPARE(process.exitCode(), 0);
+            QCOMPARE(QString::fromUtf8(process.readAllStandardOutput()).trimmed(), QString("{}"));
+        };
+
+        {
+            crewd::Daemon daemon(folder, socket, {{"agy", {"/bin/sh", "-c", "sleep 30"}}});
+            QVERIFY(daemon.listen());
+            crewd::Terminal *first = daemon.create("agy", local8(work.path()), "One", true);
+            crewd::Terminal *second = daemon.create("agy", local8(work.path()), "Two", false);
+            QVERIFY(first && second);
+            first->attach(24, 80);
+            second->attach(24, 80);
+            QTRY_VERIFY(first->running() && second->running());
+
+            // Two agy tabs sharing the same folder each get their own exact conversation id.
+            runAgyHook(first->id(), R"({"hookEventName":"SessionStart","conversationId":"conv-first"})");
+            runAgyHook(second->id(), R"({"hookEventName":"PreInvocation","invocationNum":0,"conversationId":"conv-second"})");
+            QTRY_COMPARE(first->conversation(), std::string("conv-first"));
+            QTRY_COMPARE(second->conversation(), std::string("conv-second"));
+
+            // Mid-turn PreInvocation calls (invocationNum > 0) skip socket traffic.
+            runAgyHook(first->id(), R"({"hookEventName":"PreInvocation","invocationNum":2,"conversationId":"conv-ignored"})");
+            QTest::qWait(150);
+            QCOMPARE(first->conversation(), std::string("conv-first"));
+
+            // Switching conversations (e.g. /new or /resume) updates on the next turn.
+            runAgyHook(first->id(), R"({"hookEventName":"PreInvocation","invocationNum":0,"conversationId":"conv-switched"})");
+            QTRY_COMPARE(first->conversation(), std::string("conv-switched"));
+
+            first->stop();
+            second->stop();
+        }
+
+        // Only conversations with a saved .db file are resumed; missing ones start fresh.
+        QVERIFY(QDir(agyData.path()).mkpath("conversations"));
+        QVERIFY(write(agyData.path() + "/conversations/conv-switched.db", "db"));
+
+        crewd::Daemon reloaded(folder, socket);
+        QCOMPARE(reloaded.terminal(0)->conversation(), std::string("conv-switched"));
+        QCOMPARE(reloaded.commandFor(reloaded.terminal(0)).back(),
+                 std::string("exec agy --conversation 'conv-switched' --dangerously-skip-permissions\n"));
+        QCOMPARE(reloaded.terminal(1)->conversation(), std::string("conv-second"));
+        QCOMPARE(reloaded.commandFor(reloaded.terminal(1)).back(), std::string("exec agy\n"));
+        qunsetenv("ANTIGRAVITY_APP_DATA_DIR");
+    }
+
+    void agyFindsItsOwnConversationFromHistory() {
+        QTemporaryDir state, work, agyData;
+        QVERIFY(QDir(work.path()).mkpath("one"));
+        QVERIFY(QDir(work.path()).mkpath("two"));
+        const QString one = work.path() + "/one", two = work.path() + "/two";
+        const std::string folder = local8(state.path()), socket = local8(state.path() + "/crewd.sock");
+        qputenv("ANTIGRAVITY_APP_DATA_DIR", agyData.path().toLocal8Bit());
+
+        const auto appendHistory = [&](const QString &id, const QString &cwd, qint64 tsMs) {
+            QFile file(agyData.path() + "/history.jsonl");
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+            const QJsonObject entry{{"display", "hi"}, {"timestamp", tsMs}, {"workspace", cwd}, {"conversationId", id}};
+            file.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+            file.write("\n");
+        };
+
+        {
+            crewd::Daemon daemon(folder, socket, {{"agy", {"/bin/sh", "-c", "sleep 30"}}});
+            QVERIFY(daemon.create("agy", local8(one), {}, false));
+            QVERIFY(daemon.create("agy", local8(one), {}, false));
+            QVERIFY(daemon.create("agy", local8(two), {}, false));
+            for (int i = 0; i < 3; ++i)
+                daemon.terminal(i)->attach(24, 80);
+            QTRY_VERIFY(daemon.terminal(2)->running());
+
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            // Pre-existing conversation must not be claimed even if it receives a new message later.
+            appendHistory("old-conv", one, now - 60000);
+            appendHistory("old-conv", one, now + 50);
+            daemon.findAgyConversations();
+            QVERIFY(daemon.terminal(0)->conversation().empty());
+
+            appendHistory("for-two", two, now + 100);
+            appendHistory("later", one, now + 300);
+            appendHistory("earlier", one, now + 200);
+            daemon.findAgyConversations();
+            QCOMPARE(daemon.terminal(0)->conversation(), std::string("earlier"));
+            QCOMPARE(daemon.terminal(1)->conversation(), std::string("later"));
+            QCOMPARE(daemon.terminal(2)->conversation(), std::string("for-two"));
+            for (int i = 0; i < 3; ++i)
+                daemon.terminal(i)->stop();
+        }
+
+        QVERIFY(QDir(agyData.path()).mkpath("conversations"));
+        QVERIFY(write(agyData.path() + "/conversations/earlier.db", "db"));
+        crewd::Daemon daemon(folder, socket);
+        QCOMPARE(daemon.terminal(0)->conversation(), std::string("earlier"));
+        QCOMPARE(daemon.commandFor(daemon.terminal(0)).back(), std::string("exec agy --conversation 'earlier'\n"));
+        qunsetenv("ANTIGRAVITY_APP_DATA_DIR");
+    }
+
+    void installAgyHookPreservesExistingEntries() {
+        QTemporaryDir fakeHome;
+        const QString configDir = fakeHome.path() + "/.gemini/config";
+        const QString hooksPath = configDir + "/hooks.json";
+        QVERIFY(QDir().mkpath(configDir));
+        const QByteArray existing = R"({"herdr":{"PreInvocation":[{"type":"command","command":"echo hi"}]}})";
+        QVERIFY(write(hooksPath, existing));
+
+        crewd::config::installAgyHook(local8(fakeHome.path()));
+        QFile f(hooksPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+        QVERIFY(root.contains("herdr"));
+        QVERIFY(root.contains("crew"));
+        const QJsonObject crew = root.value("crew").toObject();
+        QVERIFY(crew.value("SessionStart").toArray().size() == 1);
+        QVERIFY(crew.value("PreInvocation").toArray().size() == 1);
+        const QString cmd = crew.value("SessionStart").toArray().at(0).toObject().value("command").toString();
+        QVERIFY(cmd.contains("--hook-agy"));
+
+        // Running the installed hook command outside Crew prints valid empty JSON.
+        QProcess sh;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.remove("CREW_HOOK");
+        sh.setProcessEnvironment(env);
+        sh.start("/bin/sh", {"-c", cmd});
+        QVERIFY(sh.waitForFinished(5000));
+        QCOMPARE(sh.exitCode(), 0);
+        QCOMPARE(QString::fromUtf8(sh.readAllStandardOutput()).trimmed(), QString("{}"));
+
+        // Malformed hooks.json is left untouched.
+        QVERIFY(write(hooksPath, "{not valid json"));
+        crewd::config::installAgyHook(local8(fakeHome.path()));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("{not valid json"));
+    }
+
+    void claudeHookUpdatesConversationOnSessionChange() {
+        QTemporaryDir state, work;
+        const QString sock = state.path() + "/crewd.sock";
+        const std::string folder = local8(state.path()), socket = local8(sock);
+        {
+            crewd::Daemon daemon(folder, socket, {{"claude", {"/bin/sh", "-c", "sleep 30"}}});
+            QVERIFY(daemon.listen());
+            crewd::Terminal *terminal = daemon.create("claude", local8(work.path()), {}, false);
+            terminal->attach(10, 40);
+            QTRY_VERIFY(terminal->running());
+
+            QProcess process;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("CREW_SESSION", QString::fromStdString(terminal->id()));
+            env.insert("CREW_SOCKET", sock);
+            process.setProcessEnvironment(env);
+            process.start(CREWD_PROGRAM, {"--hook", "working"});
+            process.write(R"({"hook_event_name":"UserPromptSubmit","session_id":"claude-switched-uuid"})");
+            process.closeWriteChannel();
+            QVERIFY(process.waitForFinished(5000));
+            QCOMPARE(process.exitCode(), 0);
+
+            QTRY_COMPARE(terminal->conversation(), std::string("claude-switched-uuid"));
+            terminal->stop();
+        }
+        crewd::Daemon reloaded(folder, socket);
+        QCOMPARE(reloaded.terminal(0)->conversation(), std::string("claude-switched-uuid"));
+        const QString script = QString::fromStdString(reloaded.commandFor(reloaded.terminal(0)).back());
+        QVERIFY(script.contains("id='claude-switched-uuid'"));
+    }
+
     void completionsListFolders() {
         QTemporaryDir dir;
         QVERIFY(QDir(dir.path()).mkpath("project-one"));

@@ -373,14 +373,88 @@ int hook(const std::string &state, const std::string &kind) {
     const auto &name = event["tool_name"].toString();
     const auto tool = event["hook_event_name"].toString() == "PostToolUse"
         ? (name.size() <= 64 ? name : "other") : std::string();
-    std::string out = frame(Value::map({{"t", "hook"}, {"id", id}, {"state", state}, {"kind", kind},
-                                        {"msg", summary}, {"tool", tool}}));
+    const std::string sessionId = trimmed(event["session_id"].toString());
+    Value msg = Value::map({{"t", "hook"}, {"id", id}, {"state", state}, {"kind", kind},
+                            {"msg", summary}, {"tool", tool}});
+    if (!sessionId.empty() && sessionId.size() <= 128 && sessionId.find('/') == std::string::npos
+        && sessionId.find('\\') == std::string::npos && sessionId != "." && sessionId != "..")
+        msg.insert("conversation", sessionId);
+    std::string out = frame(msg);
     for (int64_t until = nowMs() + 1000; !out.empty() && nowMs() < until;) {
         if (!drain(sock, out, true) || (!out.empty() && !waitFor(sock, POLLOUT, int(until - nowMs()))))
             break;
     }
     ::close(sock);
     return 0;
+}
+
+// `crewd --hook-agy`: an Antigravity (`agy`) SessionStart / PreInvocation hook
+// reporting the active conversationId so crewd can resume it across restarts.
+// Always prints `{}\n` and exits 0 so it never disrupts agy.
+int hookAgy() {
+    const auto finish = [] {
+        std::printf("{}\n");
+        std::fflush(stdout);
+        return 0;
+    };
+    const std::string id = env("CREW_SESSION"), path = env("CREW_SOCKET");
+    if (id.empty() || path.empty() || path.size() >= sizeof(sockaddr_un{}.sun_path))
+        return finish();
+
+    ::alarm(2);
+    std::string payload;
+    bool oversized = false;
+    setNonblocking(0);
+    for (int64_t until = nowMs() + 1000; nowMs() < until;) {
+        if (!waitFor(0, POLLIN, int(until - nowMs())))
+            break;
+        char chunk[65536];
+        const ssize_t n = ::read(0, chunk, sizeof chunk);
+        if (n > 0 && !oversized) {
+            oversized = payload.size() + size_t(n) > 65536;
+            if (!oversized)
+                payload.append(chunk, size_t(n));
+        }
+        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+            break;
+    }
+    if (oversized || payload.empty())
+        return finish();
+
+    bool ok = false;
+    const Value event = Value::fromJson(payload, &ok);
+    if (!ok || !event.isMap())
+        return finish();
+    if (event["hookEventName"].toString() == "PreInvocation" && event["invocationNum"].toInt() > 0)
+        return finish();
+    const std::string conv = trimmed(event["conversationId"].toString());
+    if (conv.empty() || conv.size() > 128 || conv.find('/') != std::string::npos || conv.find('\\') != std::string::npos
+        || conv == "." || conv == "..")
+        return finish();
+
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    const int sock = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0)
+        return finish();
+#ifdef SO_NOSIGPIPE
+    const int on = 1;
+    ::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    setNonblocking(sock);
+    if (::connect(sock, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0
+        && !((errno == EINPROGRESS || errno == EAGAIN) && waitFor(sock, POLLOUT, 1000))) {
+        ::close(sock);
+        return finish();
+    }
+    std::string out = frame(Value::map({{"t", "conversation"}, {"id", id}, {"conversation", conv}}));
+    for (int64_t until = nowMs() + 1000; !out.empty() && nowMs() < until;) {
+        if (!drain(sock, out, true) || (!out.empty() && !waitFor(sock, POLLOUT, int(until - nowMs()))))
+            break;
+    }
+    ::close(sock);
+    return finish();
 }
 
 // One local CBOR request, without starting a daemon or attaching a viewer.
@@ -919,8 +993,10 @@ int runEventsCli(const std::string &socketPath, const std::vector<std::string> &
 }
 
 int serve(const std::string &path, const std::string &state, const std::string &self) {
-    if (env("CREW_SCOPE") != "0")
+    if (env("CREW_SCOPE") != "0") {
         config::installAgentSkill(homePath());
+        config::installAgyHook(homePath());
+    }
     // $CREW_PROGRAM_CLAUDE, _AGY or _CODEX, when set, is a shell script run
     // in place of that agent: the tests use it, and it helps when debugging.
     std::map<std::string, Strings> programs;
@@ -989,6 +1065,8 @@ int main(int argc, char *argv[]) {
     // Before anything else: it has to be quick.
     if (argc >= 3 && std::string(argv[1]) == "--hook")
         return hook(argv[2], argc >= 4 ? argv[3] : "");
+    if (argc >= 2 && std::string(argv[1]) == "--hook-agy")
+        return hookAgy();
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
     bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false;

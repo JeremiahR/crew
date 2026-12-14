@@ -74,6 +74,9 @@ public:
     // the agent's folder after the agent did, and that no other agent has.
     // It runs every couple of seconds while a Codex agent has none yet.
     void findCodexConversations();
+    // Fallback for Antigravity (`agy`) when hooks aren't active: scans
+    // history.jsonl for a new conversation in the agent's folder.
+    void findAgyConversations();
 
     // Paths as the user writes them: ~ for home, this computer's home.
     std::string displayPath(const std::string &path) const;
@@ -156,8 +159,11 @@ private:
     void save();
     void saveLater();
     void remember(const std::string &directory);
+    void recordConversation(Terminal *terminal, const std::string &conversation);
     Strings codexSessionFolders() const;
     bool codexConversationExists(const std::string &id) const;
+    std::string agyDataDir() const;
+    bool agyConversationExists(const std::string &id) const;
 
     std::string m_stateDirectory;
     std::string m_stateFile;
@@ -192,6 +198,10 @@ private:
     std::map<Terminal *, int64_t> m_codexStarted;
     Timer m_codexWatch;
     mutable Strings m_codexFolders;
+    std::map<Terminal *, int64_t> m_agyStarted;
+    Timer m_agyWatch;
+    int64_t m_agyHistoryMtime = -1;
+    int64_t m_agyHistorySize = -1;
     // For what the loop calls later, to tell whether crewd is still here.
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

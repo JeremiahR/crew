@@ -514,4 +514,46 @@ void installAgentSkill(const std::string &homeDir) {
         ::chmod(skillPath.c_str(), 0644);
 }
 
+void installAgyHook(const std::string &homeDir) {
+    if (homeDir.empty())
+        return;
+    const std::string geminiDir = homeDir + "/.gemini";
+    if (!isDirectory(geminiDir) && findExecutable("agy").empty())
+        return;
+    const std::string hooksPath = geminiDir + "/config/hooks.json";
+    struct stat st{};
+    const bool hadFile = ::lstat(hooksPath.c_str(), &st) == 0;
+    if (hadFile && S_ISLNK(st.st_mode))
+        return; // Respect user-managed symlink.
+
+    Value root = Value::map();
+    if (hadFile) {
+        std::string current;
+        if (!crewd::readFile(hooksPath, &current))
+            return;
+        if (!trimmed(current).empty()) {
+            bool ok = false;
+            Value parsed = Value::fromJson(current, &ok);
+            if (!ok || !parsed.isMap())
+                return; // Never clobber malformed user config.
+            root = std::move(parsed);
+        }
+    }
+
+    const std::string cmd =
+        "if [ -n \"${CREW_HOOK:-}\" ] && [ -x \"${CREW_HOOK:-}\" ]; then \"$CREW_HOOK\" --hook-agy; else printf '{}\\n'; fi";
+    const auto handler = [&] {
+        return Value::array({Value::map({{"type", "command"}, {"command", cmd}, {"timeout", int64_t(5)}})});
+    };
+    const Value desiredCrew = Value::map({{"SessionStart", handler()}, {"PreInvocation", handler()}});
+    if (root.contains("crew") && root["crew"].toCompactJson() == desiredCrew.toCompactJson())
+        return;
+
+    root.insert("crew", desiredCrew);
+    if (!makePath(parentPath(hooksPath)))
+        return;
+    if (writeFileAtomically(hooksPath, root.toJson() + "\n"))
+        ::chmod(hooksPath.c_str(), hadFile ? (st.st_mode & 0777) : 0644);
+}
+
 } // namespace crewd::config
