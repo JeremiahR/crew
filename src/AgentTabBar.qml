@@ -312,8 +312,9 @@ Rectangle {
 
                     // Active tab card connecting seamlessly down into TopBar;
                     // inactive tabs are quiet pills on hover.
-                    Rectangle {
+                    Item {
                         id: tabBg
+                        readonly property int cornerRadius: Math.min(6, theme.radius)
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.top: parent.top
@@ -322,28 +323,23 @@ Rectangle {
                         anchors.rightMargin: 2
                         anchors.topMargin: 5
                         anchors.bottomMargin: tab.chosen || tab.dragged ? 0 : 5
-                        topLeftRadius: Math.min(6, theme.radius)
-                        topRightRadius: Math.min(6, theme.radius)
-                        bottomLeftRadius: tab.chosen || tab.dragged ? 0 : Math.min(6, theme.radius)
-                        bottomRightRadius: tab.chosen || tab.dragged ? 0 : Math.min(6, theme.radius)
-                        color: tab.chosen || tab.dragged ? win.bg
-                             : tabHover.hovered && tabBar.dragFrom < 0 ? win.raised
-                             : "transparent"
-                        border.width: tab.chosen || tab.dragged ? 1 : 0
-                        border.color: win.line
+                        clip: true
 
-                        // Mask the bottom 1px border of the active tab so it
-                        // joins TopBar cleanly, and add a crisp top accent bar.
                         Rectangle {
-                            visible: tab.chosen || tab.dragged
                             anchors.left: parent.left
                             anchors.right: parent.right
+                            anchors.top: parent.top
                             anchors.bottom: parent.bottom
-                            anchors.leftMargin: 1
-                            anchors.rightMargin: 1
-                            height: 2
-                            color: win.bg
+                            anchors.bottomMargin: tab.chosen || tab.dragged ? -(tabBg.cornerRadius + 1) : 0
+                            radius: tabBg.cornerRadius
+                            color: tab.chosen || tab.dragged ? win.bg
+                                 : tabHover.hovered && tabBar.dragFrom < 0 ? win.raised
+                                 : "transparent"
+                            border.width: tab.chosen || tab.dragged ? 1 : 0
+                            border.color: win.line
                         }
+
+                        // Crisp top accent bar on the active tab.
                         Rectangle {
                             visible: tab.chosen || tab.dragged
                             anchors.left: parent.left
