@@ -43,7 +43,7 @@ fetch_tool() {
     local url="$2"
     local dest="$tools_dir/$name"
     if [ ! -x "$dest" ]; then
-        echo "Downloading $name..."
+        echo "Downloading $name..." >&2
         curl -fsSL -o "${dest}.tmp" "$url"
         chmod +x "${dest}.tmp"
         mv "${dest}.tmp" "$dest"
@@ -104,6 +104,8 @@ ln -sf "$(basename "$linuxdeploy_qt")" "$tools_dir/linuxdeploy-plugin-qt"
     --plugin qt
 
 # Write a clean AppRun that keeps bundled crewd first on PATH and Qt paths self-contained.
+# Remove the symlink linuxdeploy creates first so we don't overwrite usr/bin/crew!
+rm -f "$appdir/AppRun"
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
