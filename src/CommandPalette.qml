@@ -196,7 +196,7 @@ Rectangle {
         ]
         for (const computer of backend.hosts) {
             actions.push({
-                title: qsTr("Open Codex Supervisor on %1").arg(computer.displayName),
+                title: qsTr("Open Codex Supervisor on %1").arg(computer.name),
                 words: "persistent supervisor codex crew " + computer.name,
                 enabled: computer.connected,
                 run: () => win.offerCodexSupervisor(computer)

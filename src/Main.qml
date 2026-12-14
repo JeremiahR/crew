@@ -196,7 +196,7 @@ ApplicationWindow {
 
     function offerCodexSupervisor(computer) {
         codexDialog.hostKey = computer.key
-        codexDialog.show("open", qsTr("Codex Supervisor on %1").arg(computer.displayName),
+        codexDialog.show("open", qsTr("Codex Supervisor on %1").arg(computer.name),
             qsTr("Use the Codex CLI and account on this computer. This session can inspect agent activity and terminal text across connected computers. That context can go to Codex. Crew asks you before forwarding instructions or answers. Only use a computer you trust."))
     }
 

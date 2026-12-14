@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+umask 077
+bin="$HOME/.local/share/crew/previews/codex-supervisor/bin"
+export XDG_CONFIG_HOME="$HOME/.local/state/crew-supervisor-preview"
+export CREW_STATE="$XDG_CONFIG_HOME/crew" CREW_SCOPE=0
+export CREW_PREVIEW_LIVE_SOCKET="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/crew}/crewd.sock"
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then export CREW_PREVIEW_LIVE_SOCKET="/tmp/crew-$(id -u)/crewd.sock"; fi
+export CREW_SOCKET="$CREW_STATE/crewd.sock"
+unset CREW_SESSION CREW_HOOK CREW_CONFIG CREW_CONFIG_DIR CREW_SUPERVISOR_KEY
+mkdir -p "$CREW_STATE"
+exec "$bin/crew" "$@"
