@@ -4193,6 +4193,38 @@ JSON
         view.paste();
         QTRY_VERIFY(screen(localSession).contains("plain-cell-text"));
 
+#ifndef Q_OS_MACOS
+        // Ctrl+V (also sent by Omarchy Super+V) pastes plain text instead of sending raw ^V.
+        localSession->writeRaw("\r");
+        cb->setText("ctrl-v-pasted-text");
+        QKeyEvent ctrlV(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
+        QCoreApplication::sendEvent(&view, &ctrlV);
+        QVERIFY(ctrlV.isAccepted());
+        QTRY_VERIFY(screen(localSession).contains("ctrl-v-pasted-text"));
+
+        // Ctrl+V also pastes clipboard images when there is no plain text.
+        localSession->writeRaw("\r");
+        cb->setImage(img);
+        QKeyEvent ctrlVImg(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
+        QCoreApplication::sendEvent(&view, &ctrlVImg);
+        QVERIFY(ctrlVImg.isAccepted());
+        QString ctrlVImgPath;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QString s = screen(localSession);
+            auto it = pathRe.globalMatch(s);
+            while (it.hasNext()) {
+                const QString candidate = it.next().captured(1);
+                if (candidate != localPath) {
+                    ctrlVImgPath = candidate;
+                    return true;
+                }
+            }
+            return false;
+        }()), 5000);
+        QVERIFY(QFileInfo::exists(ctrlVImgPath));
+        QFile::remove(ctrlVImgPath);
+#endif
+
         // 2. Remote session with new crewd (supports pasteImage over CBOR):
         //    crewd writes the PNG on the remote computer and pastes its path.
         QTemporaryDir far;

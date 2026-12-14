@@ -125,6 +125,7 @@ private:
     bool selected(int line, int col) const;
     QColor colorOf(const VTermColor &color, bool foreground) const;
     void clearSelection();
+    bool pasteClipboard(bool imagesOnly = false);
     bool pasteMimeData(const class QMimeData *mime, bool imagesOnly = false);
     void pasteLocalPath(const QString &path);
     qreal maxScrollPixels() const;

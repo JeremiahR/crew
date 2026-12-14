@@ -947,15 +947,24 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
         }
     }
 
-    // Ctrl+V with an image on the clipboard (and no plain text) pastes the
-    // screenshot directly — matching Claude Code, Antigravity, and Codex while
-    // also working on remote SSH hosts that have no local clipboard.
+    // Ctrl+V in the terminal pastes from the clipboard (copied image files,
+    // plain text, or screenshots). On Linux/Omarchy, Super+V sends Ctrl+V to
+    // Crew; handling text here prevents raw ^V from reaching agents (which
+    // treat ^V as image-only paste and report "No image found"). On macOS,
+    // Cmd+V is universal paste (via Main.qml Shortcut) and physical Ctrl+V
+    // stays image-only so raw ^V still works for text.
     if (mods == controlKey && event->key() == Qt::Key_V) {
+#ifdef Q_OS_MACOS
         const QClipboard *cb = QGuiApplication::clipboard();
-        if (cb && cb->text().isEmpty() && pasteMimeData(cb->mimeData(), true)) {
+        if (cb && cb->text().isEmpty() && pasteClipboard(true)) {
             event->accept();
             return;
         }
+#else
+        pasteClipboard(false);
+        event->accept();
+        return;
+#endif
     }
 
     VTermKey key = VTERM_KEY_NONE;
@@ -1353,7 +1362,11 @@ bool TerminalView::pasteMimeData(const QMimeData *mime, bool imagesOnly) {
     }
 
     if (!imagesOnly) {
-        const QString text = mime->text();
+        QString text = mime->text();
+        if (text.isEmpty()) {
+            if (const QClipboard *cb = QGuiApplication::clipboard(); cb && mime == cb->mimeData())
+                text = cb->text();
+        }
         if (!text.isEmpty()) {
             m_session->paste(text);
             clearSelection();
@@ -1390,9 +1403,28 @@ bool TerminalView::pasteMimeData(const QMimeData *mime, bool imagesOnly) {
     return false;
 }
 
+bool TerminalView::pasteClipboard(bool imagesOnly) {
+    if (!m_session || !m_session->running())
+        return false;
+    const QClipboard *cb = QGuiApplication::clipboard();
+    if (!cb)
+        return false;
+    if (const QMimeData *mime = cb->mimeData(); mime && pasteMimeData(mime, imagesOnly))
+        return true;
+    if (!imagesOnly) {
+        const QString text = cb->text();
+        if (!text.isEmpty()) {
+            m_session->paste(text);
+            clearSelection();
+            scrollToBottom();
+            return true;
+        }
+    }
+    return false;
+}
+
 void TerminalView::paste() {
-    if (const QClipboard *cb = QGuiApplication::clipboard())
-        pasteMimeData(cb->mimeData(), false);
+    pasteClipboard(false);
 }
 
 void TerminalView::dragEnterEvent(QDragEnterEvent *event) {
