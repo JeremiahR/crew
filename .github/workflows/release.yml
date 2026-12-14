@@ -216,6 +216,7 @@ jobs:
       - name: Generate manifest and publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           CHANNEL: ${{ needs.meta.outputs.channel }}
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
@@ -298,6 +299,6 @@ jobs:
               gh release upload "$TAG" "${binaries[@]}" --clobber
               gh release upload "$TAG" "$manifest" --clobber
             else
-              gh release create "$TAG" "${binaries[@]}" "$manifest" --title "$title" --notes "$(printf '%b' "$body")" --latest --generate-notes
+              gh release create "$TAG" "${binaries[@]}" "$manifest" --title "$title" --notes "$(printf '%b' "$body")" --latest --generate-notes --target "${GITHUB_SHA}"
             fi
           fi
