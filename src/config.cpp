@@ -223,6 +223,13 @@ qreal ConfigStore::scrollSpeed() const {
                   5.0);
 }
 
+QString ConfigStore::tabs() const {
+    const std::string raw =
+        m_desktop.value(QStringLiteral("display")).toObject().value(QStringLiteral("tabs")).toString().toStdString();
+    const std::string canonical = crewd::config::canonicalTabs(raw);
+    return canonical.empty() ? QStringLiteral("vertical") : QString::fromStdString(canonical);
+}
+
 QString ConfigStore::voiceName() const {
     const std::string raw =
         m_desktop.value(QStringLiteral("voice")).toObject().value(QStringLiteral("voice")).toString().toStdString();
@@ -248,6 +255,10 @@ void ConfigStore::setFontSize(int size) {
 void ConfigStore::setScrollSpeed(qreal speed) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("display.scrollSpeed"),
                   qBound(0.25, speed, 5.0));
+}
+
+void ConfigStore::setTabs(const QString &tabs) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("display.tabs"), tabs);
 }
 
 void ConfigStore::setVoiceName(const QString &voice) {

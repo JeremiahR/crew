@@ -766,8 +766,31 @@ Rectangle {
                         visible: settings.activeTab === "display"
                         spacing: 0
 
+                        FieldLabel { Layout.topMargin: 0; text: qsTr("Tabs") }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            FlatButton {
+                                objectName: "tabsVertical"
+                                label: qsTr("Vertical sidebar")
+                                checked: backend.tabLayout !== "horizontal"
+                                onClicked: backend.tabLayout = "vertical"
+                            }
+                            FlatButton {
+                                objectName: "tabsHorizontal"
+                                label: qsTr("Horizontal bar")
+                                checked: backend.tabLayout === "horizontal"
+                                onClicked: backend.tabLayout = "horizontal"
+                            }
+                        }
+                        Hint {
+                            text: qsTr("Put agents in a sidebar on the left, or in a tab bar across the top.")
+                        }
+
+                        SectionRule {}
+
                         RowLayout {
-                            Layout.topMargin: 4
+                            Layout.topMargin: 18
                             spacing: 6
                             Text {
                                 Layout.preferredWidth: 150

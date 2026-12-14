@@ -20,6 +20,8 @@ Rectangle {
 
         FlatButton {
             id: menuButton
+            objectName: "sidebarToggleButton"
+            visible: !win.horizontalTabs
             implicitWidth: 34
             label: "☰"
             checked: !win.showSidebar

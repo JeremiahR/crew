@@ -22,6 +22,10 @@ namespace {
 
 bool knownAgent(const QString &agent) { return agent == "claude" || agent == "agy" || agent == "codex"; }
 
+QString sessionOrderKey(const Session *session) {
+    return session->hostKey() + QLatin1Char('/') + session->id();
+}
+
 // crewd beside the window when it's run from where it was built or
 // installed, else whichever is on the PATH.
 QString crewdProgram() {
@@ -64,6 +68,7 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     m_config->attachSync(m_sync);
     m_fontSize = m_config->fontSize();
     m_scrollSpeed = m_config->scrollSpeed();
+    m_tabLayout = m_config->tabs();
     connect(m_config, &ConfigStore::desktopChanged, this, [this] {
         const int next = m_config->fontSize();
         if (next != m_fontSize) {
@@ -74,6 +79,12 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
         if (!qFuzzyCompare(nextSpeed, m_scrollSpeed)) {
             m_scrollSpeed = nextSpeed;
             emit scrollSpeedChanged();
+        }
+        const QString nextTabs = m_config->tabs();
+        if (nextTabs != m_tabLayout) {
+            m_tabLayout = nextTabs;
+            emit tabLayoutChanged();
+            rebuild();
         }
     });
     connect(m_sync, &SyncClient::directoryChanged, this, &Backend::reconcileDirectory);
@@ -318,9 +329,44 @@ QList<QObject *> Backend::sessions() const {
 }
 
 void Backend::rebuild() {
-    QList<Session *> sessions;
+    QList<Session *> grouped;
     for (Host *host : std::as_const(m_hosts))
-        sessions << host->sessions();
+        grouped << host->sessions();
+
+    QList<Session *> sessions = grouped;
+    if (m_tabLayout == QLatin1String("horizontal") && !m_tabOrder.isEmpty()) {
+        QHash<QString, Session *> byKey;
+        for (Session *s : std::as_const(grouped))
+            byKey.insert(sessionOrderKey(s), s);
+        sessions.clear();
+        QStringList nextOrder;
+        QSet<QString> placed;
+        for (const QString &k : std::as_const(m_tabOrder)) {
+            if (placed.contains(k))
+                continue;
+            if (Session *s = byKey.take(k)) {
+                sessions << s;
+                nextOrder << k;
+                placed.insert(k);
+            } else {
+                const QString hostKey = k.section(QLatin1Char('/'), 0, 0);
+                if (Host *h = hostByKey(hostKey); h && !h->connected()) {
+                    nextOrder << k;
+                    placed.insert(k);
+                }
+            }
+        }
+        for (Session *s : std::as_const(grouped)) {
+            const QString k = sessionOrderKey(s);
+            if (!placed.contains(k)) {
+                sessions << s;
+                nextOrder << k;
+                placed.insert(k);
+            }
+        }
+        m_tabOrder = nextOrder;
+    }
+
     const int was = m_current;
     m_sessions = sessions;
     m_saveLater.start();
@@ -395,6 +441,19 @@ void Backend::setScrollSpeed(qreal speed) {
     if (m_config)
         m_config->setScrollSpeed(speed);
     emit scrollSpeedChanged();
+}
+
+void Backend::setTabLayout(const QString &layout) {
+    const QString normalized = layout.trimmed().compare(QLatin1String("horizontal"), Qt::CaseInsensitive) == 0
+        ? QStringLiteral("horizontal")
+        : QStringLiteral("vertical");
+    if (normalized == m_tabLayout)
+        return;
+    m_tabLayout = normalized;
+    if (m_config)
+        m_config->setTabs(normalized);
+    emit tabLayoutChanged();
+    rebuild();
 }
 
 void Backend::create(const QString &hostKey, const QString &agent, const QString &directory, const QString &name,
@@ -491,7 +550,45 @@ void Backend::move(int from, int to) {
     Session *session = m_sessions.value(from);
     if (!session || !session->host() || to < 0 || to >= m_sessions.size() || from == to)
         return;
-    // As far as the first or last of its own computer's agents.
+    if (m_tabLayout == QLatin1String("horizontal")) {
+        // Horizontal tab bar allows placing any tab anywhere, including across
+        // computers, and updates immediately without waiting on a crewd roundtrip.
+        m_sessions.move(from, to);
+        QStringList nextOrder;
+        QSet<QString> liveKeys;
+        for (Session *s : std::as_const(m_sessions)) {
+            const QString k = sessionOrderKey(s);
+            nextOrder << k;
+            liveKeys.insert(k);
+        }
+        for (const QString &k : std::as_const(m_tabOrder)) {
+            if (liveKeys.contains(k))
+                continue;
+            const QString hostKey = k.section(QLatin1Char('/'), 0, 0);
+            if (Host *h = hostByKey(hostKey); h && !h->connected())
+                nextOrder << k;
+        }
+        m_tabOrder = nextOrder;
+        if (m_shown)
+            m_current = int(m_sessions.indexOf(m_shown.data()));
+        emit sessionsChanged();
+        emit currentChanged();
+        m_saveLater.start();
+
+        // Keep per-host order in crewd aligned with the relative order here.
+        int local = 0;
+        for (Session *s : std::as_const(m_sessions)) {
+            if (s == session)
+                break;
+            if (s->host() == session->host())
+                ++local;
+        }
+        const QList<Session *> own = session->host()->sessions();
+        if (own.value(local) != session)
+            session->host()->send({{"t", "move"}, {"id", session->id()}, {"to", local}});
+        return;
+    }
+    // Vertical sidebar: as far as the first or last of its own computer's agents.
     const QList<Session *> own = session->host()->sessions();
     const int first = int(m_sessions.indexOf(own.first()));
     const int local = qBound(0, to - first, int(own.size()) - 1);
@@ -888,6 +985,10 @@ void Backend::load() {
     const QJsonObject current = state.value("current").toObject();
     m_pendingHost = current.value("host").toString();
     m_pendingId = current.value("id").toString();
+    m_tabOrder.clear();
+    for (const QJsonValue &val : state.value("tabOrder").toArray())
+        if (const QString k = val.toString(); !k.isEmpty())
+            m_tabOrder << k;
 }
 
 void Backend::save() {
@@ -919,6 +1020,8 @@ void Backend::save() {
     }
     QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
                       {"hosts", remotes}, {"seen", seen}};
+    if (!m_tabOrder.isEmpty())
+        state.insert("tabOrder", QJsonArray::fromStringList(m_tabOrder));
     if (Session *shown = m_sessions.value(m_current); shown && shown->host())
         state.insert("current", QJsonObject{{"host", shown->host()->key()}, {"id", shown->id()}});
     QDir().mkpath(QFileInfo(m_stateFile).path());

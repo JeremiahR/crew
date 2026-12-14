@@ -3528,6 +3528,234 @@ JSON
         QCOMPARE(view.scrollOffset(), 0);
         QCOMPARE(view.scrollPosition(), 1.0);
     }
+
+    void horizontalTabMode() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+        Theme theme(dir.path());
+        Rig rig({{"claude", {"/bin/sh", "-c", "cat"}}, {"codex", {"/bin/sh", "-c", "cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+
+        // Default config uses vertical sidebar; display.tabs validates properly.
+        QCOMPARE(backend.tabLayout(), QString("vertical"));
+        QCOMPARE(backend.config()->tabs(), QString("vertical"));
+        const QJsonObject bad = backend.config()->handleRequest("set", "desktop", "display.tabs", "diagonal");
+        QVERIFY(!bad.value("ok").toBool());
+        const QJsonObject badIos = backend.config()->handleRequest("set", "ios", "display.tabs", "horizontal");
+        QVERIFY(!badIos.value("ok").toBool());
+
+        // Start two agents so tabs are populated.
+        backend.create("local", "claude", dir.path(), "alpha");
+        QTRY_COMPARE(backend.sessions().size(), 1);
+        backend.create("local", "codex", dir.path(), "beta");
+        QTRY_COMPARE(backend.sessions().size(), 2);
+
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.keyFile = dir.path() + "/gemini.env";
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        auto *tabBar = item(window->contentItem(), "tabBar");
+        auto *sessionList = item(window->contentItem(), "sessionList");
+        auto *sidebarToggle = item(window->contentItem(), "sidebarToggleButton");
+        QVERIFY(tabBar && sessionList && sidebarToggle);
+
+        // Vertical mode by default: sidebar shown, tab bar hidden.
+        QVERIFY(!tabBar->isVisible());
+        QVERIFY(sessionList->isVisible());
+        QVERIFY(sidebarToggle->isVisible());
+
+        // Open Settings → Display tab: Tabs setting sits above Terminal text size.
+        QMetaObject::invokeMethod(window, "openSettings");
+        auto *settings = item(window->contentItem(), "settings");
+        QTRY_VERIFY(settings->isVisible());
+        auto *displayTabBtn = item(window->contentItem(), "settingsTab:display");
+        QVERIFY(displayTabBtn);
+        QMetaObject::invokeMethod(settings, "selectTab", Q_ARG(QVariant, QString("display")));
+        auto *tabsVertical = item(window->contentItem(), "tabsVertical");
+        auto *tabsHorizontal = item(window->contentItem(), "tabsHorizontal");
+        auto *fontSizeText = item(window->contentItem(), "fontSize");
+        QVERIFY(tabsVertical && tabsHorizontal && fontSizeText);
+        QTRY_VERIFY(tabsHorizontal->isVisible());
+        QVERIFY(tabsHorizontal->mapToScene(QPointF(0, 0)).y() < fontSizeText->mapToScene(QPointF(0, 0)).y());
+        QVERIFY(tabsVertical->property("checked").toBool());
+        QVERIFY(!tabsHorizontal->property("checked").toBool());
+
+        // Switch to horizontal bar: takes effect at once and persists to config.json.
+        QMetaObject::invokeMethod(tabsHorizontal, "clicked");
+        QCOMPARE(backend.tabLayout(), QString("horizontal"));
+        QCOMPARE(backend.config()->tabs(), QString("horizontal"));
+        QVERIFY(tabsHorizontal->property("checked").toBool());
+        QVERIFY(!tabsVertical->property("checked").toBool());
+        QTRY_VERIFY(tabBar->isVisible());
+        QVERIFY(!sessionList->isVisible());
+        QVERIFY(!sidebarToggle->isVisible());
+
+        // Dismiss Settings and interact with horizontal tabs.
+        QMetaObject::invokeMethod(window, "dismiss");
+        QTRY_VERIFY(!settings->isVisible());
+
+        QTRY_VERIFY(item(window->contentItem(), "tab:0") != nullptr
+                    && item(window->contentItem(), "tab:1") != nullptr);
+        auto *tab0 = item(window->contentItem(), "tab:0");
+        auto *tab1 = item(window->contentItem(), "tab:1");
+        QTRY_VERIFY(tab0->isVisible() && tab1->isVisible());
+
+        // Ctrl+9 jumps to the last tab when there are fewer than nine tabs.
+        QTest::keyClick(window, Qt::Key_9, Qt::ControlModifier);
+        QTRY_COMPARE(backend.current(), 1);
+
+        // Dragging tab 1 smoothly to the left of tab 0 reorders them immediately
+        // without snap-back, and dragging tab 0 back past tab 1 restores order.
+        auto dragTab = [&](int from, int to) {
+            auto *src = item(window->contentItem(), QString("tab:%1").arg(from));
+            auto *dst = item(window->contentItem(), QString("tab:%1").arg(to));
+            QVERIFY(src && dst);
+            const QPoint start = src->mapToScene(QPointF(src->width() / 2, src->height() / 2)).toPoint();
+            const QPoint end = dst->mapToScene(QPointF(dst->width() / 2, dst->height() / 2)).toPoint();
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+            for (int step = 1; step <= 4; ++step) {
+                const QPoint p = start + (end - start) * step / 4;
+                QTest::mouseMove(window, p);
+                QCoreApplication::processEvents();
+            }
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, end);
+            QCoreApplication::processEvents();
+        };
+        QCOMPARE(backend.session(0)->name(), QString("alpha"));
+        QCOMPARE(backend.session(1)->name(), QString("beta"));
+        dragTab(1, 0);
+        QCOMPARE(backend.session(0)->name(), QString("beta"));
+        QCOMPARE(backend.session(1)->name(), QString("alpha"));
+        QCOMPARE(backend.current(), 0);
+        dragTab(0, 1);
+        QCOMPARE(backend.session(0)->name(), QString("alpha"));
+        QCOMPARE(backend.session(1)->name(), QString("beta"));
+
+        // F2 renames the active tab inline.
+        backend.setCurrent(0);
+        QCOMPARE(backend.current(), 0);
+        QTest::keyClick(window, Qt::Key_F2);
+        QTRY_VERIFY(item(window->contentItem(), "tabRenameField") != nullptr);
+        auto *renameField = item(window->contentItem(), "tabRenameField");
+        QTRY_VERIFY(renameField->isVisible() && renameField->hasActiveFocus());
+        renameField->setProperty("text", "renamed-alpha");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.session(0)->name(), QString("renamed-alpha"));
+
+        // Switch back to vertical mode via Settings.
+        QMetaObject::invokeMethod(window, "openSettings");
+        QTRY_VERIFY(settings->isVisible());
+        QMetaObject::invokeMethod(settings, "selectTab", Q_ARG(QVariant, QString("display")));
+        QMetaObject::invokeMethod(tabsVertical, "clicked");
+        QCOMPARE(backend.tabLayout(), QString("vertical"));
+        QTRY_VERIFY(!tabBar->isVisible());
+        QVERIFY(sessionList->isVisible());
+        QVERIFY(sidebarToggle->isVisible());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void horizontalTabOrderAcrossComputers() {
+        // Two computers (local + far): horizontal mode allows dragging any tab
+        // to any slot across computers, persists tabOrder in window.json, and
+        // re-groups cleanly if switched back to vertical mode.
+        QTemporaryDir far;
+        EmbeddedCrewd remote(far.path(), far.path() + "/crewd.sock",
+                             {{"claude", {"/bin/sh", "-c", "cat"}}});
+        const QString sshScript = far.path() + "/ssh";
+        QVERIFY(write(sshScript,
+                      QString("#!/bin/sh\nexec '%1' --stdio --socket '%2'\n")
+                          .arg(QStringLiteral(CREWD_PROGRAM), remote.socketPath())
+                          .toUtf8()));
+        QFile::setPermissions(sshScript, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const bool hadSsh = qEnvironmentVariableIsSet("CREW_SSH");
+        const QByteArray savedSsh = qgetenv("CREW_SSH");
+        qputenv("CREW_SSH", sshScript.toLocal8Bit());
+        auto restoreSsh = qScopeGuard([&] {
+            if (hadSsh) qputenv("CREW_SSH", savedSsh);
+            else qunsetenv("CREW_SSH");
+        });
+
+        Rig rig({{"claude", {"/bin/sh", "-c", "cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(backend.addHost("far"), QString());
+        Host *farHost = qobject_cast<Host *>(backend.host("far"));
+        QVERIFY(farHost);
+        QTRY_VERIFY(farHost->connected());
+
+        backend.create("local", "claude", rig.dir.path(), "local-a");
+        QTRY_COMPARE(rig.local()->sessionCount(), 1);
+        backend.create("local", "claude", rig.dir.path(), "local-b");
+        QTRY_COMPARE(rig.local()->sessionCount(), 2);
+        backend.create("far", "claude", far.path(), "far-1");
+        QTRY_COMPARE(farHost->sessionCount(), 1);
+        backend.create("far", "claude", far.path(), "far-2");
+        QTRY_COMPARE(farHost->sessionCount(), 2);
+        QTRY_COMPARE(backend.sessions().size(), 4);
+
+        auto names = [&] {
+            QStringList out;
+            for (int i = 0; i < backend.sessions().size(); ++i)
+                out << backend.session(i)->name();
+            return out;
+        };
+
+        // Vertical mode groups by host: local-a, local-b, far-1, far-2.
+        QCOMPARE(names(), QStringList({"local-a", "local-b", "far-1", "far-2"}));
+
+        // Switch to horizontal mode and move far-2 to index 0, and far-1 between local-a and local-b.
+        backend.setTabLayout("horizontal");
+        backend.move(3, 0);
+        QCOMPARE(names(), QStringList({"far-2", "local-a", "local-b", "far-1"}));
+        backend.move(3, 2);
+        QCOMPARE(names(), QStringList({"far-2", "local-a", "far-1", "local-b"}));
+
+        // Switching to vertical re-groups by host (preserving per-host relative order).
+        backend.setTabLayout("vertical");
+        QTRY_COMPARE(names(), QStringList({"local-a", "local-b", "far-2", "far-1"}));
+
+        // Switching back to horizontal restores the exact interleaved order.
+        backend.setTabLayout("horizontal");
+        QCOMPARE(names(), QStringList({"far-2", "local-a", "far-1", "local-b"}));
+
+        // Restart Backend: tabOrder reloads from window.json even as remote reconnects.
+        const QString stateDir = rig.dir.path() + "/window";
+        const QString localSock = rig.socket();
+        rig.backend.reset();
+        Backend reopened(stateDir, localSock);
+        QCOMPARE(reopened.tabLayout(), QString("horizontal"));
+        QTRY_COMPARE(reopened.sessions().size(), 4);
+        QStringList reopenedNames;
+        for (int i = 0; i < reopened.sessions().size(); ++i)
+            reopenedNames << reopened.session(i)->name();
+        QCOMPARE(reopenedNames, QStringList({"far-2", "local-a", "far-1", "local-b"}));
+    }
 };
 
 QTEST_MAIN(CrewTests)

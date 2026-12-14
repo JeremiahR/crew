@@ -25,6 +25,7 @@ crewd --config set ios display.fontSize 16
 crewd --config set ios voice.voice Kore
 crewd --config set ios voice.language da-DK
 crewd --config set desktop display.fontSize 15
+crewd --config set desktop display.tabs horizontal
 crewd --config set desktop voice.bargeIn true
 
 # Show flat-file paths or the full schema with valid values
@@ -47,6 +48,7 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | --- | --- | --- | --- |
 | `desktop` | `display.fontSize` | integer | `9`–`32` (default `14`) |
 | `desktop` | `display.scrollSpeed` | number | `0.25`–`5.0` (default `1.0`) |
+| `desktop` | `display.tabs` | string | `vertical` or `horizontal` (default `vertical`) |
 | `desktop` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `desktop` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
 | `desktop` | `voice.bargeIn` | boolean | `true` or `false` (default `false`) |

@@ -1,0 +1,708 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// Horizontal tab strip across the top (Chrome / Arc / Dia style), used when
+// Settings → Display → Tabs is set to "Horizontal bar".
+Rectangle {
+    id: tabBar
+    objectName: "tabBar"
+    color: win.panel
+    implicitHeight: 42
+
+    // The keyboard is done here and should go back to the terminal.
+    signal finished()
+
+    // The tab whose name is being edited inline, or -1.
+    property int renaming: -1
+    // The tab being dragged horizontally and where it would land, or -1.
+    property int dragFrom: -1
+    property int dragTo: -1
+    property real dragDelta: 0
+    property real dragOriginX: 0
+    property real dragPressContentX: 0
+    property real dragPointerStripX: 0
+
+    readonly property bool grouped: backend.hosts.length > 1
+
+    // Remote computers with no agents that aren't connected yet (still
+    // clickable to open HostPage and retry, install crewd, or remove).
+    readonly property var offlineHosts: {
+        const out = []
+        for (const host of backend.hosts)
+            if (!host.connected && host.sessionCount === 0)
+                out.push(host)
+        return out
+    }
+
+    // How many agents wait for you, for the quiet amber jump pill on the right.
+    readonly property int blockedCount: {
+        let count = 0
+        for (const session of backend.sessions)
+            if (session.phase === "blocked")
+                ++count
+        return count
+    }
+
+    function rename(index) {
+        if (index < 0 || index >= backend.sessions.length)
+            return
+        renaming = index
+        tabList.positionViewAtIndex(index, ListView.Contain)
+    }
+
+    function commitRename(index, name) {
+        backend.rename(index, name)
+        renaming = -1
+        finished()
+    }
+
+    function finishDrag() {
+        const from = dragFrom
+        const to = dragTo
+        dragFrom = -1
+        dragTo = -1
+        dragDelta = 0
+        edgeScroll.step = 0
+        if (from >= 0 && to >= 0 && from !== to)
+            backend.move(from, to)
+        finished()
+    }
+
+    // Jump to the next agent waiting for the user (wrapping around).
+    function focusNextBlocked() {
+        const sessions = backend.sessions
+        const n = sessions.length
+        if (!n)
+            return
+        for (let step = 1; step <= n; ++step) {
+            const idx = (Math.max(0, backend.current) + step) % n
+            if (sessions[idx].phase === "blocked") {
+                win.hostPage = null
+                backend.current = idx
+                finished()
+                return
+            }
+        }
+    }
+
+    function tabTooltip(session) {
+        if (!session)
+            return ""
+        const lines = []
+        const header = grouped && session.host
+            ? session.name + " · " + session.host.name + " (" + session.agentName + ")"
+            : session.name + " (" + session.agentName + ")"
+        lines.push(header)
+        if (!session.reachable)
+            lines.push(win.hostReason(session.host))
+        else if (session.error.length)
+            lines.push(session.error)
+        else if (session.phase === "blocked")
+            lines.push(session.message.length ? session.message
+                : session.kind === "permission" ? qsTr("Needs your permission")
+                : session.kind === "question" ? qsTr("Has a question")
+                : session.kind === "auth" ? qsTr("Needs you to sign in")
+                : qsTr("Waiting for you"))
+        else if (session.title.length)
+            lines.push(session.title)
+        if (session.displayDirectory.length)
+            lines.push(session.displayDirectory)
+        return lines.join("\n")
+    }
+
+    // Bottom hairline separating the tab strip from TopBar; the active tab
+    // covers its slice of this line with win.bg so it merges into the bar.
+    Rectangle {
+        anchors.bottom: parent.bottom
+        width: parent.width
+        height: 1
+        color: win.line
+    }
+
+    Connections {
+        target: backend
+        function onCurrentChanged() {
+            if (backend.current >= 0)
+                tabList.positionViewAtIndex(backend.current, ListView.Contain)
+        }
+        function onSessionsChanged() {
+            if (tabBar.dragFrom >= 0) {
+                tabBar.dragFrom = -1
+                tabBar.dragTo = -1
+                tabBar.dragDelta = 0
+                edgeScroll.step = 0
+            }
+        }
+    }
+
+    RowLayout {
+        anchors.fill: parent
+        anchors.leftMargin: 10
+        anchors.rightMargin: 10
+        spacing: 8
+
+        // Crew mark on the left; clicking opens the command palette.
+        Rectangle {
+            id: brandMark
+            objectName: "tabBarBrand"
+            Layout.preferredWidth: 24
+            Layout.preferredHeight: 24
+            Layout.alignment: Qt.AlignVCenter
+            radius: Math.min(6, theme.radius)
+            color: theme.accent
+            opacity: brandArea.containsMouse ? 0.9 : 1
+
+            Text {
+                anchors.centerIn: parent
+                text: "C"
+                color: theme.accentForeground
+                font.pixelSize: 14
+                font.weight: Font.Bold
+            }
+            MouseArea {
+                id: brandArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: win.openCommandPalette()
+            }
+            ToolTip.visible: brandArea.containsMouse
+            ToolTip.delay: 500
+            ToolTip.text: qsTr("Find an agent, or do anything") + " (" + win.keyLabel(win.paletteKeys) + ")"
+        }
+
+        // Scrollable tabs + offline-host pills + "+" button pinned right next
+        // to the last tab (and clamped to the right edge on overflow).
+        Item {
+            id: stripArea
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            readonly property real trailingWidth: trailingRow.implicitWidth + (backend.sessions.length > 0 ? 4 : 0)
+            readonly property real availableForTabs: Math.max(0, width - trailingWidth)
+            readonly property real tabWidth: backend.sessions.length > 0
+                ? Math.max(130, Math.min(220, availableForTabs / backend.sessions.length))
+                : 0
+
+            // Horizontal mouse-wheel scrolling over the tab bar.
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: (event) => {
+                    if (tabList.contentWidth <= tabList.width)
+                        return
+                    const delta = Math.abs(event.angleDelta.x) > Math.abs(event.angleDelta.y)
+                        ? event.angleDelta.x : event.angleDelta.y
+                    tabList.contentX = Math.max(0, Math.min(tabList.contentWidth - tabList.width,
+                                                            tabList.contentX - delta / 2))
+                }
+            }
+
+            ListView {
+                id: tabList
+                objectName: "tabList"
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: Math.min(stripArea.availableForTabs, backend.sessions.length * stripArea.tabWidth)
+                orientation: ListView.Horizontal
+                clip: true
+                model: backend.sessions
+                boundsBehavior: Flickable.StopAtBounds
+                // Scrolling uses WheelHandler and edge-scroll so Flickable never
+                // steals horizontal tab drags.
+                interactive: false
+                spacing: 0
+
+                function updateDrag(pointerStripX) {
+                    tabBar.dragPointerStripX = pointerStripX
+                    const pointerContentX = pointerStripX + tabList.contentX
+                    const raw = pointerContentX - tabBar.dragPressContentX
+                    const minDelta = -tabBar.dragOriginX
+                    const maxDelta = Math.max(0, tabList.contentWidth - stripArea.tabWidth - tabBar.dragOriginX)
+                    tabBar.dragDelta = Math.max(minDelta, Math.min(maxDelta, raw))
+                    const center = tabBar.dragOriginX + tabBar.dragDelta + stripArea.tabWidth / 2
+                    tabBar.dragTo = Math.max(0, Math.min(backend.sessions.length - 1,
+                                                         Math.floor(center / stripArea.tabWidth)))
+                    const leftInView = tabBar.dragOriginX + tabBar.dragDelta - tabList.contentX
+                    const rightInView = leftInView + stripArea.tabWidth
+                    if (tabList.contentWidth > tabList.width) {
+                        if (leftInView < 20 && tabList.contentX > 0)
+                            edgeScroll.step = -8
+                        else if (rightInView > tabList.width - 20 && tabList.contentX < tabList.contentWidth - tabList.width)
+                            edgeScroll.step = 8
+                        else
+                            edgeScroll.step = 0
+                    } else {
+                        edgeScroll.step = 0
+                    }
+                }
+
+                // Scrolls while a dragged tab is held near the left or right edge.
+                Timer {
+                    id: edgeScroll
+                    property real step: 0
+                    interval: 16
+                    repeat: true
+                    running: tabBar.dragFrom >= 0 && step !== 0
+                    onTriggered: {
+                        const maxX = Math.max(0, tabList.contentWidth - tabList.width)
+                        const nextX = Math.max(0, Math.min(maxX, tabList.contentX + step))
+                        if (nextX !== tabList.contentX) {
+                            tabList.contentX = nextX
+                            tabList.updateDrag(tabBar.dragPointerStripX)
+                        } else {
+                            step = 0
+                        }
+                    }
+                }
+
+                delegate: Item {
+                    id: tab
+                    required property int index
+                    required property var modelData
+                    objectName: "tab:" + index
+
+                    readonly property var session: modelData
+                    readonly property bool chosen: index === backend.current && !win.hostPage
+                    readonly property bool editing: tabBar.renaming === index
+                    readonly property bool dragged: tabBar.dragFrom === index
+                    readonly property string phase: session.phase
+                    readonly property bool waiting: phase === "blocked"
+                    readonly property bool nextIsChosen: index + 1 === backend.current && !win.hostPage
+
+                    readonly property real shift: {
+                        const from = tabBar.dragFrom, to = tabBar.dragTo
+                        if (from < 0 || dragged)
+                            return 0
+                        if (from < index && index <= to)
+                            return -stripArea.tabWidth
+                        if (to <= index && index < from)
+                            return stripArea.tabWidth
+                        return 0
+                    }
+
+                    // A brief vertical nudge when an agent begins waiting.
+                    property real shakeY: 0
+
+                    width: stripArea.tabWidth
+                    height: tabList.height
+                    z: dragged ? 10 : chosen ? 2 : 0
+
+                    transform: Translate {
+                        x: tab.dragged ? tabBar.dragDelta : tab.shift
+                        y: tab.shakeY
+                        Behavior on x {
+                            enabled: tabBar.dragFrom >= 0 && !tab.dragged
+                            NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+                        }
+                    }
+
+                    SequentialAnimation {
+                        id: shake
+                        NumberAnimation { target: tab; property: "shakeY"; to: -3; duration: 50; easing.type: Easing.OutSine }
+                        NumberAnimation { target: tab; property: "shakeY"; to: 2; duration: 75; easing.type: Easing.InOutSine }
+                        NumberAnimation { target: tab; property: "shakeY"; to: -2; duration: 75; easing.type: Easing.InOutSine }
+                        NumberAnimation { target: tab; property: "shakeY"; to: 0; duration: 75; easing.type: Easing.OutSine }
+                    }
+                    Connections {
+                        target: tab.session
+                        function onBlocked() { if (!tab.dragged) shake.restart() }
+                    }
+
+                    // Active tab card connecting seamlessly down into TopBar;
+                    // inactive tabs are quiet pills on hover.
+                    Rectangle {
+                        id: tabBg
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.leftMargin: 2
+                        anchors.rightMargin: 2
+                        anchors.topMargin: 5
+                        anchors.bottomMargin: tab.chosen || tab.dragged ? 0 : 5
+                        topLeftRadius: Math.min(6, theme.radius)
+                        topRightRadius: Math.min(6, theme.radius)
+                        bottomLeftRadius: tab.chosen || tab.dragged ? 0 : Math.min(6, theme.radius)
+                        bottomRightRadius: tab.chosen || tab.dragged ? 0 : Math.min(6, theme.radius)
+                        color: tab.chosen || tab.dragged ? win.bg
+                             : tabHover.hovered && tabBar.dragFrom < 0 ? win.raised
+                             : "transparent"
+                        border.width: tab.chosen || tab.dragged ? 1 : 0
+                        border.color: win.line
+
+                        // Mask the bottom 1px border of the active tab so it
+                        // joins TopBar cleanly, and add a crisp top accent bar.
+                        Rectangle {
+                            visible: tab.chosen || tab.dragged
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.leftMargin: 1
+                            anchors.rightMargin: 1
+                            height: 2
+                            color: win.bg
+                        }
+                        Rectangle {
+                            visible: tab.chosen || tab.dragged
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.leftMargin: 1
+                            anchors.rightMargin: 1
+                            height: 2
+                            radius: 1
+                            color: theme.accent
+                        }
+                    }
+
+                    // Quiet Chrome-style divider between inactive tabs.
+                    Rectangle {
+                        visible: tabBar.dragFrom < 0 && !tab.chosen && !tab.nextIsChosen && !tabHover.hovered
+                                 && tab.index < backend.sessions.length - 1
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 1
+                        height: 16
+                        color: win.line
+                    }
+
+                    // Click to select, drag horizontally to reorder anywhere,
+                    // double-click to rename, middle-click to close, right-click for menu.
+                    MouseArea {
+                        id: tabMouse
+                        anchors.fill: parent
+                        enabled: !tab.editing
+                        hoverEnabled: true
+                        preventStealing: true
+                        acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+                        cursorShape: tab.dragged ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                        property bool pressedLeft: false
+
+                        onPressed: (mouse) => {
+                            if (mouse.button === Qt.LeftButton) {
+                                pressedLeft = true
+                                win.hostPage = null
+                                backend.current = tab.index
+                                const stripX = tab.mapToItem(tabList, mouse.x, 0).x
+                                tabBar.dragPressContentX = stripX + tabList.contentX
+                                tabBar.dragOriginX = tab.x
+                                tabBar.dragPointerStripX = stripX
+                            } else if (mouse.button === Qt.MiddleButton) {
+                                if (tab.session.reachable)
+                                    win.closeAt(tab.index)
+                            } else if (mouse.button === Qt.RightButton) {
+                                tabMenu.show(tab.index, tab, Qt.point(mouse.x, mouse.y))
+                            }
+                        }
+                        onPositionChanged: (mouse) => {
+                            if (!pressedLeft || !(mouse.buttons & Qt.LeftButton))
+                                return
+                            const stripX = tab.mapToItem(tabList, mouse.x, 0).x
+                            if (tabBar.dragFrom < 0
+                                    && Math.abs(stripX + tabList.contentX - tabBar.dragPressContentX) >= 5) {
+                                tabBar.dragFrom = tab.index
+                                tabBar.dragTo = tab.index
+                            }
+                            if (tabBar.dragFrom === tab.index)
+                                tabList.updateDrag(stripX)
+                        }
+                        onReleased: (mouse) => {
+                            if (!pressedLeft)
+                                return
+                            pressedLeft = false
+                            if (tabBar.dragFrom === tab.index)
+                                tabBar.finishDrag()
+                            else
+                                tabBar.finished()
+                        }
+                        onCanceled: {
+                            pressedLeft = false
+                            if (tabBar.dragFrom === tab.index)
+                                tabBar.finishDrag()
+                        }
+                        onDoubleClicked: (mouse) => {
+                            if (mouse.button === Qt.LeftButton && tabBar.dragFrom < 0)
+                                tabBar.rename(tab.index)
+                        }
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 8
+                        anchors.topMargin: 5
+                        anchors.bottomMargin: 2
+                        spacing: 6
+
+                        StatusDot {
+                            session: tab.session
+                            Layout.alignment: Qt.AlignVCenter
+                        }
+
+                        // Remote computer tag when multiple computers exist.
+                        Text {
+                            visible: tabBar.grouped && !tab.editing && !!tab.session.host && !tab.session.host.local
+                            text: tab.session.host ? tab.session.host.name : ""
+                            color: win.faint
+                            font.pixelSize: 11
+                            Layout.maximumWidth: 64
+                            elide: Text.ElideRight
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: !tab.editing
+                            text: tab.session.name
+                            color: tab.chosen ? win.ink : (tabHover.hovered ? win.ink : win.dim)
+                            font.pixelSize: 13
+                            font.weight: tab.chosen || tab.waiting || tab.phase === "unread" ? Font.DemiBold : Font.Normal
+                            elide: Text.ElideRight
+                        }
+
+                        TextInput {
+                            id: tabNameField
+                            objectName: tab.editing ? "tabRenameField" : ""
+                            Layout.fillWidth: true
+                            visible: tab.editing
+                            text: tab.session.name
+                            color: win.ink
+                            selectionColor: theme.accent
+                            selectedTextColor: theme.accentForeground
+                            font.pixelSize: 13
+                            clip: true
+                            onVisibleChanged: if (visible) { text = tab.session.name; forceActiveFocus(); selectAll() }
+                            onActiveFocusChanged: if (!activeFocus && tab.editing) tabBar.renaming = -1
+                            Keys.onReturnPressed: tabBar.commitRename(tab.index, text)
+                            Keys.onEnterPressed: tabBar.commitRename(tab.index, text)
+                            Keys.onEscapePressed: { tabBar.renaming = -1; tabBar.finished() }
+                        }
+
+                        AutoBadge {
+                            visible: !tab.editing && tab.session.skipPermissions
+                        }
+
+                        Rectangle {
+                            id: closeBtn
+                            objectName: "tabClose:" + tab.index
+                            visible: !tab.editing && tab.session.reachable && (tab.chosen || tabHover.hovered)
+                            Layout.preferredWidth: 18
+                            Layout.preferredHeight: 18
+                            Layout.alignment: Qt.AlignVCenter
+                            radius: 9
+                            color: closeArea.containsMouse ? Qt.alpha(win.ink, 0.12) : "transparent"
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "×"
+                                color: closeArea.containsMouse ? win.ink : win.faint
+                                font.pixelSize: 13
+                            }
+                            MouseArea {
+                                id: closeArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: win.closeAt(tab.index)
+                            }
+                        }
+                    }
+
+                    HoverHandler { id: tabHover }
+
+                    ToolTip {
+                        visible: tabHover.hovered && tabBar.dragFrom < 0 && !tab.editing && !tabMenu.visible
+                        delay: 450
+                        contentItem: Text {
+                            text: tabBar.tabTooltip(tab.session)
+                            color: win.ink
+                            font.pixelSize: 12
+                        }
+                        background: Rectangle {
+                            radius: win.smallRadius
+                            color: win.raised
+                            border.color: win.line
+                        }
+                    }
+                }
+            }
+
+            // Offline/connecting remote computers with 0 agents + the "+" new tab button.
+            Row {
+                id: trailingRow
+                x: tabList.width + (backend.sessions.length > 0 ? 4 : 0)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 4
+
+                Repeater {
+                    model: tabBar.offlineHosts
+                    delegate: Rectangle {
+                        id: hostPill
+                        required property var modelData
+                        objectName: "tabHost:" + modelData.key
+                        readonly property bool chosen: win.hostPage === modelData
+                        readonly property bool down: win.hostDown(modelData)
+
+                        height: 28
+                        width: pillRow.implicitWidth + 16
+                        radius: win.smallRadius
+                        color: chosen ? Qt.alpha(theme.accent, 0.14)
+                             : pillArea.containsMouse ? win.raised : "transparent"
+                        border.width: chosen ? 1 : 0
+                        border.color: theme.accent
+
+                        Row {
+                            id: pillRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            StatusDot {
+                                anchors.verticalCenter: parent.verticalCenter
+                                phase: hostPill.down ? "unreachable" : "offline"
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: hostPill.modelData.name
+                                color: hostPill.chosen ? theme.accent : win.dim
+                                font.pixelSize: 12
+                            }
+                        }
+                        MouseArea {
+                            id: pillArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: win.showHost(hostPill.modelData)
+                        }
+                        ToolTip.visible: pillArea.containsMouse
+                        ToolTip.delay: 400
+                        ToolTip.text: win.hostReason(hostPill.modelData)
+                    }
+                }
+
+                Rectangle {
+                    id: newTabBtn
+                    objectName: "newTabButton"
+                    width: 28
+                    height: 28
+                    radius: win.smallRadius
+                    color: newTabArea.pressed ? win.line
+                         : newTabArea.containsMouse ? win.raised : "transparent"
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "+"
+                        color: newTabArea.containsMouse ? win.ink : win.dim
+                        font.pixelSize: 16
+                    }
+                    MouseArea {
+                        id: newTabArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.newSession()
+                    }
+                    ToolTip.visible: newTabArea.containsMouse
+                    ToolTip.delay: 450
+                    ToolTip.text: qsTr("New agent") + " (" + win.keyLabel("Ctrl+Shift+N") + ")"
+                }
+            }
+        }
+
+        // Amber jump pill when any agent is waiting for the user.
+        Rectangle {
+            id: waitingPill
+            objectName: "tabWaitingPill"
+            visible: tabBar.blockedCount > 0
+            Layout.preferredHeight: 24
+            Layout.preferredWidth: waitingText.implicitWidth + 16
+            Layout.alignment: Qt.AlignVCenter
+            radius: 12
+            color: waitingArea.containsMouse ? Qt.alpha(win.amber, 0.24) : Qt.alpha(win.amber, 0.14)
+            border.width: 1
+            border.color: Qt.alpha(win.amber, 0.45)
+
+            Text {
+                id: waitingText
+                anchors.centerIn: parent
+                text: qsTr("%Ln need you", "", tabBar.blockedCount)
+                color: win.amber
+                font.pixelSize: 11
+                font.weight: Font.DemiBold
+            }
+            MouseArea {
+                id: waitingArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: tabBar.focusNextBlocked()
+            }
+        }
+    }
+
+    // Right-click menu on a tab (same actions as Sidebar's rowMenu).
+    Menu {
+        id: tabMenu
+        objectName: "tabMenu"
+        property int index: -1
+        readonly property var session: backend.sessions[index] || null
+        readonly property bool reachable: !!session && session.reachable
+
+        function show(index, tabItem, at) {
+            tabMenu.index = index
+            popup(tabItem, at.x, at.y)
+        }
+
+        padding: 4
+        implicitWidth: 200
+        background: Rectangle {
+            implicitWidth: 200
+            radius: Math.min(8, theme.radius)
+            color: win.raised
+            border.color: win.line
+        }
+        delegate: MenuItem {
+            id: menuItem
+            implicitHeight: 30
+            leftPadding: 10
+            rightPadding: 10
+            contentItem: Text {
+                text: menuItem.text
+                color: menuItem.enabled ? win.ink : win.faint
+                font.pixelSize: 13
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+            }
+            background: Rectangle {
+                radius: win.smallRadius
+                color: menuItem.highlighted && menuItem.enabled ? Qt.alpha(theme.accent, 0.14) : "transparent"
+            }
+        }
+        onClosed: tabBar.finished()
+
+        Action {
+            text: qsTr("Rename")
+            onTriggered: tabBar.rename(tabMenu.index)
+        }
+        Action {
+            text: tabMenu.session && tabMenu.session.running ? qsTr("Restart") : qsTr("Start again")
+            enabled: tabMenu.reachable && tabMenu.session.started
+            onTriggered: backend.restart(tabMenu.index)
+        }
+        Action {
+            text: qsTr("Copy folder path")
+            enabled: !!tabMenu.session
+            onTriggered: backend.copy(tabMenu.session.directory)
+        }
+        MenuSeparator {
+            topPadding: 4
+            bottomPadding: 4
+            contentItem: Rectangle { implicitHeight: 1; color: win.line }
+        }
+        Action {
+            text: qsTr("Close")
+            enabled: tabMenu.reachable
+            onTriggered: win.closeAt(tabMenu.index)
+        }
+    }
+}

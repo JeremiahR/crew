@@ -147,6 +147,13 @@ std::string canonicalVoice(const std::string &name) {
     return {};
 }
 
+std::string canonicalTabs(const std::string &mode) {
+    const std::string want = lowercase(trimmed(mode));
+    if (want == "vertical" || want == "horizontal")
+        return want;
+    return {};
+}
+
 bool validLanguage(const std::string &code) {
     if (code.empty())
         return true;
@@ -176,7 +183,7 @@ Value defaults(const std::string &target) {
         });
     }
     return Value::map({
-        {"display", Value::map({{"fontSize", int64_t(14)}, {"scrollSpeed", 1.0}})},
+        {"display", Value::map({{"fontSize", int64_t(14)}, {"scrollSpeed", 1.0}, {"tabs", "vertical"}})},
         {"voice", Value::map({{"voice", "Puck"}, {"language", ""}, {"bargeIn", false}})},
     });
 }
@@ -263,6 +270,19 @@ bool setKey(const std::string &target, Value &doc, const std::string &dottedKey,
             return false;
         }
         normalized = Value(speed);
+    } else if (dottedKey == "display.tabs") {
+        if (target != "desktop") {
+            if (error)
+                *error = "display.tabs is only valid for desktop config";
+            return false;
+        }
+        const std::string canonical = value.isString() ? canonicalTabs(value.toString()) : std::string();
+        if (canonical.empty()) {
+            if (error)
+                *error = "display.tabs must be 'vertical' or 'horizontal'";
+            return false;
+        }
+        normalized = Value(canonical);
     } else if (dottedKey == "voice.voice") {
         const std::string canonical = value.isString() ? canonicalVoice(value.toString()) : std::string();
         if (canonical.empty()) {
@@ -335,6 +355,7 @@ Value schema() {
             {"keys", Value::map({
                 {"display.fontSize", Value::map({{"type", "integer"}, {"min", int64_t(9)}, {"max", int64_t(32)}, {"default", int64_t(14)}})},
                 {"display.scrollSpeed", Value::map({{"type", "number"}, {"min", 0.25}, {"max", 5.0}, {"default", 1.0}})},
+                {"display.tabs", Value::map({{"type", "string"}, {"enum", Value::strings({"vertical", "horizontal"})}, {"default", "vertical"}})},
                 {"voice.voice", Value::map({{"type", "string"}, {"enum", Value::strings(voices())}, {"default", "Puck"}})},
                 {"voice.language", Value::map({{"type", "string"}, {"default", ""}, {"description", "Empty for automatic, or BCP-47 like en-US or da-DK"}})},
                 {"voice.bargeIn", Value::map({{"type", "boolean"}, {"default", false}})},
@@ -379,6 +400,7 @@ crewd --config set ios display.fontSize 16
 crewd --config set ios voice.voice Kore
 crewd --config set ios voice.language da-DK
 crewd --config set desktop display.fontSize 15
+crewd --config set desktop display.tabs horizontal
 crewd --config set desktop voice.bargeIn true
 
 # Show flat-file paths or the full schema with valid values
@@ -401,6 +423,7 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | --- | --- | --- | --- |
 | `desktop` | `display.fontSize` | integer | `9`–`32` (default `14`) |
 | `desktop` | `display.scrollSpeed` | number | `0.25`–`5.0` (default `1.0`) |
+| `desktop` | `display.tabs` | string | `vertical` or `horizontal` (default `vertical`) |
 | `desktop` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `desktop` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
 | `desktop` | `voice.bargeIn` | boolean | `true` or `false` (default `false`) |

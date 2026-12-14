@@ -45,6 +45,9 @@ const std::vector<std::string> &voices();
 // Canonical voice name if valid (case-insensitive), or empty string.
 std::string canonicalVoice(const std::string &name);
 
+// Canonical desktop tab layout ("vertical" or "horizontal"), or empty string.
+std::string canonicalTabs(const std::string &mode);
+
 // True for "" (automatic) or BCP-47 language-REGION (e.g. "en-US", "da-DK").
 bool validLanguage(const std::string &code);
 

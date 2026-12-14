@@ -110,7 +110,7 @@ Rectangle {
                 title: named ? qsTr("Rename %1").arg(name) : qsTr("Rename"),
                 words: "rename name call title",
                 keys: index === backend.current ? "F2" : "",
-                run: () => sidebar.rename(index)
+                run: () => win.renameAgent(index)
             },
             {
                 title: named ? qsTr("New agent in %1's folder").arg(name) : qsTr("New agent in its folder"),
@@ -125,16 +125,16 @@ Rectangle {
             },
             {
                 title: named ? qsTr("Move %1 up").arg(name) : qsTr("Move up"),
-                words: "move up reorder order",
+                words: "move up left reorder order",
                 keys: index === backend.current ? "Ctrl+Shift+PgUp" : "",
-                enabled: index > 0 && backend.sessions[index - 1].hostKey === session.hostKey,
+                enabled: index > 0 && (win.horizontalTabs || backend.sessions[index - 1].hostKey === session.hostKey),
                 run: () => backend.move(index, index - 1)
             },
             {
                 title: named ? qsTr("Move %1 down").arg(name) : qsTr("Move down"),
-                words: "move down reorder order",
+                words: "move down right reorder order",
                 keys: index === backend.current ? "Ctrl+Shift+PgDown" : "",
-                enabled: !last && backend.sessions[index + 1].hostKey === session.hostKey,
+                enabled: !last && (win.horizontalTabs || backend.sessions[index + 1].hostKey === session.hostKey),
                 run: () => backend.move(index, index + 1)
             },
             {
@@ -168,7 +168,11 @@ Rectangle {
               run: () => { voice.toggle(); if (voice.voiceOn) win.transcriptOpen = true } },
             { title: win.showSidebar ? qsTr("Hide the sidebar") : qsTr("Show the sidebar"),
               words: "sidebar list panel toggle", keys: "Ctrl+\\",
+              enabled: !win.horizontalTabs,
               run: () => win.toggleSidebar() },
+            { title: win.horizontalTabs ? qsTr("Use vertical sidebar") : qsTr("Use horizontal tabs"),
+              words: "tabs tab bar layout sidebar vertical horizontal display",
+              run: () => { backend.tabLayout = win.horizontalTabs ? "vertical" : "horizontal" } },
             { title: qsTr("Larger text"), words: "font size zoom in bigger", keys: "Ctrl+=",
               run: () => { backend.fontSize = backend.fontSize + 1 } },
             { title: qsTr("Smaller text"), words: "font size zoom out", keys: "Ctrl+-",
@@ -176,7 +180,7 @@ Rectangle {
             { title: qsTr("Usual text size"), words: "font size zoom reset actual", keys: "Ctrl+0",
               run: () => { backend.fontSize = 14 } },
             { title: qsTr("Settings…"), keys: "Ctrl+,",
-              words: "settings preferences options voice language accent speaks interrupt gemini api key text size sync hub sign in",
+              words: "settings preferences options voice language accent speaks interrupt gemini api key text size tabs display sync hub sign in",
               run: () => win.openSettings() },
             { title: qsTr("Keyboard shortcuts"), words: "help keys shortcuts", keys: "F1",
               run: () => { win.helpVisible = true } },

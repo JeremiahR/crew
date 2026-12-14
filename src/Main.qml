@@ -74,8 +74,9 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool mac: Qt.platform.os === "osx" || Qt.platform.os === "macos"
 
+    readonly property bool horizontalTabs: backend.tabLayout === "horizontal"
     property bool sidebarVisible: true
-    readonly property bool showSidebar: sidebarVisible && width >= 640
+    readonly property bool showSidebar: !horizontalTabs && sidebarVisible && width >= 640
     property bool helpVisible: false
     property bool confirmClose: false
     // The voice transcript beside the terminal: it opens when voice comes on.
@@ -95,12 +96,33 @@ ApplicationWindow {
         return keys.replace(/Ctrl\+/g, "\u2318").replace(/Shift\+/g, "\u21e7").replace(/Alt\+/g, "\u2325")
     }
 
-    function toggleSidebar() { sidebarVisible = !showSidebar; focusTerminal() }
+    function toggleSidebar() {
+        if (horizontalTabs)
+            return
+        sidebarVisible = !showSidebar
+        focusTerminal()
+    }
+
+    function openCommandPalette() { commandPalette.open() }
+
+    function renameAgent(index) {
+        if (horizontalTabs)
+            tabBar.rename(index)
+        else
+            sidebar.rename(index)
+    }
+
+    function searchAgents() {
+        if (horizontalTabs)
+            commandPalette.open()
+        else
+            sidebar.search()
+    }
 
     // Unless `force`, the Supervisor's message box keeps the keyboard while
     // it has it: the Supervisor showing an agent shouldn't take it away.
     function focusTerminal(force) {
-        if (overlayOpen || sidebar.renaming >= 0)
+        if (overlayOpen || sidebar.renaming >= 0 || tabBar.renaming >= 0)
             return
         if (!force && supervisor.typing)
             return
@@ -267,8 +289,8 @@ ApplicationWindow {
         sequence: "Ctrl+Shift+PgDown"; enabled: !win.overlayOpen
         onActivated: backend.move(backend.current, backend.current + 1)
     }
-    Shortcut { sequence: "Ctrl+Shift+F"; enabled: !win.overlayOpen; onActivated: sidebar.search() }
-    Shortcut { sequence: "F2"; enabled: !win.overlayOpen; onActivated: sidebar.rename(backend.current) }
+    Shortcut { sequence: "Ctrl+Shift+F"; enabled: !win.overlayOpen; onActivated: win.searchAgents() }
+    Shortcut { sequence: "F2"; enabled: !win.overlayOpen; onActivated: win.renameAgent(backend.current) }
     // Cmd+C and Cmd+V too on macOS, where Cmd never reaches the agent; on
     // Linux Ctrl+C and Ctrl+V are the agent's.
     Shortcut {
@@ -280,7 +302,7 @@ ApplicationWindow {
         enabled: !win.overlayOpen
         onActivated: terminal.paste()
     }
-    Shortcut { sequence: "Ctrl+\\"; onActivated: win.toggleSidebar() }
+    Shortcut { sequence: "Ctrl+\\"; enabled: !win.horizontalTabs; onActivated: win.toggleSidebar() }
     // Cmd+Shift+Space on macOS, where Qt's Ctrl is Cmd.
     Shortcut { sequence: "Ctrl+Shift+Space"; onActivated: { voice.toggle(); if (voice.voiceOn) win.transcriptOpen = true } }
     Shortcut {
@@ -297,8 +319,11 @@ ApplicationWindow {
             required property int index
             Shortcut {
                 sequences: ["Ctrl+" + (index + 1)]
-                enabled: !win.overlayOpen && index < backend.sessions.length
-                onActivated: backend.current = index
+                enabled: !win.overlayOpen && (index === 8 ? backend.sessions.length > 0
+                                                          : index < backend.sessions.length)
+                onActivated: backend.current = index === 8
+                             ? Math.min(8, backend.sessions.length - 1)
+                             : index
             }
         }
     }
@@ -311,17 +336,30 @@ ApplicationWindow {
         LayoutMirroring.enabled: win.rightToLeft
         LayoutMirroring.childrenInherit: true
 
-        RowLayout {
+        ColumnLayout {
             anchors.fill: parent
             spacing: 0
 
-            Sidebar {
-                id: sidebar
-                visible: win.showSidebar
-                Layout.preferredWidth: 280
-                Layout.fillHeight: true
+            AgentTabBar {
+                id: tabBar
+                visible: win.horizontalTabs
+                Layout.fillWidth: true
+                Layout.preferredHeight: 42
                 onFinished: win.focusTerminal(true)
             }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 0
+
+                Sidebar {
+                    id: sidebar
+                    visible: win.showSidebar
+                    Layout.preferredWidth: 280
+                    Layout.fillHeight: true
+                    onFinished: win.focusTerminal(true)
+                }
 
             ColumnLayout {
                 Layout.fillWidth: true
@@ -629,12 +667,13 @@ ApplicationWindow {
                 }
             }
 
-            Transcript {
-                id: supervisor
-                visible: win.showTranscript
-                Layout.preferredWidth: 320
-                Layout.fillHeight: true
-                onClosed: win.closeSupervisor()
+                Transcript {
+                    id: supervisor
+                    visible: win.showTranscript
+                    Layout.preferredWidth: 320
+                    Layout.fillHeight: true
+                    onClosed: win.closeSupervisor()
+                }
             }
         }
 

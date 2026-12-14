@@ -28,6 +28,7 @@ class Backend : public QObject {
     Q_PROPERTY(int runningCount READ runningCount NOTIFY runningChanged)
     Q_PROPERTY(int fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged)
     Q_PROPERTY(qreal scrollSpeed READ scrollSpeed WRITE setScrollSpeed NOTIFY scrollSpeedChanged)
+    Q_PROPERTY(QString tabLayout READ tabLayout WRITE setTabLayout NOTIFY tabLayoutChanged)
     Q_PROPERTY(QString lastAgent READ lastAgent NOTIFY lastAgentChanged)
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
     // The computer the last agent was started on.
@@ -57,6 +58,8 @@ public:
     void setFontSize(int size);
     qreal scrollSpeed() const { return m_scrollSpeed; }
     void setScrollSpeed(qreal speed);
+    QString tabLayout() const { return m_tabLayout; }
+    void setTabLayout(const QString &layout);
     QString lastAgent() const { return m_lastAgent; }
     QList<QObject *> hosts() const;
     QString lastHost() const { return m_lastHost; }
@@ -114,6 +117,7 @@ signals:
     void runningChanged();
     void fontSizeChanged();
     void scrollSpeedChanged();
+    void tabLayoutChanged();
     void lastAgentChanged();
     void hostsChanged();
     void lastHostChanged();
@@ -150,6 +154,9 @@ private:
     QSet<QString> m_justAddedIds;
     QList<Host *> m_hosts;
     QList<Session *> m_sessions;
+    // Free-form cross-computer tab order ("<hostKey>/<sessionId>") used in
+    // horizontal tab mode, persisted in window.json.
+    QStringList m_tabOrder;
     int m_current = -1;
     QPointer<Session> m_shown;
     // Shown once it turns up: what was shown last time, or one just started.
@@ -157,6 +164,7 @@ private:
     int m_pendingIndex = -1;
     int m_fontSize = 14;
     qreal m_scrollSpeed = 1.0;
+    QString m_tabLayout = QStringLiteral("vertical");
     QString m_lastAgent = QStringLiteral("claude");
     QString m_lastHost = QStringLiteral("local");
     // Other computers' agents as last seen, by computer: from window.json.
