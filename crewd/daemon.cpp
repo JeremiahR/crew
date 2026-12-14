@@ -1,6 +1,7 @@
 #include "daemon.h"
 
 #include "config.h"
+#include "supervisor.h"
 #include "protocol.h"
 #include "system.h"
 
@@ -225,6 +226,7 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     m_codexWatch.setCallback([this] { findCodexConversations(); });
     m_agyWatch.setInterval(2000);
     m_agyWatch.setCallback([this] { findAgyConversations(); });
+    m_supervisorKey = newUuid();
     loadId();
     load();
 }
@@ -395,6 +397,7 @@ void Daemon::drop(Client *client) {
     if (client->gone)
         return;
     client->gone = true;
+    detachSupervisor(client);
     Loop::instance().unwatch(client->watch);
     ::close(client->fd);
     client->fd = -1;
@@ -515,7 +518,10 @@ void Daemon::handle(Client *client, const Value &message) {
         handleConfigRequest(client, message);
         return;
     }
-    // `crewd --agents`: one-shot fleet snapshot across all hosts (or local fallback).
+    if (type == "supervisor_call") {
+        supervisorCall(client, message);
+        return;
+    }
     if (type == "fleet_list") {
         handleFleetList(client, message);
         return;
@@ -559,6 +565,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"version", version},
                                  {"id", m_id},
                                  {"peek", true},
+                                 {"codexSupervisor", true},
                                  {"pasteImage", true},
                                  {"observer", true},
                                  {"config", true},
@@ -619,7 +626,14 @@ void Daemon::handle(Client *client, const Value &message) {
     Terminal *terminal = byId(message["id"].toString());
     const auto number = [&](const char *key) { return int(message[key].toInt()); };
 
-    if (type == "create") {
+    if (type == "supervisor_open") {
+        openSupervisor(client, request);
+    } else if (type == "supervisor_detach") {
+        detachSupervisor(client);
+    } else if (type == "supervisor_result") {
+        if (client == m_supervisorWindow)
+            finishSupervisor(request.toInt(), message["result"]);
+    } else if (type == "create") {
         Value problem;
         Terminal *made = create(message["agent"].toString(), message["dir"].toString(), message["name"].toString(),
                                 message["skip"].toBool(), &problem);
@@ -632,11 +646,17 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"r", request},
                                  {"list", Value::strings(completions(message["partial"].toString()))}}));
     } else if (type == "answer") {
-        const bool ok = terminal && terminal->answer(message["request"].toString(), message["choice"].toString());
+        const bool reviewed = message.contains("revision");
+        const bool ok = terminal && (!reviewed || (!terminal->skipPermissions() && terminal->kind() != "auth" &&
+            message["revision"].toInt(-1) == terminal->inputRevision())) && terminal->answer(message["request"].toString(), message["choice"].toString());
         send(client, Value::map({{"t", "reply"}, {"r", request}, {"ok", ok}}));
     } else if (type == "history") {
         send(client, Value::map({{"t", "reply"}, {"r", request},
                                  {"events", terminal ? terminal->observer().history() : Value::array()}}));
+    } else if (type == "delegate") {
+        const bool sent = terminal && terminal->id() != m_supervisorId &&
+            terminal->delegate(message["revision"].toInt(-1), message["text"].toString());
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"ok", sent}}));
     } else if (type == "peek") {
         Strings out;
         if (terminal && terminal->started()) {
@@ -654,7 +674,12 @@ void Daemon::handle(Client *client, const Value &message) {
                 std::reverse(out.begin(), out.end());
             }
         }
-        send(client, Value::map({{"t", "reply"}, {"r", request}, {"lines", Value::strings(out)}}));
+        Value result = Value::map({{"t", "reply"}, {"r", request}, {"lines", Value::strings(out)}});
+        if (terminal)
+            result.insert("revision", terminal->inputRevision());
+        if (terminal && message["history"].toBool())
+            result.insert("history", terminal->observer().history());
+        send(client, result);
     } else if (!terminal) {
         return;
     } else if (type == "close") {
@@ -1297,6 +1322,8 @@ Terminal *Daemon::add(const std::string &id, const std::string &agent, const std
     // What `crewd --hook` and `crewd --config` need to reach this crewd and its config.
     Strings environment = {"CREW_SESSION=" + id, "CREW_SOCKET=" + m_socketPath,
                            "CREW_CONFIG_DIR=" + m_stateDirectory};
+    if (id == m_supervisorId)
+        environment.push_back("CREW_SUPERVISOR_KEY=" + m_supervisorKey);
     if (!m_hookProgram.empty()) {
         environment.push_back("CREW_HOOK=" + m_hookProgram);
         environment.push_back("CREW_CONFIG=" + m_hookProgram + " --config");
@@ -1309,7 +1336,12 @@ Terminal *Daemon::add(const std::string &id, const std::string &agent, const std
         broadcastMeta(terminal);
         saveLater();
     };
-    on.title = on.busy = on.attention = on.activity = [this, terminal] { broadcastMeta(terminal); };
+    on.title = on.busy = on.attention = [this, terminal] { broadcastMeta(terminal); };
+    on.activity = [this, terminal] {
+        broadcastMeta(terminal);
+        if (!m_saveLater.active())
+            saveLater();
+    };
     on.rows = [this, terminal](int from, int to) {
         touch(terminal, [from, to](Watch &watch) {
             for (int row = from; row < to; ++row)
@@ -1328,6 +1360,8 @@ Terminal *Daemon::add(const std::string &id, const std::string &agent, const std
 }
 
 void Daemon::stateChanged(Terminal *terminal) {
+    if (!m_saveLater.active())
+        saveLater();
     if (terminal->agent() == "codex" && terminal->conversation().empty()) {
         if (terminal->running()) {
             m_codexStarted[terminal] = nowMs();
@@ -1368,7 +1402,10 @@ Strings Daemon::commandFor(const Terminal *terminal) const {
         : terminal->agent() == "codex"                     ? " --dangerously-bypass-approvals-and-sandbox"
                                                            : " --dangerously-skip-permissions";
     std::string script;
-    if (terminal->agent() == "claude") {
+    if (terminal->id() == m_supervisorId) {
+        const auto &id = terminal->conversation();
+        script = supervisorCommand(m_hookProgram, !id.empty() && codexConversationExists(id) ? id : "");
+    } else if (terminal->agent() == "claude") {
         // Its hooks tell crewd what it's doing, as a fallback for when it
         // doesn't report that itself; they add to the user's own hooks.
         const std::string settings = m_hookProgram.empty() ? "" : " --settings " + shellQuote(claudeHookSettings());
@@ -1434,6 +1471,12 @@ void Daemon::close(Terminal *terminal) {
     auto it = std::find(m_terminals.begin(), m_terminals.end(), terminal);
     if (it == m_terminals.end())
         return;
+    if (terminal->id() == m_supervisorId) {
+        if (m_supervisorWindow)
+            detachSupervisor(m_supervisorWindow);
+        m_supervisorId.clear();
+        m_supervisorKey = newUuid();
+    }
     m_terminals.erase(it);
     terminal->stop();
     m_restartPending.erase(terminal);
@@ -1565,8 +1608,11 @@ void Daemon::load() {
         if (!knownAgent(agent) || directory.empty())
             continue;
         const std::string &id = entry["id"].toString();
+        if (agent == "codex" && entry["supervisor"].toBool() && isValidUuid(id) && m_supervisorId.empty())
+            m_supervisorId = id;
         Terminal *terminal = add(id.empty() ? newUuid() : id, agent, directory, entry["name"].toString(),
                                  entry["skipPermissions"].toBool());
+        terminal->restoreHistory(entry["history"]);
         if (const std::string &conversation = entry["conversation"].toString(); !conversation.empty()) {
             terminal->setConversation(conversation);
             terminal->setCommand(commandFor(terminal));
@@ -1593,6 +1639,8 @@ void Daemon::save() {
                                        {"directory", terminal->directory()},
                                        {"name", terminal->name()},
                                        {"skipPermissions", terminal->skipPermissions()},
+                                       {"supervisor", terminal->id() == m_supervisorId},
+                                       {"history", terminal->observer().history()},
                                        {"conversation", terminal->conversation()}}));
     }
     state.insert("sessions", Value(std::move(sessions)));

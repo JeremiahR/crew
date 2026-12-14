@@ -88,6 +88,8 @@ public:
     void hook(const std::string &state, const std::string &kind, const std::string &summary = {},
               const std::string &tool = {});
     Value promptFixture() const;
+    std::vector<std::string> visibleTail() const;
+    void restoreHistory(const Value &history) { m_observer.restoreHistory(history); }
     const Observer &observer() const { return m_observer; }
     bool answer(const std::string &request, const std::string &choice);
 
@@ -115,6 +117,8 @@ public:
     void character(uint32_t c, VTermModifier mod);
     void writeRaw(const std::string &bytes);
     void paste(const std::string &text);
+    int64_t inputRevision() const { return m_inputRevision; }
+    bool delegate(int64_t revision, const std::string &text);
     void mouseMove(int row, int col, VTermModifier mod);
     void mouseButton(int button, bool pressed, VTermModifier mod);
     int mouseMode() const { return m_mouseMode; }
@@ -191,10 +195,11 @@ private:
     bool m_busy = false;
     bool m_attention = false;
     Timer m_quiet, m_settle;
+    int64_t m_inputRevision = 0;
+    bool m_possibleDraft = false;
     Observer m_observer;
     bool m_manualInput = false, m_ambiguous = false;
     void observeScreen();
-    std::vector<std::string> visibleTail() const;
     struct Report { std::string state, kind, message; };
     std::map<std::string, Report> m_reports;
     std::string m_activeReport;

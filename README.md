@@ -47,7 +47,7 @@ When Crew recognizes a yes/no prompt or a numbered menu, you can answer through 
 
 Supervisor can read live terminal screens, brief you on recent activity, start agents, give them instructions and answer recognized prompts. It can also bring an agent to the foreground or close it. It asks for confirmation before closing an agent or carrying out actions it recognizes as destructive. Check the terminal before approving a sensitive operation.
 
-**Setup and privacy.** Add your own [Gemini API key](https://aistudio.google.com/apikey) in **Settings → Voice**. Both typed and spoken conversations use Gemini Live. While Supervisor is active, Google can receive your messages, microphone audio when enabled, agent names, recent activity, prompts and terminal text. Use the terminals directly if you want to keep that context out of Supervisor.
+**Gemini setup and privacy.** Add your own [Gemini API key](https://aistudio.google.com/apikey) in **Settings → Voice**. The Supervisor panel uses Gemini for typed and spoken conversations. While Supervisor is active, Google can receive your messages, microphone audio when enabled, agent names, recent activity, prompts and terminal text. Use the terminals directly if you want to keep that context out of Supervisor.
 
 <details>
 <summary>Voice, language and key storage</summary>
@@ -57,6 +57,18 @@ Choose a voice, language and accent in Settings. On desktop, turn on **Headphone
 The desktop app reads `GEMINI_API_KEY` from its environment or `~/.config/crew/gemini.env`. The iPhone app uses the Keychain. Enter the key separately on each device.
 
 </details>
+
+### Codex Supervisor preview
+
+Choose **Codex…** in the desktop Supervisor panel for this computer. To use another connected computer, open the command palette with **Ctrl+Shift+K** or **⌘K** and choose **Open Codex Supervisor on …**. Pick a computer you trust that already has a signed-in Codex CLI and the updated `crewd`. Your Codex account covers inference. No Gemini key, separate server or additional machine is required.
+
+Try asking *“What changed since we last spoke? Check the failing build and draft a handoff to the website agent.”*
+
+- Crew opens one persistent Codex terminal per chosen computer. Reopen it from the palette to reconnect your desktop and its connected computers to the same conversation.
+- Codex can read recent activity and terminal text, which may include sensitive information. Your normal Codex provider and settings apply. Crew runs no background model loop.
+- Crew shows you the target and proposed instruction or answer before sending it. Actions require an updated target daemon and an agent with permissions enabled. Review expires after 40 seconds. Check the terminal to verify the outcome.
+- With the desktop disconnected, the tools can only read the host computer’s agents. The Codex conversation is separate from Gemini voice and chat.
+
 
 ## Install
 

@@ -91,6 +91,14 @@ Rectangle {
                     font.weight: Font.DemiBold
                 }
                 FlatButton {
+                    label: qsTr("Codex…")
+                    description: qsTr("Open a persistent Codex Supervisor on this computer")
+                    onClicked: {
+                        panel.closed()
+                        win.offerCodexSupervisor(backend.host("local"))
+                    }
+                }
+                FlatButton {
                     implicitWidth: 32
                     label: "×"
                     description: qsTr("Hide")

@@ -67,7 +67,9 @@ QT_QPA_PLATFORM=offscreen build/crew_tests observerCorpus observerReplaysRendere
 For a spoken or typed briefing, ask the Supervisor what needs attention and
 what changed recently. It has access to recent state changes, broad tool
 categories and terminal text. It cannot reconstruct an entire day or prove
-a deployment succeeded from a process going idle. There is no background
-model inference, transcript collection, or durable activity database.
+a deployment succeeded from a process going idle. Crew saves up to 64 event records per agent in
+`sessions.json` across daemon restarts. This history contains metadata,
+not terminal transcripts or reusable approval tokens. Collecting these
+events requires no model calls.
 
 See [the protocol](protocol.md#session-observer) for request and history messages.

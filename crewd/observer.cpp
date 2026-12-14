@@ -33,7 +33,7 @@ void Observer::record(const std::string &event) {
     // terminal text, questions, commands, responses or credentials.
     if (m_events.size() == 64)
         m_events.pop_front();
-    m_events.push_back(Value::map({{"at", nowMs()}, {"event", event}, {"source", m_source}, {"kind", m_kind}}));
+    m_events.push_back(Value::map({{"seq", ++m_sequence}, {"at", nowMs()}, {"event", event}, {"source", m_source}, {"kind", m_kind}}));
 }
 
 void Observer::transition(const std::string &state, const std::string &kind, const std::string &source) {
@@ -213,6 +213,19 @@ Value Observer::snapshot() const {
                                            {"source", "screen"}, {"choices", options}}));
     }
     return view;
+}
+
+// Restore only prior observations, never a prompt or a live activity state.
+void Observer::restoreHistory(const Value &history) {
+    for (const auto &entry : history.list()) {
+        const auto seq = entry["seq"].toInt();
+        if (seq <= m_sequence || seq >= INT64_MAX / 2 || !entry["event"].isString())
+            continue;
+        if (m_events.size() == 64)
+            m_events.pop_front();
+        m_sequence = seq;
+        m_events.push_back(entry);
+    }
 }
 
 Value Observer::history() const {

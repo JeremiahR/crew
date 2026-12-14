@@ -85,6 +85,7 @@ public:
     QString directoryId() const { return m_directoryId; }
     void setDirectoryId(const QString &id);
     void answer(const QString &id, const QString &requestId, const QString &choice, std::function<void(bool)> done);
+    bool supportsSupervisor() const { return m_supportsSupervisor; }
     bool supportsPeek() const { return m_supportsPeek; }
     bool supportsPasteImage() const { return m_supportsPasteImage; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
@@ -121,6 +122,7 @@ public:
     bool fleetWatchActive() const { return m_fleetWatchActive; }
 
 signals:
+    void supervisorRequest(const QCborMap &message);
     void nameChanged();
     void crewdIdChanged();
     void addressChanged();
@@ -155,6 +157,7 @@ private:
     QString m_status = QStringLiteral("connecting");
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
+    bool m_supportsSupervisor = false;
     bool m_supportsPeek = false;
     bool m_supportsPasteImage = false;
     // ssh found no crewd there.

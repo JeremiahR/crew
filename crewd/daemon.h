@@ -38,7 +38,7 @@ public:
 
     // crewd's own program, which Claude Code's hooks run as `crewd --hook`
     // to say what the agent is doing. Without it, they aren't set up.
-    void setHookProgram(const std::string &path) { m_hookProgram = path; }
+    void setHookProgram(const std::string &path);
 
     // What windows are told about an agent.
     Value meta(const Terminal *terminal) const;
@@ -127,6 +127,10 @@ private:
                   const std::string &name, bool skipPermissions);
     Terminal *byId(const std::string &id) const;
     void handle(Client *client, const Value &message);
+    void openSupervisor(Client *client, const Value &request);
+    void supervisorCall(Client *client, const Value &message);
+    void finishSupervisor(int64_t id, const Value &result);
+    void detachSupervisor(Client *client);
     void handleConfigRequest(Client *client, const Value &message);
     Value handleLocalConfig(const Value &message);
     void handleFleetList(Client *client, const Value &message);
@@ -171,6 +175,9 @@ private:
     std::string m_id;
     std::string m_socketPath;
     std::string m_hookProgram;
+    std::string m_supervisorId, m_supervisorKey;
+    Client *m_supervisorWindow = nullptr;
+    std::map<int64_t, PendingRelay> m_supervisorCalls;
     std::map<std::string, Strings> m_programs;
     int m_listenFd = -1;
     Loop::Id m_listenWatch = 0;

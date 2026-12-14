@@ -51,7 +51,7 @@ std::vector<std::string> agentEnvironment(const std::vector<std::string> &extra)
         // Crew sets these three. The others are set when crewd itself was
         // started from an agent; a child agent would take them to mean it is
         // running nested inside another.
-        if (name == "TERM" || name == "COLORTERM" || name == "TERM_PROGRAM" || name == "CLAUDECODE"
+        if (name == "CREW_SUPERVISOR_KEY" || name == "TERM" || name == "COLORTERM" || name == "TERM_PROGRAM" || name == "CLAUDECODE"
             || name == "CLAUDE_CODE_ENTRYPOINT" || name == "ANTIGRAVITY_AGENT"
             || name == "ANTIGRAVITY_CONVERSATION_ID" || name == "ANTIGRAVITY_ROOT_CONVERSATION_ID"
             || name == "ANTIGRAVITY_TRAJECTORY_ID" || name == "ANTIGRAVITY_LS_ADDRESS"
@@ -275,6 +275,8 @@ void Terminal::start() {
     m_reports.clear();
     m_ambiguous = m_manualInput = false;
     m_activeReport.clear();
+    m_possibleDraft = false;
+    ++m_inputRevision;
     m_observer.transition("started", {}, "process");
     m_oscBuffer.clear();
     m_started = true;
@@ -321,6 +323,7 @@ void Terminal::resize(int rows, int cols) {
 }
 
 void Terminal::noteInput() {
+    ++m_inputRevision;
     m_lastInput = std::chrono::steady_clock::now();
     if (m_activity == "blocked") {
         m_manualInput = true;
@@ -375,21 +378,46 @@ bool Terminal::answer(const std::string &request, const std::string &choice) {
 
 void Terminal::key(VTermKey key, VTermModifier mod) {
     noteInput();
+    // Do not append a reviewed handoff to a line someone is editing.
+    m_possibleDraft = key != VTERM_KEY_ENTER || mod != VTERM_MOD_NONE;
     vterm_keyboard_key(m_vt, key, mod);
 }
 
 void Terminal::character(uint32_t c, VTermModifier mod) {
     noteInput();
+    m_possibleDraft = true;
     vterm_keyboard_unichar(m_vt, c, mod);
 }
 
 void Terminal::writeRaw(const std::string &bytes) {
     noteInput();
+    if (!bytes.empty())
+        m_possibleDraft = bytes.back() != '\r' && bytes.back() != '\n';
     onOutput(bytes.data(), bytes.size(), this);
+}
+
+// A reviewed instruction is one line of text, never an escape sequence or
+// an answer to an approval. Reject if anyone typed since review began.
+bool Terminal::delegate(int64_t revision, const std::string &text) {
+    if (!running() || text.empty() || text.size() > 4096 || text.find_first_not_of(' ') == std::string::npos ||
+        text[text.find_first_not_of(' ')] == '/' || text.find_first_of("\r\n") != std::string::npos)
+        return false;
+    for (unsigned char c : text)
+        if (c < 32 || c == 127)
+            return false;
+    readOutput();
+    if (!running() || revision != m_inputRevision || m_possibleDraft ||
+        m_activity == "working" || m_activity == "blocked" || busy() ||
+        m_observer.pending() || !m_pending.empty() || skipPermissions())
+        return false;
+    paste(text);
+    key(VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    return true;
 }
 
 void Terminal::paste(const std::string &text) {
     noteInput();
+    m_possibleDraft = true;
     // Lines end in a carriage return, as typed.
     std::string normalized;
     normalized.reserve(text.size());

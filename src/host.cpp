@@ -498,6 +498,7 @@ void Host::received(const QCborMap &message) {
     if (type == "welcome") {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
+        m_supportsSupervisor = message.value("codexSupervisor").toBool();
         m_supportsPeek = message.value("peek").toBool();
         m_supportsPasteImage = message.value("pasteImage").toBool();
         const QString crewdId = message.value("id").toString();
@@ -552,6 +553,8 @@ void Host::received(const QCborMap &message) {
         res.insert(QStringLiteral("t"), QStringLiteral("config_res"));
         res.insert(QStringLiteral("r"), message.value("r"));
         send(res);
+    } else if (type == "supervisor_req") {
+        emit supervisorRequest(message);
     } else if (type == "fleet_req" && m_fleetHandler) {
         QCborMap res = m_fleetHandler();
         res.insert(QStringLiteral("t"), QStringLiteral("fleet_res"));

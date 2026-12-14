@@ -17,6 +17,7 @@
 // on any Linux, and it builds anywhere there's a C++ compiler.
 
 #include "config.h"
+#include "supervisor.h"
 #include "observer.h"
 #include "daemon.h"
 #include "protocol.h"
@@ -458,7 +459,7 @@ int hookAgy() {
 }
 
 // One local CBOR request, without starting a daemon or attaching a viewer.
-bool oneShotRequest(const std::string &socketPath, const Value &req, Value *reply) {
+bool oneShotRequest(const std::string &socketPath, const Value &req, Value *reply, int timeoutMs = 6000) {
     const int sock = connectTo(socketPath);
     if (sock < 0)
         return false;
@@ -475,7 +476,7 @@ bool oneShotRequest(const std::string &socketPath, const Value &req, Value *repl
         return false;
     }
     std::string in;
-    for (int64_t until = nowMs() + 6000; nowMs() < until;) {
+    for (int64_t until = nowMs() + timeoutMs; nowMs() < until;) {
         if (in.size() >= 4) {
             const uint32_t len = (uint32_t(uint8_t(in[0])) << 24) | (uint32_t(uint8_t(in[1])) << 16)
                                | (uint32_t(uint8_t(in[2])) << 8) | uint32_t(uint8_t(in[3]));
@@ -1069,6 +1070,10 @@ int main(int argc, char *argv[]) {
         return hookAgy();
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
+    if (argc == 2 && std::string(argv[1]) == "--supervisor-mcp")
+        return runSupervisorMcp([&](const Value &request, Value *reply) {
+            return oneShotRequest(socket, request, reply, 55000);
+        });
     bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false;
     std::string capture;
     std::vector<std::string> subArgs;
