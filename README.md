@@ -1,242 +1,203 @@
 # Crew
 
-**Your agents, everywhere.**
+**One place to run Claude Code, Codex and Antigravity across your computers. One conversation to direct them all.**
 
-Run Claude Code, Antigravity, and Codex side by side on your computer or on a
-remote machine over SSH. Close Crew and your agents keep working. Open it
-again and pick up right where you left off.
+Start Codex on a server to fix a flaky test. Ask Claude Code on your Mac to review a pull request. Give Antigravity a screenshot of a layout bug. Then ask Crew, by voice or text, **“Who’s waiting on me?”**
 
-Run your agents on an always-on server and they’ll keep working even when
-you close your laptop. Watch and answer them from your iPhone, too, or just
-talk to them.
+Close your laptop and the server keeps working. When Codex needs a decision, open Crew on your iPhone. You’ll see the **same live terminal** you left at your desk. Read the question, pick an answer and let Codex carry on.
 
-![Crew in the Cosmos Latte theme, with a Claude Code agent at work and three more](screenshot.png)
+[Install](#install) · [iPhone beta](#iphone-beta) · [Supervisor](#supervisor) · [Sync](#sync) · [Keyboard shortcuts](#keyboard-shortcuts) · [Website](https://crew.hudack.com/)
 
-_Coming soon_: shared state across computers and phones so you can check in
-and answer your agents from your iPhone.
+![Crew on Linux with four agents in the sidebar and Claude Code running tests in the selected terminal](screenshot.png)
 
-**iPhone app (beta).** It's on TestFlight: to be added as a tester,
-[get in touch](https://github.com/mhudack). Or build it yourself from
-[`ios/`](ios), whose [README](ios/README.md) has the steps.
+## Keep the tools you chose
 
-- **Every agent in the sidebar**: its name, its folder or the title the agent
-  sets, and a dot for what it's doing. Amber, with a ring spreading from it,
-  means it's waiting for you (a permission, a question, signing in): the row
-  says what for and gives a little shake when it starts waiting. Green,
-  breathing slowly, means it's at work; a solid accent dot means it finished
-  while you were looking at another one; a small gray dot means it has nothing
-  to do; red means something went wrong; a hollow ring means it isn't running
-  or its computer can't be reached. F1 shows the legend.
-- **Real terminals.** Each agent runs on its own pseudo-terminal, drawn by
-  libvterm, with color, scrollback, mouse selection, and bracketed paste.
-  Agents keep running while another one is shown.
-- **Agents outlive the window.** The terminals belong to `crewd`, a small
-  background service the window starts when it isn't already running. Quit
-  Crew, or rebuild and restart it, and every agent keeps working; the next
-  window finds each one as it was, screen and scrollback included.
-- **Agents on other computers.** Add a computer in the New agent dialog
-  (an alias from `~/.ssh/config`, or `user@host`) and start agents there.
-  When `crewd` isn't there yet, the window installs it there by itself, in
-  `~/.local/bin`, without root. It reaches that computer's `crewd` over ssh and lists its agents
-  under its name. When the connection drops, the agents carry on, and the
-  window reconnects by itself and catches up.
-- **Picks up where it left off.** When `crewd` itself stops (a reboot,
-  `crewd --stop`), it still remembers its agents. A Claude Code
-  agent gets its own conversation id when it is created and resumes that
-  conversation the next time `crewd` starts it, even when several share a
-  folder. Codex picks its own id once something has been said; Crew finds
-  it in Codex's session files and resumes it with `codex resume` from then
-  on. Restored agents start the first time you show them.
-- **Skip permissions, per agent.** Turn on Skip permissions in the New
-  agent dialog (or press `Ctrl+D` there) and the agent starts with
-  `--dangerously-skip-permissions` (Codex:
-  `--dangerously-bypass-approvals-and-sandbox`): it runs commands and
-  changes files without asking. It stays that way when the agent restarts, and the
-  sidebar and the top bar say “auto” beside it.
-- Agents run in your login shell, so they find the same `PATH` a terminal
-  would (mise, Omarchy's agent accounts, and so on).
+Crew runs the actual command-line agents in your login shell. Each gets its own terminal, with your accounts, configuration, tools and slash commands. Use different agents for different jobs, or run several copies of the same one.
 
-## Install
+When a new feature lands in a CLI, you can use it in Crew that day. Type `/swarm` in Antigravity to split a job across agents, or `/persistent` in the Codex CLI alpha to turn on Persistent mode on a supported model. There’s no Crew integration to wait for.
 
-```sh
-bin/build
-cmake --install build --prefix ~/.local
-```
+The desktop app is native to **macOS and Linux**. You can run everything locally with just Crew and your installed agents. Remote computers, voice and sync are optional.
 
-Crew is then in the app launcher, with `crewd` beside it in
-`~/.local/bin`. It needs Qt 6; libvterm comes with it (`3rdparty/libvterm`).
+## See what needs you
 
-`bin/build` also runs `bin/build-crewd`, which cross-compiles `crewd` for
-other computers into `dist/`: static Linux binaries for x86_64 and aarch64,
-and macOS ones for both, with zig in a podman container. The window carries
-them. Without podman it carries only `crewd`'s source.
+- **Click the amber count** to show only agents waiting for you. The sidebar tells you what each one needs. Green means working. A solid accent dot marks work that finished while you were away. Red flags an error or an unreachable computer.
+- **Organize by computer or by task.** Keep the grouped sidebar or choose **Settings → Display → Horizontal bar**. Drag tabs from different computers next to each other. Use the command palette to jump to an agent, rename it or start another in the same folder.
+- **Show an agent what broke.** Paste a screenshot or drag an image into a desktop terminal. For a remote agent, Crew transfers the image to that computer and pastes the path there.
+- **Read the output yourself.** Scroll back through a long build log with a mouse or trackpad. Crew draws the terminal on the GPU and reuses unchanged rows as you scroll.
 
-### On macOS
+### Terminal Intelligence
 
-```sh
-brew install qt
-CMAKE_PREFIX_PATH="$(brew --prefix qt)" bin/build
-cmake --install build --prefix ~/Applications
-```
+A small background service called `crewd` watches each terminal on the computer where it runs. It keeps recent activity in memory, even when no window is open. You can see which agents need you without sending their output to a model.
 
-That puts `Crew.app` in `~/Applications`, with `crewd` inside it. It uses
-Homebrew's Qt; for a Mac without it, `bin/package-macos` copies Qt into the
-app and zips it as `build/Crew-macos.zip`. Each CI run on GitHub leaves one
-of those to download, too. That one isn't signed by a developer, so the first
-time, right-click Crew.app and choose Open (or run
-`xattr -dr com.apple.quarantine Crew.app`).
+When Crew recognizes a yes/no prompt or a numbered menu, you can answer through Supervisor or tap **Review** on iPhone. Crew checks the prompt again just before sending the key. If the choices changed or someone already answered from another device, the old reply won’t go through. You can always type directly into the terminal.
 
-Installing signs the app (`bin/sign-macos`), so that macOS remembers it may
-use the microphone when you build it again. That takes an Apple Development
-certificate, which Xcode makes: set `CREW_SIGN_TEAM` to your team's id.
-Without one, macOS asks again after each build.
-
-On a Mac, Cmd is Crew's and Ctrl is the agent's: the shortcuts on the F1
-sheet use Cmd, Cmd+C and Cmd+V copy and paste, and Ctrl+C reaches the
-agent. Option types the characters macOS gives it.
-
-### On another computer
-
-A computer that runs agents for windows elsewhere only needs `crewd`. It's
-plain C++ with libvterm and nothing else: no Qt, no packages.
-
-The window installs it there by itself when you add the computer and it
-isn't there yet, and offers to (Install crewd) when it goes missing later.
-Over ssh, it copies the `crewd` built for that system to `~/.local/bin`, or
-builds it there from source when it carries none for that system, which
-takes only a C and C++ compiler. When a computer runs another version of
-`crewd`, the window offers to update it (Update crewd), which stops the
-agents running there.
-
-The window runs `ssh <computer> crewd --stdio` in a login shell, with
-`~/.local/bin` on the `PATH`, so ssh has to log in without asking for a
-password (a key, or the ssh agent). Install the agents there too, signed in.
-The window and `crewd` check they speak the same version of their protocol,
-and the window says so when they don't.
-
-To install it by hand instead, `cmake -S . -B build -DCREW_DAEMON_ONLY=ON`
-builds `crewd` alone, with nothing but a compiler and CMake, and
-`cmake --install build --prefix ~/.local` puts it in place.
-
-### crewd
-
-```sh
-crewd --stop     # stop every agent, and crewd with them (to update crewd, say)
-crewd            # run it in the foreground, to watch what it does
-```
-
-`crewd` listens on `$XDG_RUNTIME_DIR/crew/crewd.sock`, keeps its agents in
-`~/.config/crew/sessions.json`, logs to `~/.config/crew/crewd.log` when the
-window started it, and quits by itself a minute after the last agent stops
-with no window open. The window keeps its own settings, and the computers
-you've added, in `~/.config/crew/window.json`. A rebuilt `crewd` takes over
-once the running one stops: `crewd --stop` stops the agents too, and Claude
-Code and Codex pick up their conversations when they start again.
-
-## Keyboard
-
-Every key not listed here goes to the agent.
-
-| Key | Does |
-| --- | --- |
-| `Ctrl+Shift+K` (`⌘K` on macOS) | Find an agent and go to it, or do anything: restart, rename, close or move any agent, start one in its folder, and the rest of this list. Words match in any order ("close api"); Tab on an agent lists what can be done to it |
-| `Ctrl+Shift+N` | New agent (Shift+Tab in the dialog picks Claude Code, Antigravity or Codex; Tab completes the folder, then moves to the name) |
-| `Ctrl+PgUp` / `Ctrl+PgDn` | Previous or next agent |
-| `Ctrl+1` … `Ctrl+9` | Go to an agent |
-| `Ctrl+Shift+PgUp` / `PgDn` | Move an agent up or down (or drag it in the sidebar) |
-| `Ctrl+Shift+F` | Find an agent |
-| `F2` | Rename an agent (or double-click it) |
-| `Ctrl+Shift+R` | Restart the agent |
-| `Ctrl+Shift+W` | Close the agent |
-| `Enter` | Start a stopped agent again |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy or paste |
-| `Shift+PgUp` / `Shift+PgDn` | Scroll back |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Larger, smaller, or default text |
-| `Ctrl+\` | Show or hide the sidebar |
-| `Ctrl+Shift+S` | Open the Supervisor, with the keyboard in its message box |
-| `Ctrl+Shift+Space` | Supervisor voice on or off |
-| `Ctrl+,` | Settings (`⌘,` on macOS) |
-| `F1` | Every shortcut |
-| `Ctrl+Q` | Quit (the agents keep running) |
-
-Selecting with the mouse copies to the primary selection, and the middle
-button pastes it. Hold Shift to select when the agent has the mouse.
+[How Crew recognizes prompts and handles stale replies](docs/observer.md)
 
 ## Supervisor
 
-One conversation about every agent at once, on every computer, typed or
-spoken. Ask what everyone's doing, tell one what to do, answer the one that's
-waiting ("approve it", "the second one"), show one, or close one. Press
-Supervisor in the top bar, or `Ctrl+Shift+S` (`Cmd+Shift+S` on a Mac), and a
-panel opens beside the terminal: what you said, what the Supervisor said, and
-a line for each thing it did.
+**One conversation with all your agents, across all your computers.** Open Supervisor on desktop or iPhone. Type, talk, or switch between the two mid-conversation. Use `@` to pick an agent by name.
 
-Click the amber waiting count to filter the sidebar. When Crew recognizes
-the current prompt, the Supervisor can submit one of the offered choices.
-On iPhone, tap Review in the agent's terminal. If the prompt changed, is
-unfamiliar, or comes from an older daemon, answer in the terminal instead.
-See [the session observer](docs/observer.md) for supported prompts and replay tests.
+> What changed while I was out? Which agents need a decision?
 
-Type at the bottom of the panel, and Enter sends (Shift+Enter starts a new
-line). Type `@` to name an agent: a list of them comes up, and Tab or Enter
-puts one in, so you can write `@hetzner run the tests`, `close @hetzner`, or
-`what are @api and @docs doing?`.
+> Show me the last test failure from @api.
 
-Voice is a mode of the same conversation: the microphone beside Voice off in
-the panel, or `Ctrl+Shift+Space` (`Cmd+Shift+Space`), turns it on, and then
-you talk and it talks back. Turn it off and the conversation goes on typed.
-Closing the panel ends a typed conversation; a spoken one goes on until you
-turn voice off.
+> @website split the table into cards on mobile. Keep the desktop layout.
 
-Before it approves or sends anything that deletes, overwrites, force-pushes
-or publishes, and before it closes an agent, it reads it back and waits for a
-yes.
+> Start a new Claude Code agent in `~/work/api` on devbox and call it review.
 
-It's a Gemini Live conversation, with your own key (get one at
-aistudio.google.com/apikey), so what you say or type goes to Google. Typed,
-it still answers in Gemini's voice model, whose words are shown rather than
-played. Paste it in
-Settings (`Ctrl+,`, `⌘,` on a Mac), which keeps it in
-`~/.config/crew/gemini.env`, readable by you alone; or put it there yourself:
+Supervisor can read live terminal screens, brief you on recent activity, start agents, give them instructions and answer recognized prompts. It can also bring an agent to the foreground or close it. It asks for confirmation before closing an agent or carrying out actions it recognizes as destructive. Check the terminal before approving a sensitive operation.
+
+**Setup and privacy.** Add your own [Gemini API key](https://aistudio.google.com/apikey) in **Settings → Voice**. Both typed and spoken conversations use Gemini Live. While Supervisor is active, Google can receive your messages, microphone audio when enabled, agent names, recent activity, prompts and terminal text. Use the terminals directly if you want to keep that context out of Supervisor.
+
+<details>
+<summary>Voice, language and key storage</summary>
+
+Choose a voice, language and accent in Settings. On desktop, turn on **Headphones** when wearing them so you can interrupt Supervisor while it speaks. On speakers, Crew pauses listening during playback to avoid hearing itself.
+
+The desktop app reads `GEMINI_API_KEY` from its environment or `~/.config/crew/gemini.env`. The iPhone app uses the Keychain. Enter the key separately on each device.
+
+</details>
+
+## Install
+
+Install and sign in to at least one CLI on the computer where you want it to run. Check that `claude`, `codex` or `agy` works in your terminal first.
 
 ```sh
-GEMINI_API_KEY=your-key
+git clone https://github.com/mhudack/crew.git
+cd crew
 ```
 
-or set `GEMINI_API_KEY` in the environment Crew starts in.
+### Linux
 
-Qt doesn't cancel echo, so on speakers Crew stops listening while the
-Supervisor talks, or it would hear itself. With headphones, turn on
-Headphones in the panel and you can talk over it to interrupt.
+You’ll need C and C++17 compilers, CMake 3.21 or later, and Qt 6 with Quick, Quick Controls, WebSockets, Multimedia and Test. Crew includes libvterm.
 
-Settings also picks the voice (or Speaks as, in the panel) and the language
-and accent it speaks and listens for. That's the computer's first language
-until you choose another: English (United Kingdom), say, or Dansk. In a
-conversation, a new voice or language takes at once and says hello. The
-iPhone app has the same choices in its voice settings. Picking a voice in
-Settings plays a short sample of it.
+```sh
+# Arch Linux / Omarchy
+sudo pacman -S --needed base-devel cmake qt6-base qt6-declarative qt6-websockets qt6-multimedia
 
-`CREW_VOICE_INPUT=/path/to/file.wav` plays a recording in place of the
-microphone, and `QT_LOGGING_RULES=crew.voice.debug=true` logs the
-conversation and the tools it calls. `share/voice/SPEC.md` is how it works,
-shared with the iPhone app.
+bin/build
+cmake --install build --prefix ~/.local
+~/.local/bin/crew
+```
 
-## How it's put together
+### macOS
 
-- `src/`: the window, in C++ and Qt Quick (QML).
-- `crewd/`: `crewd`, in plain C++ with POSIX and libvterm and nothing else,
-  so it builds as one small static binary. `crewd/protocol.h` is all the
-  window shares with it; the two talk in length-prefixed CBOR.
-  `crewd/install.sh` installs it on another computer.
-- `3rdparty/libvterm/`: libvterm 0.3.3, as released.
-- `bin/build`, `bin/test`: build, and run the tests (`QT_QPA_PLATFORM=offscreen`).
-  `bin/build-crewd`: the ready-built `crewd`s in `dist/`.
-- `tests/`: one Qt Test suite. It runs `crewd` in the same process, and
-  stands in for ssh and the agents (`CREW_SSH`, `CREW_PROGRAM_CLAUDE`, …).
+With the Xcode command line tools and Homebrew installed, run the following from the repository root.
 
-## What it doesn't do yet
+```sh
+brew install cmake qt
+CMAKE_PREFIX_PATH="$(brew --prefix qt)" bin/build
+cmake --install build --prefix ~/Applications
+open ~/Applications/Crew.app
+```
 
-- Antigravity agents start a new conversation when Crew restarts them;
-  there's no way to give `agy` a conversation id up front.
-- libvterm has no faint (SGR 2) text, so text an agent dims shows at full
-  strength.
+The local build uses Homebrew’s Qt. To bundle Qt for another Mac, run `bin/package-macos`. [Successful desktop builds](https://github.com/mhudack/crew/actions/workflows/test.yml) also produce a Mac archive. These builds aren’t notarized. See [the signing script](bin/sign-macos) for microphone permissions and local signing.
+
+### Start your first agent
+
+1. Choose **New agent**. Pick a computer, an agent and a project folder. Give it a name you’ll remember, like `api`.
+2. Give it a task. Start another agent in a different project or Git worktree so they can edit independently.
+3. Quit Crew and reopen it. Both terminals are still there, including their scrollback.
+
+**Skip permissions** is a per-agent option. It persists across restarts and lets the agent act without the usual approval prompts. For Codex it also disables the sandbox. Crew marks these agents **Auto**.
+
+## Work from another computer
+
+Pick **New agent → Add a computer** on desktop. Choose a detected Tailscale machine, an SSH alias from `~/.ssh/config`, or a destination like `dev@my-server`. SSH must work without an interactive password prompt. Install and sign in to the agent CLIs on that machine too.
+
+Crew installs `crewd` in `~/.local/bin` on the remote computer over SSH without sudo. It reconnects if the network drops. Run agents on an always-on machine if you want them to work while your laptop sleeps.
+
+| Action | Effect on your agents |
+| --- | --- |
+| Quit Crew or disconnect from SSH | The processes keep running on their host. Reconnect to the live terminals. |
+| Put your laptop to sleep | Local work pauses. Agents on other awake computers keep running. |
+| Reboot the host, stop `crewd` or update the running daemon | Running processes stop. Crew remembers the agents. Claude Code and Codex can resume saved conversations when reopened. Antigravity starts a fresh conversation. |
+
+### iPhone beta
+
+[Request a TestFlight invite](https://github.com/mhudack) or [build the iPhone app](ios/README.md). Add the computer from desktop first so it has `crewd`. On the phone, open **This phone’s key** and follow the instructions to authorize it on that computer.
+
+The phone connects directly over SSH, including over Tailscale. Open a running terminal, type into it, review a pending choice or talk to Supervisor. You can also start a new agent from the phone.
+
+### Sync
+
+Deploy the [self-hosted Crew Sync Hub](hub/README.md#deployment) on Cloudflare Workers and D1, then connect each device in **Settings → Sync**. Add a computer once and its entry appears on your other devices. Crew also syncs desktop and iPhone preferences such as text size and voice.
+
+The hub stores the computer directory and synced preferences. Each device still needs its own SSH access. Live sessions, terminal traffic, SSH keys and Gemini keys stay out of the hub. You can skip the hub entirely and add computers by hand.
+
+## Keyboard shortcuts
+
+On Mac, use **⌘** in place of **Ctrl** for Crew shortcuts. **Ctrl** still goes to the terminal. Press **F1** for the full list.
+
+| Action | Linux | macOS |
+| --- | --- | --- |
+| Command palette | `Ctrl+Shift+K` | `⌘K` |
+| New agent | `Ctrl+Shift+N` | `⌘⇧N` |
+| Find an agent | `Ctrl+Shift+F` | `⌘⇧F` |
+| Jump to agent 1–9 | `Ctrl+1…9` | `⌘1…9` |
+| Type to Supervisor | `Ctrl+Shift+S` | `⌘⇧S` |
+| Toggle voice | `Ctrl+Shift+Space` | `⌘⇧Space` |
+| Copy or paste | `Ctrl+Shift+C / V` | `⌘C / V` |
+| Settings | `Ctrl+,` | `⌘,` |
+
+<details>
+<summary>More keyboard and mouse controls</summary>
+
+In the palette, type words in any order, like `close api`. Press Tab on an agent to see its actions. In **New agent**, Shift+Tab cycles through CLIs and Tab completes a folder.
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+PgUp` / `Ctrl+PgDn` | Previous or next agent |
+| `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` | Move an agent |
+| `F2` or double-click | Rename |
+| `Ctrl+Shift+R` / `Ctrl+Shift+W` | Restart or close the agent |
+| `Enter` | Start a stopped agent |
+| `Shift+PgUp` / `Shift+PgDn` | Scroll back or forward |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase, decrease or reset text size |
+| `Ctrl+\` | Toggle the sidebar |
+| `Ctrl+Q` | Quit the window and leave agents running |
+
+On Linux, select text to copy it to the primary selection and middle-click to paste. Hold Shift to select when the agent has captured the mouse.
+
+</details>
+
+## Configuration and development
+
+<details>
+<summary>Configure Crew from a terminal or an agent</summary>
+
+Edit `~/.config/crew/config.json` for desktop settings and `~/.config/crew/ios.json` for iPhone settings, or use the CLI. The desktop app watches for changes. From a remote agent, `crewd` can relay settings through a connected Crew client.
+
+```sh
+crewd --config get desktop
+crewd --config set desktop display.fontSize 16
+crewd --config get ios
+crewd --config schema
+```
+
+The [Crew configuration skill](share/agent-skills/crew/SKILL.md) documents the settings agents can change.
+
+</details>
+
+<details>
+<summary>Install and inspect the daemon</summary>
+
+The desktop build uses Podman when available to bundle Linux and macOS daemons for x86-64 and ARM64. Otherwise Crew can build the daemon on the remote machine with C and C++ compilers. To build it manually without Qt, run these commands in a checkout on the host.
+
+```sh
+cmake -S . -B build-daemon -DCREW_DAEMON_ONLY=ON
+cmake --build build-daemon
+cmake --install build-daemon --prefix ~/.local
+```
+
+Run `crewd --observe` for a snapshot of recent activity without terminal contents. On Linux, the socket normally lives at `$XDG_RUNTIME_DIR/crew/crewd.sock`. Look in `~/.config/crew/` for `crewd.log`, `sessions.json` and the desktop’s `window.json`.
+
+**Save active work before running `crewd --stop`.** It stops every agent on that host. Reopen Crew to start the installed daemon, or run `crewd` in the foreground for troubleshooting.
+
+</details>
+
+- [Desktop](src/) uses C++ and Qt Quick. [The daemon](crewd/) uses POSIX and vendored libvterm. They speak a [length-prefixed CBOR protocol](docs/protocol.md).
+- [Crew for iPhone](ios/) uses SwiftUI, CrewKit and SSH. Desktop and iPhone share the [Supervisor specification](share/voice/SPEC.md).
+- Run [`bin/test`](bin/test) for the desktop and daemon suite, [`bin/test-ios`](bin/test-ios) for CrewKit in a Linux container, or see the [hub tests](hub/README.md#tests--typecheck).
+
+[MIT license](LICENSE)
