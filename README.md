@@ -1,6 +1,6 @@
 # Crew
 
-**One place to run Claude Code, Codex and Antigravity across your computers. One conversation to direct them all.**
+**One place to run Claude Code, Codex and Antigravity across your computers. One conversation to rule them all.**
 
 Start Codex on a server to fix a flaky test. Ask Claude Code on your Mac to review a pull request. Give Antigravity a screenshot of a layout bug. Then ask Crew, by voice or text, **“Who’s waiting on me?”**
 
