@@ -629,6 +629,10 @@ public final class VoiceSession {
             self.readingAnnouncement = false
             guard self.ready, self.generation == current else { return }
             var payload = baseText
+            if let primary, !primary.observation["request"].isNull {
+                let request = primary.observation["request"]
+                payload += "\n[crew] Pending request for \(primary.name): \(request.text)"
+            }
             let tail = VoiceTools.lastLines(lines ?? [], 25)
             if !tail.isEmpty {
                 self.lastSentScreen[primaryId] = tail

@@ -143,7 +143,8 @@ struct AgentRow: View {
                             .accessibilityLabel("Runs without permission prompts")
                     }
                 }
-                Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                    .lineLimit(showComputer && agent.needsYou ? 3 : 1)
             }
             Spacer(minLength: 0)
             Text(agent.agentName).font(.caption).foregroundStyle(.tertiary)
@@ -153,6 +154,9 @@ struct AgentRow: View {
     private var subtitle: String {
         let agent = entry.agent
         if !agent.error.isEmpty { return agent.error }
+        if agent.needsYou && !agent.message.isEmpty {
+            return showComputer ? "\(entry.host.name) · \(agent.message)" : agent.message
+        }
         let detail = agent.title.isEmpty ? entry.host.displayPath(agent.directory) : agent.title
         return showComputer ? "\(entry.host.name) · \(detail)" : detail
     }

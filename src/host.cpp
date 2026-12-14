@@ -329,6 +329,11 @@ void Host::send(const QCborMap &message) {
         m_channel->send(message);
 }
 
+void Host::answer(const QString &id, const QString &requestId, const QString &choice, std::function<void(bool)> done) {
+    request({{"t", "answer"}, {"id", id}, {"request", requestId}, {"choice", choice}},
+            [done](const QCborMap &reply) { done(reply.value("ok").toBool()); });
+}
+
 void Host::peek(const QString &id, int lines, std::function<void(const QStringList &)> done) {
     request({{"t", "peek"}, {"id", id}, {"lines", qBound(1, lines, 200)}}, [done](const QCborMap &reply) {
         QStringList out;
@@ -465,8 +470,13 @@ void Host::applyList(const QCborArray &list) {
 QCborArray Host::seen() const {
     QCborArray list;
     for (Session *session : m_sessions)
-        if (m_meta.contains(session->id()))
-            list.append(m_meta.value(session->id()));
+        if (m_meta.contains(session->id())) {
+            // Offline restoration never carries live requests or hook text.
+            auto meta = m_meta.value(session->id());
+            meta.remove(QStringLiteral("observation"));
+            meta.remove(QStringLiteral("msg"));
+            list.append(meta);
+        }
     return list;
 }
 

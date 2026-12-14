@@ -6,6 +6,8 @@ struct AgentView: View {
     let ref: AgentRef
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State private var reviewing: JSON?
+    @State private var checkTerminal = false
     @State private var typing = false
     @State private var composing = false
     @State private var typeRequest = 0
@@ -36,6 +38,12 @@ struct AgentView: View {
             if !typing {
                 Divider()
                 HStack {
+                    if let agent, host.state == .connected, agent.needsYou,
+                       let token = agent.observation["request"]["id"].string, !token.isEmpty {
+                        Button("Review") { reviewing = agent.observation["request"] }
+                            .foregroundStyle(.orange)
+                        Spacer()
+                    }
                     Button { typeRequest += 1 } label: { Label("Type", systemImage: "keyboard") }
                     Spacer()
                     Button { composing = true } label: { Label("Message", systemImage: "mic") }
@@ -46,6 +54,27 @@ struct AgentView: View {
                 .padding(.vertical, 10)
                 .background(.bar)
             }
+        }
+        .confirmationDialog(reviewing?["question"].string ?? "Review", isPresented: Binding(
+            get: { reviewing != nil }, set: { if !$0 { reviewing = nil } }
+        ), titleVisibility: .visible, presenting: reviewing) { prompt in
+            // The dialog keeps its original request even if the terminal changes.
+            ForEach(prompt["choices"].array, id: \.text) { option in
+                if let label = option["label"].string, let choice = option["choice"].string,
+                   let request = prompt["id"].string {
+                    Button(label) {
+                        host.connection.answer(ref.agent, requestID: request, choice: choice) { ok in
+                            if !ok { checkTerminal = true }
+                        }
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Check the terminal before trying again", isPresented: $checkTerminal) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Crew couldn’t verify that this answer was submitted.")
         }
         .sheet(isPresented: $composing) { MessageSheet(host: host, id: ref.agent) }
         .navigationBarTitleDisplayMode(.inline)

@@ -165,6 +165,8 @@ Terminal::Terminal(std::string id, std::string agent, std::string directory)
     vterm_screen_enable_reflow(m_screen, true);
     vterm_screen_reset(m_screen, 1);
 
+    m_settle.setSingleShot(true);
+    m_settle.setCallback([this] { observeScreen(); });
     m_quiet.setSingleShot(true);
     m_quiet.setInterval(quietMs);
     m_quiet.setCallback([this] {
@@ -265,6 +267,10 @@ void Terminal::start() {
     // A new run may be another version of the agent: it says again how it
     // reports, if it does.
     m_signalled = m_reported = false;
+    m_reports.clear();
+    m_ambiguous = m_manualInput = false;
+    m_activeReport.clear();
+    m_observer.transition("started", {}, "process");
     m_oscBuffer.clear();
     m_started = true;
     m_problem = NoProblem;
@@ -309,7 +315,58 @@ void Terminal::resize(int rows, int cols) {
     fire(on.resized);
 }
 
-void Terminal::noteInput() { m_lastInput = std::chrono::steady_clock::now(); }
+void Terminal::noteInput() {
+    m_lastInput = std::chrono::steady_clock::now();
+    if (m_activity == "blocked") {
+        m_manualInput = true;
+        m_settle.stop();
+        if (m_observer.invalidate())
+            fire(on.activity);
+    }
+}
+
+void Terminal::observeScreen() {
+    if (m_activity != "blocked" || m_manualInput || m_ambiguous)
+        return;
+    if (m_observer.observe(visibleTail()))
+        fire(on.activity);
+}
+
+Value Terminal::promptFixture() const {
+    return m_observer.fixture(visibleTail());
+}
+
+std::vector<std::string> Terminal::visibleTail() const {
+    std::vector<std::string> visible;
+    // Read the rendered grid only. Never interpret old scrollback as a prompt.
+    for (int row = std::max(0, m_rows - 32); row < m_rows; ++row) {
+        const int line = scrollbackLines() + row;
+        auto str = trimmed(text(line, 0, line, m_cols - 1));
+        if (!str.empty())
+            visible.push_back(std::move(str));
+    }
+    return visible;
+}
+
+bool Terminal::answer(const std::string &request, const std::string &choice) {
+    if (!running() || !m_observer.pending() || request.empty())
+        return false;
+    // Drain output already waiting in the PTY even if the socket fired first.
+    readOutput();
+    if (!running() || m_settle.active() || m_manualInput || !m_pending.empty())
+        return false;
+    observeScreen();
+    const auto bytes = m_observer.take(request, choice);
+    if (bytes.empty())
+        return false;
+    // Never queue an approval behind a slow PTY. It might reach a later
+    // prompt. Consume the request even if the write fails.
+    noteInput();
+    const bool sent = ::write(m_master, bytes.data(), bytes.size()) == ssize_t(bytes.size());
+    m_observer.submitted(sent);
+    fire(on.activity);
+    return sent;
+}
 
 void Terminal::key(VTermKey key, VTermModifier mod) {
     noteInput();
@@ -479,6 +536,7 @@ void Terminal::finish(int status) {
     m_quiet.stop();
     m_signalled = m_reported = false;
     setActivity({});
+    m_observer.transition("exited", {}, "process");
     setBusy(false);
     fire(on.state);
 }
@@ -494,15 +552,21 @@ void Terminal::noteOutput() {
 }
 
 void Terminal::setActivity(const std::string &activity, const std::string &kind, const std::string &message,
-                           bool failed) {
+                           bool failed, bool newRecord) {
     if (!activity.empty()) {
         m_signalled = true;
         m_quiet.stop();
     }
     const bool blocked = activity == "blocked";
     const std::string newKind = blocked ? kind : std::string();
-    if (activity == m_activity && newKind == m_kind && message == m_message && failed == m_failed)
+    if (!newRecord && activity == m_activity && newKind == m_kind && message == m_message && failed == m_failed)
         return;
+    m_settle.stop();
+    m_manualInput = false;
+    const auto source = m_reported ? "osc7501" : m_agent == "codex" ? "title" : "hook";
+    m_observer.transition(failed ? "error" : activity, newKind, source);
+    if (blocked)
+        m_settle.start(150);
     const bool finished = activity == "done" && m_activity != "done";
     m_activity = activity;
     m_kind = newKind;
@@ -517,7 +581,7 @@ void Terminal::setActivity(const std::string &activity, const std::string &kind,
 
 // One report: state=…[:kind=…][:app=…][:msg=<base64>], replacing the last.
 void Terminal::report(const std::string &payload) {
-    std::string state, kind, message;
+    std::string state, kind, message, id;
     size_t start = 0;
     while (start <= payload.size()) {
         size_t end = payload.find(':', start);
@@ -529,30 +593,74 @@ void Terminal::report(const std::string &payload) {
         const std::string value = equals == std::string::npos ? std::string() : field.substr(equals + 1);
         if (key == "state")
             state = value;
+        else if (key == "id")
+            id = value;
         else if (key == "kind")
             kind = value;
         else if (key == "msg")
             message = cleanMessage(decodeBase64(value));
         start = end + 1;
     }
-    if (state.empty())
+    if (state != "clear" && state != "blocked" && state != "working" && state != "done" &&
+        state != "error" && state != "idle")
         return;
+    if (kind != "question" && kind != "auth" && kind != "permission")
+        kind.clear();
+    if (id.size() > 128 || (!m_reports.count(id) && m_reports.size() >= 64))
+        return;
+    if (state == "clear")
+        m_reports.erase(id);
+    else
+        m_reports[id] = {state, kind, message};
+    // A sibling finishing cannot clear another task's question.
+    auto priority = [](const std::string &s) {
+        return s == "blocked" ? 5 : s == "error" ? 4 : s == "working" ? 3 : s == "done" ? 2 : 1;
+    };
+    auto best = m_reports.find(m_activeReport);
+    for (auto it = m_reports.begin(); it != m_reports.end(); ++it)
+        if (best == m_reports.end() || priority(it->second.state) > priority(best->second.state))
+            best = it;
+    const bool ambiguous = std::count_if(m_reports.begin(), m_reports.end(), [](const auto &r) {
+        return r.second.state == "blocked";
+    }) > 1;
+    const bool changedScope = ambiguous != m_ambiguous;
+    m_ambiguous = ambiguous;
+    const auto previous = m_activeReport;
+    m_activeReport = best == m_reports.end() ? "" : best->first;
+    if (best != m_reports.end()) {
+        state = best->second.state;
+        kind = best->second.kind;
+        message = best->second.message;
+    }
+    const bool newRecord = !m_reported || changedScope || previous != m_activeReport;
     m_reported = true;
     m_signalled = true;
     m_quiet.stop();
     if (state == "error")
-        setActivity("done", kind, message, true);
+        setActivity("done", kind, message, true, newRecord);
     else if (state == "working" || state == "blocked" || state == "done" || state == "idle")
-        setActivity(state, kind, message);
+        setActivity(state, kind, message, false, newRecord);
     else if (state == "clear")
         setActivity({});
 }
 
-void Terminal::hook(const std::string &state, const std::string &kind) {
-    if (m_reported || !running())
+void Terminal::hook(const std::string &state, const std::string &kind, const std::string &summary,
+                    const std::string &tool) {
+    if (!running() || m_agent != "claude")
         return;
-    if (state == "working" || state == "blocked" || state == "done" || state == "idle")
-        setActivity(state, kind);
+    if (!tool.empty()) {
+        m_observer.tool(tool);
+        if (m_reported || state == m_activity)
+            fire(on.activity);
+    }
+    if (m_reported)
+        return;
+    if (state == "working" || state == "blocked" || state == "done" || state == "idle") {
+        // A generic notification can arrive after a more specific permission hook.
+        if (state == "blocked" && state == m_activity && kind == m_kind && summary.empty())
+            return;
+        setActivity(state, kind, state == "blocked" ? cleanMessage(summary) : std::string());
+    }
 }
 
 // Codex says in its title when it's working or waiting for an answer; that
@@ -579,6 +687,8 @@ void Terminal::setBusy(bool busy) {
 
 int Terminal::onDamage(VTermRect rect, void *user) {
     auto *self = static_cast<Terminal *>(user);
+    if (self->m_activity == "blocked" && !self->m_manualInput)
+        self->m_settle.start(150);
     if (self->on.rows)
         self->on.rows(rect.start_row, rect.end_row);
     return 1;

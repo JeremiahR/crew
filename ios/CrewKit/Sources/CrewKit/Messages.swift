@@ -59,6 +59,7 @@ public struct Agent: Identifiable, Equatable, Sendable {
     /// "blocked", "done", "idle", or "" when it hasn't said, or the crewd
     /// is older and doesn't tell.
     public var activity: String
+    public var observation: JSON
     /// Why it's blocked: "permission", "question", "auth", or "".
     public var kind: String
     /// What it says about it, such as the question it's asking, on one line
@@ -97,7 +98,9 @@ public struct Agent: Identifiable, Equatable, Sendable {
         // Older crewds send none of these; they read as "hasn't said".
         activity = meta["activity"].string
         kind = meta["kind"].string
-        message = Agent.oneLine(meta["msg"].string)
+        observation = meta["observation"].json
+        let messageText = meta["msg"].string
+        message = Agent.oneLine(messageText.isEmpty ? meta["observation"]["request"]["question"].string : messageText)
         failed = meta["failed"].bool
     }
 

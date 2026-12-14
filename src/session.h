@@ -73,6 +73,7 @@ public:
     QString error() const;
     bool busy() const { return m_busy; }
     bool attention() const { return m_attention; }
+    QCborMap observation() const { return m_observation; }
     QString activity() const { return m_activity; }
     QString kind() const { return m_kind; }
     QString message() const { return m_message; }
@@ -155,6 +156,7 @@ private:
 
     QPointer<Host> m_host;
     QString m_id, m_agent, m_directory, m_name, m_title, m_problemDetail;
+    QCborMap m_observation;
     QString m_activity, m_kind, m_message, m_phase = QStringLiteral("offline");
     bool m_failed = false, m_heard = false;
     int m_problem = 0;

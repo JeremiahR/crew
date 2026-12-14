@@ -186,6 +186,11 @@ class FakeAgents: VoiceAgentSource {
 
     func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) { completion(screens[id]) }
     func type(_ id: String, _ text: String) { typed.append((id, text)) }
+    func submit(_ id: String, request: String, choice: String, completion: @escaping (Bool) -> Void) {
+        guard request == "pending-" + id, ["yes", "no", "1", "2"].contains(choice) else { return completion(false) }
+        pressed.append((id, .characters(choice)))
+        completion(true)
+    }
     func press(_ id: String, _ input: AnswerInput) { pressed.append((id, input)) }
     func focus(_ id: String) {
         focused.append(id)
@@ -212,6 +217,7 @@ class FakeAgents: VoiceAgentSource {
 
     func set(_ id: String, _ state: VoiceAgent.State, question: String = "") {
         let index = voiceAgents.firstIndex { $0.id == id }!
+        voiceAgents[index].observation = ["request": ["id": .string("pending-" + id)]]
         voiceAgents[index].state = state
         voiceAgents[index].question = question
     }
@@ -320,23 +326,13 @@ final class VoiceToolsTests: XCTestCase {
         agents.set("o/2", .needsYou, question: "Allow Bash(cargo test)?")
         _ = tools.update()
         XCTAssertEqual(tools.lastAsked, "o/2")
-        // A numbered menu: yes is the first option.
         agents.screens["o/2"] = ["Allow Bash(cargo test)?", "❯ 1. Yes", "  2. No"]
-        XCTAssertEqual(run("answer", ["choice": "yes"]), ["ok": true])
-        XCTAssertEqual(agents.pressed.last?.1, .characters("1"))
-        XCTAssertEqual(run("answer", ["choice": "2"]), ["ok": true])
-        XCTAssertEqual(agents.pressed.last?.1, .characters("2"))
-        XCTAssertEqual(run("answer", ["choice": "no"]), ["ok": true])
-        XCTAssertEqual(agents.pressed.last?.1, .escape)
-        // A y/n prompt.
-        agents.screens["o/2"] = ["Continue? (y/n)"]
-        XCTAssertEqual(run("answer", ["choice": "yes"]), ["ok": true])
-        XCTAssertEqual(agents.pressed.last?.1, .characters("y"))
-        XCTAssertEqual(run("answer", ["choice": "no"]), ["ok": true])
-        XCTAssertEqual(agents.pressed.last?.1, .characters("n"))
-        XCTAssertEqual(run("answer", ["choice": "enter"]), ["ok": true])
-        XCTAssertEqual(agents.pressed.last?.1, .enter)
-        XCTAssertEqual(run("answer", ["choice": "maybe"])["error"], "choice must be 1-9, yes, no, enter or esc")
+        XCTAssertNotNil(run("answer", ["choice": "yes"])["error"].string)
+        XCTAssertNotNil(run("answer", ["request": "stale", "choice": "yes"])["error"].string)
+        XCTAssertTrue(agents.pressed.isEmpty)
+        XCTAssertEqual(run("answer", ["request": "pending-o/2", "choice": "yes"]), ["ok": true])
+        XCTAssertEqual(agents.pressed.last?.1, .characters("yes"))
+        XCTAssertNotNil(run("answer", ["request": "pending-o/2", "choice": "enter"])["error"].string)
         // Named, but not waiting.
         XCTAssertEqual(run("answer", ["agent": "crew", "choice": "yes"]), ["error": "nothing is waiting for an answer"])
     }
@@ -345,17 +341,18 @@ final class VoiceToolsTests: XCTestCase {
         _ = tools.update()
         agents.set("o/2", .needsYou, question: "Allow Bash(rm -rf build)?")
         _ = tools.update()
+        agents.screens["o/2"] = ["Allow Bash(rm -rf build)?", "❯ 1. Yes", "  2. No"]
         let pressedBefore = agents.pressed.count
-        XCTAssertEqual(run("answer", ["choice": "yes"]),
+        XCTAssertEqual(run("answer", ["request": "pending-o/2", "choice": "yes"]),
                        ["needs_confirmation": true, "readback": "auneme wants to run rm -rf build"])
-        XCTAssertEqual(run("answer", ["choice": "no"]), ["ok": true], "saying no needs no read-back")
-        XCTAssertEqual(run("answer", ["choice": "yes", "confirmed": true]), ["ok": true])
+        XCTAssertEqual(run("answer", ["request": "pending-o/2", "choice": "no"]), ["ok": true], "saying no needs no read-back")
+        XCTAssertEqual(run("answer", ["request": "pending-o/2", "choice": "yes", "confirmed": true]), ["ok": true])
         XCTAssertEqual(agents.pressed.count, pressedBefore + 2)
 
         // The question doesn't say it, but the screen does (Claude Code's hooks).
         agents.set("o/3", .needsYou)
         agents.screens["o/3"] = ["Bash command", "  git reset --hard origin/main", "Do you want to proceed?", "❯ 1. Yes"]
-        XCTAssertEqual(run("answer", ["agent": "monorepo on omarchy", "choice": "1"])["needs_confirmation"], true)
+        XCTAssertEqual(run("answer", ["agent": "monorepo on omarchy", "request": "pending-o/3", "choice": "1"])["needs_confirmation"], true)
     }
 
     func testFocus() {
@@ -440,7 +437,7 @@ final class VoiceToolsTests: XCTestCase {
         // Their own instruction just caused it: no announcement.
         agents.set("o/1", .working)
         _ = tools.update()
-        XCTAssertEqual(run("say", ["agent": "auneme", "text": "yes go on"]), ["ok": true])
+        XCTAssertEqual(run("answer", ["agent": "auneme", "request": "pending-o/2", "choice": "no"]), ["ok": true])
         agents.set("o/2", .working)
         _ = tools.update()
         clock.time += 1

@@ -3,11 +3,13 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <map>
 #include <string>
 #include <sys/types.h>
 #include <vector>
 
 #include "loop.h"
+#include "observer.h"
 #include "rows.h"
 
 namespace crewd {
@@ -83,7 +85,11 @@ public:
     // A Claude Code hook said this ("working", "blocked", "done" or "idle").
     // Only counts while the agent hasn't reported over OSC 7501, which is
     // first-hand and quicker.
-    void hook(const std::string &state, const std::string &kind);
+    void hook(const std::string &state, const std::string &kind, const std::string &summary = {},
+              const std::string &tool = {});
+    Value promptFixture() const;
+    const Observer &observer() const { return m_observer; }
+    bool answer(const std::string &request, const std::string &choice);
 
     // Set in the agent's environment as well as crewd's own, NAME=value.
     void setEnvironment(const std::vector<std::string> &entries) { m_environment = entries; }
@@ -157,7 +163,7 @@ private:
     void report(const std::string &payload);
     void titleSignal();
     void setActivity(const std::string &activity, const std::string &kind = {}, const std::string &message = {},
-                     bool failed = false);
+                     bool failed = false, bool newRecord = false);
 
     std::string m_id, m_agent, m_directory, m_name, m_title, m_titleBuffer, m_problemDetail;
     Problem m_problem = NoProblem;
@@ -184,7 +190,14 @@ private:
     int m_viewers = 0;
     bool m_busy = false;
     bool m_attention = false;
-    Timer m_quiet;
+    Timer m_quiet, m_settle;
+    Observer m_observer;
+    bool m_manualInput = false, m_ambiguous = false;
+    void observeScreen();
+    std::vector<std::string> visibleTail() const;
+    struct Report { std::string state, kind, message; };
+    std::map<std::string, Report> m_reports;
+    std::string m_activeReport;
     std::string m_activity, m_kind, m_message, m_oscBuffer;
     bool m_failed = false;
     // Since it started: whether it has said what it's doing in any way, and

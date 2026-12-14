@@ -111,6 +111,16 @@ final class CodingTests: XCTestCase {
         XCTAssertFalse(screen.apply(update: ["t": "update", "sb": 3, "cur": [0, 0, true]]), "out of step")
     }
 
+    func testObservedPrompt() {
+        let agent = Agent(["id": "x", "started": true, "running": true, "activity": "blocked",
+                           "observation": ["source": "hook", "request": ["id": "req", "question": "Continue?",
+                                "choices": [["choice": "2", "label": "Yes"]]]]])
+        XCTAssertTrue(agent.needsYou)
+        XCTAssertEqual(agent.message, "Continue?")
+        XCTAssertEqual(agent.observation["request"]["choices"][0]["choice"].string, "2")
+        XCTAssertEqual(Agent(["id": "old"]).observation, .null)
+    }
+
     func testAgentStatus() {
         func agent(_ fields: [String: CBOR]) -> Agent {
             var meta: [String: CBOR] = ["id": "x", "agent": "claude", "started": true, "running": true]

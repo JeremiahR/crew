@@ -110,14 +110,11 @@ on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "mon
    plain), then Enter (`\r`) as a separate write. Refuses with
    `{"needs_confirmation": true, "readback": "…"}` if `text` is destructive
    (below) and `confirmed` isn't true. Returns `{"ok": true}`.
-4. `answer(agent?, choice, confirmed?)` → answers a pending prompt. `agent`
-   defaults to the agent that most recently entered `needs you`. `choice` is
-   what the person picked: `"1"`…`"9"` (sends the digit), `"yes"`/`"y"`
-   (sends `y` for yes/no prompts, otherwise `1`), `"no"`/`"n"` (sends `n`
-   or Esc), `"enter"`, `"esc"`. If the pending question is destructive and
-   `confirmed` isn't true, send nothing and return
-   `{"needs_confirmation": true, "readback": "<agent> wants to <question>"}`.
-   No pending question: `{"error": "nothing is waiting for an answer"}`.
+4. `answer(agent?, request, choice, confirmed?)` submits one offered option.
+   Take the request ID and choices from the same `observation.request` in
+   `read` or `list_agents`. Read back destructive choices first. Missing,
+   changed or unsupported prompts require manual review. Never retry an
+   ambiguous submission. Success means input was submitted, not completed.
 5. `focus(agent)` → shows that agent (desktop: makes it current; iPhone:
    navigates to it). Returns `{"ok": true}`.
 6. `close(agent, confirmed?)` → stops the agent and takes it off the list.
@@ -145,7 +142,7 @@ Declarations, given to the model verbatim (both apps):
  {"name": "list_agents", "behavior": "NON_BLOCKING", "description": "List every agent Crew can see, on every computer, with its state and any question it's waiting on, plus connected computers and their recent folders.", "parameters": {"type": "OBJECT", "properties": {}}},
  {"name": "read", "behavior": "NON_BLOCKING", "description": "Read the end of an agent's terminal screen, to see what it is doing or asking.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "The agent, as the person said it."}, "lines": {"type": "INTEGER", "description": "How many lines from the bottom, default 40."}}, "required": ["agent"]}},
  {"name": "say", "behavior": "NON_BLOCKING", "description": "Send an instruction or message to an agent, as if typed and submitted.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "text": {"type": "STRING", "description": "What to send, in the person's words."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive instruction."}}, "required": ["agent", "text"]}},
- {"name": "answer", "behavior": "NON_BLOCKING", "description": "Answer the question or permission prompt an agent is waiting on.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "Omit for the agent that asked most recently."}, "choice": {"type": "STRING", "description": "1-9 for a numbered option, yes, no, enter or esc."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive action."}}, "required": ["choice"]}},
+ {"name": "answer", "behavior": "NON_BLOCKING", "description": "Answer the question or permission prompt an agent is waiting on.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "Omit for the agent that asked most recently."}, "request": {"type": "STRING", "description": "Exact observation.request.id returned by read or list_agents for the question the user answered."}, "choice": {"type": "STRING", "description": "An offered choice from observation.request.choices. Never infer a number."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive action."}}, "required": ["request", "choice"]}},
  {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}},
  {"name": "close", "behavior": "NON_BLOCKING", "description": "Close an agent: stop it and take it off the list. Always read it back and wait for a yes first.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back."}}, "required": ["agent"]}},
  {"name": "create", "behavior": "NON_BLOCKING", "description": "Start a new agent (claude, codex, or agy) in a folder on a computer.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "claude (Claude Code), codex (Codex), or agy (Antigravity)."}, "folder": {"type": "STRING", "description": "Folder path on that computer (e.g. ~/Work/crew), or a project name from its recent folders; empty for home."}, "computer": {"type": "STRING", "description": "Computer name; omit to use the focused or only connected computer."}, "name": {"type": "STRING", "description": "Optional display name for the agent; defaults to the folder's name."}, "skip_permissions": {"type": "BOOLEAN", "description": "Run without permission prompts. Only set true after the person confirms your read-back."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of starting with skip_permissions."}}, "required": ["agent"]}},

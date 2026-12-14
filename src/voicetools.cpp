@@ -230,6 +230,7 @@ QList<voice::Agent> BackendAgents::agents() const {
                     : session->kind() == "auth"                  ? QStringLiteral("signing in")
                                                                  : QStringLiteral("an answer");
         }
+        agent.observation = session->observation().toJsonObject();
         agent.focused = i == m_backend->current();
         list << agent;
     }
@@ -241,6 +242,16 @@ Session *BackendAgents::find(const QString &id) const {
         if (auto *session = static_cast<Session *>(object); session->id() == id)
             return session;
     return nullptr;
+}
+
+void BackendAgents::answer(const QString &id, const QString &request, const QString &choice,
+                           std::function<void(bool)> done) {
+    auto *session = find(id);
+    if (!session || !session->host() || session->phase() != "blocked") {
+        done(false);
+        return;
+    }
+    session->host()->answer(id, request, choice, done);
 }
 
 void BackendAgents::screen(const QString &id, std::function<void(const QStringList &)> done) {
@@ -306,7 +317,10 @@ void BackendAgents::say(const QString &id, const QString &text) {
     session->paste(text);
     // Enter on its own, a moment later, so the agent sees the paste end
     // before it's submitted.
-    QTimer::singleShot(100, session, [session] { session->key(VTERM_KEY_ENTER, VTERM_MOD_NONE); });
+    QTimer::singleShot(100, session, [session] {
+        if (session->reachable() && session->running() && session->activity() != "blocked")
+            session->key(VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    });
 }
 
 void BackendAgents::press(const QString &id, const QByteArray &keys) {
@@ -387,6 +401,8 @@ void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &
                               {"computer", agent.computer}, {"state", agent.state}, {"focused", agent.focused}};
             if (!agent.question.isEmpty())
                 entry.insert("question", agent.question);
+            if (!agent.observation.isEmpty())
+                entry.insert("observation", agent.observation);
             list.append(entry);
         }
         QJsonArray computers;
@@ -635,6 +651,8 @@ void VoiceTools::read(const QJsonObject &args, const Done &done) {
                              {"screen", kept.mid(qMax(0, int(kept.size()) - lines)).join('\n')}};
         if (!agent.question.isEmpty())
             response.insert("question", agent.question);
+        if (!agent.observation.isEmpty())
+            response.insert("observation", agent.observation);
         done(response, tr("read %1").arg(agent.name));
     });
 }
@@ -651,6 +669,10 @@ void VoiceTools::say(const QJsonObject &args, const Done &done) {
     const QString text = args.value("text").toString().trimmed();
     if (text.isEmpty()) {
         done({{"error", QStringLiteral("nothing to say")}}, {});
+        return;
+    }
+    if (agent.state == "needs you") {
+        done({{"error", "Use answer for a verified prompt, or open the terminal."}}, {});
         return;
     }
     if (voice::destructive(text) && !args.value("confirmed").toBool()) {
@@ -685,55 +707,49 @@ void VoiceTools::answer(const QJsonObject &args, const Done &done) {
         return;
     }
     const voice::Agent agent = agents[index];
-    const QString choice = args.value("choice").toString().trimmed().toLower();
+    const QString request = args.value("request").toString();
+    const auto prompt = agent.observation.value("request").toObject();
+    if (request.isEmpty() || request != prompt.value("id").toString()) {
+        done({{"error", "Missing or stale request. Read the current prompt and ask again."}}, {});
+        return;
+    }
+    QString choice = args.value("choice").toString().trimmed().toLower();
+    if (choice == "y") choice = "yes";
+    if (choice == "n") choice = "no";
     const bool confirmed = args.value("confirmed").toBool();
     QPointer<VoiceTools> guard(this);
-    m_agents->screen(agent.id, [this, guard, agent, choice, confirmed, done](const QStringList &rows) {
+    m_agents->screen(agent.id, [this, guard, agent, request, choice, confirmed, done](const QStringList &rows) {
         if (!guard)
             return;
-        QStringList bottom;
-        for (const QString &row : rows)
-            if (!row.trimmed().isEmpty())
-                bottom << row;
-        bottom = bottom.mid(qMax(0, int(bottom.size()) - 12));
-        // What's asked: the agent's own words, or the end of its screen.
-        const QString asked = agent.question + '\n' + bottom.join('\n');
-        static const QRegularExpression yesNo(QStringLiteral(R"([(\[]\s*y(?:es)?\s*/\s*n(?:o)?\s*[)\]]|\by/n\b)"),
-                                              QRegularExpression::CaseInsensitiveOption);
-        const bool isYesNo = yesNo.match(asked).hasMatch();
-
-        QByteArray keys;
-        if (choice.size() == 1 && choice[0] >= '1' && choice[0] <= '9')
-            keys = choice.toLatin1();
-        else if (choice == "yes" || choice == "y")
-            keys = isYesNo ? "y" : "1";
-        else if (choice == "no" || choice == "n")
-            keys = isYesNo ? "n" : "\x1b";
-        else if (choice == "enter")
-            keys = "\r";
-        else if (choice == "esc" || choice == "escape")
-            keys = "\x1b";
-        if (keys.isEmpty()) {
-            done({{"error", QStringLiteral("choice is 1-9, yes, no, enter or esc")}}, {});
+        if (rows.isEmpty() && choice != "no") {
+            done({{"error", "Could not read the prompt. Open the terminal."}}, {});
             return;
         }
-        // Saying no or backing out is never the dangerous part.
-        const bool declining = keys == "n" || keys == "\x1b";
-        if (!declining && !confirmed && voice::destructive(agent.question.isEmpty() ? bottom.join('\n') : agent.question)) {
-            QString what = agent.question.isEmpty() ? bottom.value(bottom.size() - 1) : agent.question;
+        QString risky = voice::destructive(agent.question) ? agent.question : QString();
+        for (const auto &row : rows.mid(qMax(0, rows.size() - 12)))
+            if (risky.isEmpty() && voice::destructive(row.trimmed()))
+                risky = row.trimmed();
+        if (choice != "no" && !confirmed && !risky.isEmpty()) {
             static const QRegularExpression allowBash(QStringLiteral(R"(^Allow\s+Bash\((.*)\)\??$)"));
-            if (const auto bash = allowBash.match(what); bash.hasMatch())
-                what = QStringLiteral("run ") + bash.captured(1);
-            else if (what.startsWith(QLatin1String("Allow ")))
-                what = what.mid(6);
-            const QString readback = QStringLiteral("%1 wants to %2").arg(agent.name, what);
-            done({{"needs_confirmation", true}, {"readback", readback}}, tr("asked to confirm: %1").arg(readback));
+            if (const auto m = allowBash.match(risky); m.hasMatch())
+                risky = QStringLiteral("run ") + m.captured(1);
+            else if (risky.startsWith(QLatin1String("Allow ")))
+                risky = risky.mid(6);
+            done({{"needs_confirmation", true}, {"readback", QStringLiteral("%1 wants to %2").arg(agent.name, risky)}},
+                 tr("asked to confirm: %1").arg(agent.name));
             return;
         }
-        m_agents->press(agent.id, keys);
-        m_actedOn = agent.id;
-        emit acted(agent.id);
-        done({{"ok", true}}, tr("answered %1: %2").arg(agent.name, choice));
+        m_agents->answer(agent.id, request, choice, [this, guard, agent, choice, done](bool ok) {
+            if (!guard)
+                return;
+            if (!ok) {
+                done({{"error", "Could not verify submission. Inspect the terminal before trying again."}}, {});
+                return;
+            }
+            m_actedOn = agent.id;
+            emit acted(agent.id);
+            done({{"ok", true}}, tr("answered %1: %2").arg(agent.name, choice));
+        });
     });
 }
 

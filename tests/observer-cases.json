@@ -1,0 +1,17 @@
+[
+  {"name":"Claude reordered", "kind":"permission", "lines":["Run tests?", "❯ 1. No", "2. Yes", "3. Yes, always", "Esc to cancel"], "labels":["No","Yes","Yes, always"], "yes":"2", "no":"1"},
+  {"name":"Codex menu", "kind":"permission", "lines":["Continue?", "› 1. Yes", "2. No", "Enter to confirm · Esc to cancel"], "labels":["Yes","No"], "yes":"1","no":"2"},
+  {"name":"Direct yes or no", "kind":"question", "lines":["Save draft? [Y/n]"], "labels":["Yes","No"], "yes":"y","no":"n"},
+  {"name":"Named options only", "kind":"question", "lines":["Which theme?", "1. Light", "❯ 2. Dark"], "labels":["Light","Dark"]},
+  {"name":"Permanent consent is distinct", "kind":"permission", "lines":["Apply?", "❯ 1. Yes, always", "2. No"], "labels":["Yes, always","No"], "no":"2"},
+  {"name":"Ambiguous yes", "kind":"permission", "lines":["Run?", "❯ 1. Yes", "2. YES"], "labels":["Yes","YES"]},
+  {"name":"Documentation", "state":"working", "kind":"permission", "lines":["Example:", "Continue?", "❯ 1. Yes", "2. No"]},
+  {"name":"Trailing output", "kind":"permission", "lines":["Continue? (y/n)", "Running tests..."]},
+  {"name":"Incompletely rendered", "kind":"permission", "lines":["Continue?", "❯ 1. Yes"]},
+  {"name":"List in prose", "kind":"question", "lines":["Which?", "1. First", "2. Second"]},
+  {"name":"Sign in", "kind":"auth", "lines":["Authorize? (y/n)"]},
+  {"name":"Unknown kind", "kind":"other", "lines":["Continue? (y/n)"]},
+  {"name":"No active interaction", "state":"done", "kind":"permission", "lines":["All done? (y/n)"]},
+  {"name":"Old yes no in command", "kind":"question", "lines":["echo 'Choose (y/n)'"]},
+  {"name":"Missing option", "kind":"question", "lines":["What next?", "❯ 1. One", "3. Three"]}
+]

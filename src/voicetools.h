@@ -33,6 +33,7 @@ struct Agent {
     // What it waits on, when it needs you.
     QString question;
     bool focused = false;
+    QJsonObject observation;
 };
 
 // A spoken name, made comparable: lower case, without a leading "the" or a
@@ -71,6 +72,8 @@ public:
     virtual void say(const QString &id, const QString &text) = 0;
     // Bytes as keys pressed.
     virtual void press(const QString &id, const QByteArray &keys) = 0;
+    virtual void answer(const QString &id, const QString &request, const QString &choice,
+                        std::function<void(bool)> done) = 0;
     virtual void focus(const QString &id) = 0;
     // Stops it and takes it off the list.
     virtual void close(const QString &id) = 0;
@@ -114,6 +117,8 @@ public:
     void screen(const QString &id, std::function<void(const QStringList &)> done) override;
     void say(const QString &id, const QString &text) override;
     void press(const QString &id, const QByteArray &keys) override;
+    void answer(const QString &id, const QString &request, const QString &choice,
+                std::function<void(bool)> done) override;
     void focus(const QString &id) override;
     void close(const QString &id) override;
     QList<voice::Computer> computers() const override;

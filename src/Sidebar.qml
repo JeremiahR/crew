@@ -11,6 +11,8 @@ Rectangle {
     signal finished()
 
     property string filter: ""
+    property bool waitingOnly: false
+    onCountsChanged: if (counts.blocked === 0) waitingOnly = false
     // The row whose name is being edited, or -1.
     property int renaming: -1
     // The row being dragged and where it would land, or -1.
@@ -49,6 +51,8 @@ Rectangle {
     }
 
     function matches(session) {
+        if (waitingOnly && session.phase !== "blocked")
+            return false
         if (!filter.length)
             return true
         const needle = filter.toLowerCase()
@@ -122,7 +126,7 @@ Rectangle {
                 onTextChanged: sidebar.filter = text
                 Keys.onReturnPressed: sidebar.pick()
                 Keys.onEnterPressed: sidebar.pick()
-                Keys.onEscapePressed: { text = ""; sidebar.finished() }
+                Keys.onEscapePressed: { text = ""; sidebar.waitingOnly = false; sidebar.finished() }
             }
             Text {
                 anchors.fill: field
@@ -210,11 +214,12 @@ Rectangle {
                 readonly property var host: backend.hosts.length >= 0 ? backend.host(section) : null
                 // Not by `visible`: the list sets that on its sections itself.
                 readonly property bool shown: sidebar.grouped && !!host
+                    && (!sidebar.waitingOnly || backend.sessions.some(s => s.hostKey === section && sidebar.matches(s)))
                 width: list.width
                 height: shown ? implicitHeight : 0
 
                 Repeater {
-                    model: !header.shown || sidebar.filter.length ? [] : sidebar.emptyHostsBefore(header.section)
+                    model: !header.shown || sidebar.waitingOnly || sidebar.filter.length ? [] : sidebar.emptyHostsBefore(header.section)
                     delegate: HostHeader {
                         required property var modelData
                         width: header.width
@@ -231,7 +236,7 @@ Rectangle {
             // The computers after the last that lists agents.
             footer: Column {
                 width: list.width
-                visible: sidebar.grouped && !sidebar.filter.length
+                visible: sidebar.grouped && !sidebar.waitingOnly && !sidebar.filter.length
                 Repeater {
                     model: sidebar.emptyHostsBefore("")
                     delegate: HostHeader {
@@ -382,6 +387,7 @@ Rectangle {
                     }
                     Text {
                         width: parent.width
+                        textFormat: Text.PlainText
                         text: !entry.session.reachable ? win.hostReason(entry.session.host)
                             : entry.session.error.length ? entry.session.error
                             : !entry.session.started ? qsTr("Not started · %1").arg(entry.session.displayDirectory)
@@ -464,6 +470,19 @@ Rectangle {
             Text {
                 objectName: "summaryWaiting"
                 visible: sidebar.counts.blocked > 0
+                font.underline: sidebar.waitingOnly || waitingHover.hovered
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: text
+                Accessible.checked: sidebar.waitingOnly
+                Accessible.onToggleAction: sidebar.waitingOnly = !sidebar.waitingOnly
+                HoverHandler { id: waitingHover; cursorShape: Qt.PointingHandCursor }
+                TapHandler {
+                    onTapped: {
+                        field.text = ""
+                        sidebar.waitingOnly = !sidebar.waitingOnly
+                        list.positionViewAtBeginning()
+                    }
+                }
                 text: qsTr("%Ln need you", "", sidebar.counts.blocked)
                 color: win.amber
                 font.pixelSize: 12

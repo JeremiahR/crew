@@ -296,7 +296,7 @@ final class AppAgents: VoiceAgentSource {
                                agent: agent.agentName, folder: host.displayPath(agent.directory), computer: host.name,
                                state: VoiceAgent.state(of: agent, reachable: reachable),
                                question: agent.message, kind: agent.kind, failed: agent.failed,
-                               tellsWaiting: tellsWaiting)
+                               tellsWaiting: tellsWaiting, observation: agent.observation)
                 }
             }
         }
@@ -334,8 +334,19 @@ final class AppAgents: VoiceAgentSource {
             // a new line.
             host.connection.paste(agent, text)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                MainActor.assumeIsolated { host.key(agent, .enter) }
+                MainActor.assumeIsolated {
+                    if let current = host.agent(agent), current.running && !current.needsYou {
+                        host.key(agent, .enter)
+                    }
+                }
             }
+        }
+    }
+
+    func submit(_ id: String, request: String, choice: String, completion: @escaping (Bool) -> Void) {
+        guard let (host, agent) = find(id) else { return completion(false) }
+        MainActor.assumeIsolated {
+            host.connection.answer(agent, requestID: request, choice: choice, completion: completion)
         }
     }
 

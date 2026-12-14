@@ -37,6 +37,8 @@ public struct VoiceAgent: Equatable, Sendable {
     public var folder: String
     public var computer: String
     public var state: State
+    /// State evidence and the current prompt, if crewd recognized it.
+    public var observation: JSON
     /// What it's asking, when it needs you; "" when it hasn't said.
     public var question: String
     /// Why it's blocked: "permission", "question", "auth", or "".
@@ -44,17 +46,19 @@ public struct VoiceAgent: Equatable, Sendable {
     /// Its last report was an error.
     public var failed: Bool
     /// Its crewd says when an agent is waiting (crewd 0.4 and later). With
-    /// an older one, `answer` can't tell, so it lets an answer through.
+    /// an older one, prompt replies require manual review.
     public var tellsWaiting: Bool
 
     public init(id: String, name: String, agent: String, folder: String, computer: String, state: State,
-                question: String = "", kind: String = "", failed: Bool = false, tellsWaiting: Bool = true) {
+                question: String = "", kind: String = "", failed: Bool = false, tellsWaiting: Bool = true,
+                observation: JSON = .null) {
         self.id = id
         self.name = name
         self.agent = agent
         self.folder = folder
         self.computer = computer
         self.state = state
+        self.observation = observation
         self.question = question
         self.kind = kind
         self.failed = failed
@@ -116,6 +120,7 @@ public protocol VoiceAgentSource: AnyObject {
     /// then Enter as a separate write.
     func type(_ id: String, _ text: String)
     func press(_ id: String, _ input: AnswerInput)
+    func submit(_ id: String, request: String, choice: String, completion: @escaping (Bool) -> Void)
     func focus(_ id: String)
     /// Stops it and takes it off the list.
     func close(_ id: String)
@@ -289,6 +294,7 @@ public final class VoiceTools {
                 "computer": .string(agent.computer), "state": .string(agent.state.rawValue),
                 "focused": .bool(agent.id == focused),
             ]
+            if agent.observation != .null { entry["observation"] = agent.observation }
             if agent.state == .needsYou, !agent.questionText.isEmpty { entry["question"] = .string(agent.questionText) }
             return .object(entry)
         })]
@@ -345,6 +351,7 @@ public final class VoiceTools {
         }
         let count = max(1, min(120, args["lines"].int ?? 40))
         var response: [String: JSON] = ["name": .string(agent.name), "state": .string(agent.state.rawValue)]
+        if agent.observation != .null { response["observation"] = agent.observation }
         if agent.state == .needsYou, !agent.questionText.isEmpty { response["question"] = .string(agent.questionText) }
         onAction?("Read \(agent.name)")
         switch agent.state {
@@ -384,6 +391,7 @@ public final class VoiceTools {
         guard !text.isEmpty else { return ["error": "nothing to say"] }
         if agent.state == .unreachable { return unreachable(agent) }
         guard agent.isRunning else { return ["error": .string("\(agent.name) isn't running")] }
+        if agent.state == .needsYou { return ["error": "Use answer for a verified prompt, or open the terminal."] }
         if Destructive.isDestructive(text) && args["confirmed"].bool != true {
             onAction?("Asked before telling \(agent.name): \(text)")
             return ["needs_confirmation": true, "readback": .string("Tell \(spokenName(agent)): \(text)")]
@@ -395,10 +403,6 @@ public final class VoiceTools {
         onAction?("Told \(agent.name): \(text)")
         return ["ok": true]
     }
-
-    /// (y/n), [Y/n], (yes/no), or a bare y/n.
-    private static let yesNo = try! NSRegularExpression(pattern: #"[\(\[]\s*y(?:es)?\s*/\s*n(?:o)?\s*[\)\]]|\by/n\b"#,
-                                                        options: [.caseInsensitive])
 
     /// How a risky prompt is read back: "Allow Bash(rm -rf build)?" as
     /// "auneme wants to run rm -rf build".
@@ -437,32 +441,21 @@ public final class VoiceTools {
         guard agent.state == .needsYou || (!agent.tellsWaiting && agent.isRunning) else {
             return completion(["error": "nothing is waiting for an answer"])
         }
-        let choice = (args["choice"].string ?? args["choice"].int.map(String.init) ?? "")
+        guard let request = args["request"].string, !request.isEmpty,
+              request == agent.observation["request"]["id"].string else {
+            return completion(["error": "Missing or stale request. Read the current prompt and ask again."])
+        }
+        let raw = (args["choice"].string ?? args["choice"].int.map(String.init) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let confirmed = args["confirmed"].bool == true
-
-        let finish: ([String]?) -> Void = { [weak self] screen in
-            guard let self else { return }
-            let bottom = (screen ?? []).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.suffix(12).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let prompt = ([agent.question] + bottom).joined(separator: "\n")
-            let range = NSRange(prompt.startIndex..., in: prompt)
-            let isYesNo = VoiceTools.yesNo.firstMatch(in: prompt, range: range) != nil
-            let input: AnswerInput
-            var affirmative = true
-            switch choice {
-            case "1", "2", "3", "4", "5", "6", "7", "8", "9": input = .characters(choice)
-            case "yes", "y", "approve", "allow", "ok", "okay": input = .characters(isYesNo ? "y" : "1")
-            case "no", "n", "deny", "reject":
-                input = isYesNo ? .characters("n") : .escape
-                affirmative = false
-            case "enter", "return": input = .enter
-            case "esc", "escape", "cancel":
-                input = .escape
-                affirmative = false
-            default:
-                return completion(["error": "choice must be 1-9, yes, no, enter or esc"])
+        let choice = raw == "y" ? "yes" : raw == "n" ? "no" : raw
+        guard let source else { return completion(unreachable(agent)) }
+        source.readScreen(agent.id) { [weak self] screen in
+            guard let self, let source = self.source else { return }
+            let bottom = (screen ?? []).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.suffix(12)
+            if choice != "no", bottom.isEmpty {
+                return completion(["error": "Could not read the prompt. Open the terminal."])
             }
-            if affirmative && !confirmed {
+            if choice != "no", args["confirmed"].bool != true {
                 let risky = Destructive.isDestructive(agent.question) ? agent.question
                     : bottom.first(where: Destructive.isDestructive)
                 if let risky {
@@ -471,19 +464,17 @@ public final class VoiceTools {
                                        "readback": .string(VoiceTools.readback(self.spokenName(agent), risky))])
                 }
             }
-            self.acted[agent.id] = self.now()
-            self.lastActedOn = agent.id
-            self.source?.press(agent.id, input)
-            self.onActed?(agent.id)
-            self.onAction?("Answered \(agent.name): \(choice)")
-            completion(["ok": true])
-        }
-        // The question may not say it all (Claude Code's hooks say only
-        // that it's asking): the screen does.
-        if let source, agent.isRunning {
-            source.readScreen(agent.id, completion: finish)
-        } else {
-            finish(nil)
+            source.submit(agent.id, request: request, choice: choice) { [weak self] ok in
+                guard let self else { return }
+                guard ok else {
+                    return completion(["error": "Could not verify submission. Inspect the terminal before trying again."])
+                }
+                self.acted[agent.id] = self.now()
+                self.lastActedOn = agent.id
+                self.onActed?(agent.id)
+                self.onAction?("Submitted answer to \(agent.name): \(choice)")
+                completion(["ok": true])
+            }
         }
     }
 

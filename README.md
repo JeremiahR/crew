@@ -171,6 +171,12 @@ Supervisor in the top bar, or `Ctrl+Shift+S` (`Cmd+Shift+S` on a Mac), and a
 panel opens beside the terminal: what you said, what the Supervisor said, and
 a line for each thing it did.
 
+Click the amber waiting count to filter the sidebar. When Crew recognizes
+the current prompt, the Supervisor can submit one of the offered choices.
+On iPhone, tap Review in the agent's terminal. If the prompt changed, is
+unfamiliar, or comes from an older daemon, answer in the terminal instead.
+See [the session observer](docs/observer.md) for supported prompts and replay tests.
+
 Type at the bottom of the panel, and Enter sends (Shift+Enter starts a new
 line). Type `@` to name an agent: a list of them comes up, and Tab or Enter
 puts one in, so you can write `@hetzner run the tests`, `close @hetzner`, or

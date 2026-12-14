@@ -101,11 +101,15 @@ void Session::apply(const QCborMap &meta) {
         emit attentionChanged();
     }
     QString message = meta.value("msg").toString().simplified();
+    const auto observation = meta.value("observation").toMap();
+    if (message.isEmpty())
+        message = observation.value("request").toMap().value("question").toString().simplified();
     if (message.size() > 200)
         message = message.left(199) + QChar(0x2026);
     const QString activity = meta.value("activity").toString(), kind = meta.value("kind").toString();
     const bool failed = meta.value("failed").toBool();
-    if (activity != m_activity || kind != m_kind || message != m_message || failed != m_failed) {
+    if (observation != m_observation || activity != m_activity || kind != m_kind || message != m_message || failed != m_failed) {
+        m_observation = observation;
         m_activity = activity;
         m_kind = kind;
         m_message = message;

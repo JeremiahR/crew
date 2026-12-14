@@ -1022,6 +1022,10 @@ void Voice::announce() {
         if (!m_ready || socket != m_socket)
             return;
         QString payload = text;
+        const auto request = primary.observation.value("request").toObject();
+        if (!request.isEmpty())
+            payload += QStringLiteral("\n[crew] Pending request for %1: %2").arg(
+                primary.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
         const QString tail = trimScreen(rows, 25);
         if (!tail.isEmpty()) {
             m_lastSentScreen.insert(primaryId, tail);

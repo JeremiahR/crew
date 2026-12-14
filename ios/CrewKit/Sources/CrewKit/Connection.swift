@@ -258,6 +258,13 @@ public final class Connection {
         }
     }
 
+    public func answer(_ id: String, requestID: String, choice: String, completion: @escaping (Bool) -> Void) {
+        guard !requestID.isEmpty else { return completion(false) }
+        request(["t": "answer", "id": CBOR(id), "request": CBOR(requestID), "choice": CBOR(choice)]) {
+            completion($0["ok"].bool)
+        }
+    }
+
     public func close(_ id: String) { send(["t": "close", "id": CBOR(id)]) }
     public func restart(_ id: String) { send(["t": "restart", "id": CBOR(id)]) }
     public func rename(_ id: String, to name: String) { send(["t": "rename", "id": CBOR(id), "name": CBOR(name)]) }

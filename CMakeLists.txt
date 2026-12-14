@@ -26,6 +26,7 @@ set(crewd_sources
   crewd/config.cpp crewd/config.h
   crewd/daemon.cpp crewd/daemon.h
   crewd/loop.cpp crewd/loop.h
+  crewd/observer.cpp crewd/observer.h
   crewd/protocol.h
   crewd/rows.cpp crewd/rows.h
   crewd/system.cpp crewd/system.h

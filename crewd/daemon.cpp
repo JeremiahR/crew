@@ -410,7 +410,8 @@ void Daemon::handle(Client *client, const Value &message) {
     // it may have hung up already.
     if (type == "hook") {
         if (Terminal *terminal = byId(message["id"].toString()))
-            terminal->hook(message["state"].toString(), message["kind"].toString());
+            terminal->hook(message["state"].toString(), message["kind"].toString(),
+                           message["msg"].toString(), message["tool"].toString());
         return;
     }
     if (client->gone)
@@ -418,6 +419,27 @@ void Daemon::handle(Client *client, const Value &message) {
     // `crewd --config`: one-shot config request from an agent or CLI, no hello needed.
     if (type == "config") {
         handleConfigRequest(client, message);
+        return;
+    }
+    // A local diagnostic snapshot. Keep prompt text, user input and request
+    // tokens out of the recording, even if callers redirect it to a file.
+    if (type == "capture_prompt") {
+        auto *terminal = byId(message["id"].toString());
+        Value reply = Value::map({{"t", "fixture"}});
+        if (terminal && terminal->running() && terminal->activity() == "blocked" && terminal->kind() != "auth")
+            reply.insert("sample", terminal->promptFixture());
+        send(client, reply);
+        return;
+    }
+    if (type == "observe") {
+        Value sessions = Value::array();
+        for (const auto *session : m_terminals) {
+            sessions.append(Value::map({{"id", session->id()}, {"agent", session->agent()},
+                                        {"running", session->running()}, {"busy", session->busy()},
+                                        {"pending", session->observer().pending()},
+                                        {"events", session->observer().history()}}));
+        }
+        send(client, Value::map({{"t", "observations"}, {"sessions", sessions}}));
         return;
     }
     if (type == "hello") {
@@ -433,6 +455,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"id", m_id},
                                  {"peek", true},
                                  {"pasteImage", true},
+                                 {"observer", true},
                                  {"config", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
@@ -488,6 +511,12 @@ void Daemon::handle(Client *client, const Value &message) {
         send(client, Value::map({{"t", "reply"},
                                  {"r", request},
                                  {"list", Value::strings(completions(message["partial"].toString()))}}));
+    } else if (type == "answer") {
+        const bool ok = terminal && terminal->answer(message["request"].toString(), message["choice"].toString());
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"ok", ok}}));
+    } else if (type == "history") {
+        send(client, Value::map({{"t", "reply"}, {"r", request},
+                                 {"events", terminal ? terminal->observer().history() : Value::array()}}));
     } else if (type == "peek") {
         Strings out;
         if (terminal && terminal->started()) {
@@ -593,6 +622,7 @@ Value Daemon::meta(const Terminal *terminal) const {
                        {"busy", terminal->busy()},
                        {"attention", terminal->attention()},
                        {"activity", terminal->activity()},
+                       {"observation", terminal->observer().snapshot()},
                        {"kind", terminal->kind()},
                        {"msg", terminal->message()},
                        {"failed", terminal->failed()}});

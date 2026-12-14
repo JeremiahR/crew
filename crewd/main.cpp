@@ -17,6 +17,7 @@
 // on any Linux, and it builds anywhere there's a C++ compiler.
 
 #include "config.h"
+#include "observer.h"
 #include "daemon.h"
 #include "protocol.h"
 #include "system.h"
@@ -329,14 +330,20 @@ bool waitFor(int fd, short events, int ms) {
 int hook(const std::string &state, const std::string &kind) {
     // Never longer than this, whatever hangs.
     ::alarm(2);
-    // What Claude Code says on stdin isn't needed, but it's read so it
-    // never waits on a full pipe.
+    // Bound memory, but keep draining large tool events.
+    std::string payload;
+    bool oversized = false;
     setNonblocking(0);
     for (int64_t until = nowMs() + 1000; nowMs() < until;) {
         if (!waitFor(0, POLLIN, int(until - nowMs())))
             break;
         char chunk[65536];
         const ssize_t n = ::read(0, chunk, sizeof chunk);
+        if (n > 0 && !oversized && (state == "blocked" || state == "working")) {
+            oversized = payload.size() + size_t(n) > 65536;
+            if (!oversized)
+                payload.append(chunk, size_t(n));
+        }
         if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
             break;
     }
@@ -361,7 +368,13 @@ int hook(const std::string &state, const std::string &kind) {
         ::close(sock);
         return 0;
     }
-    std::string out = frame(Value::map({{"t", "hook"}, {"id", id}, {"state", state}, {"kind", kind}}));
+    const auto event = oversized ? Value() : Value::fromJson(payload);
+    const auto summary = hookSummary(event, kind);
+    const auto &name = event["tool_name"].toString();
+    const auto tool = event["hook_event_name"].toString() == "PostToolUse"
+        ? (name.size() <= 64 ? name : "other") : std::string();
+    std::string out = frame(Value::map({{"t", "hook"}, {"id", id}, {"state", state}, {"kind", kind},
+                                        {"msg", summary}, {"tool", tool}}));
     for (int64_t until = nowMs() + 1000; !out.empty() && nowMs() < until;) {
         if (!drain(sock, out, true) || (!out.empty() && !waitFor(sock, POLLOUT, int(until - nowMs()))))
             break;
@@ -370,9 +383,8 @@ int hook(const std::string &state, const std::string &kind) {
     return 0;
 }
 
-// Sends a single CBOR config request to a running crewd and waits for its
-// `config_res` reply; returns false if crewd isn't reachable.
-bool requestConfigFromDaemon(const std::string &socketPath, const Value &req, Value *reply) {
+// One local CBOR request, without starting a daemon or attaching a viewer.
+bool oneShotRequest(const std::string &socketPath, const Value &req, Value *reply) {
     const int sock = connectTo(socketPath);
     if (sock < 0)
         return false;
@@ -461,7 +473,7 @@ int runConfigCli(const std::string &socketPath, const std::string &stateDir, con
         if (!key.empty())
             req.insert("key", key);
         Value reply;
-        if (!requestConfigFromDaemon(socketPath, req, &reply)) {
+        if (!oneShotRequest(socketPath, req, &reply)) {
             if (target == "all") {
                 reply = Value::map({
                     {"ok", true},
@@ -512,7 +524,7 @@ int runConfigCli(const std::string &socketPath, const std::string &stateDir, con
             {"value", val},
         });
         Value reply;
-        if (!requestConfigFromDaemon(socketPath, req, &reply)) {
+        if (!oneShotRequest(socketPath, req, &reply)) {
             if (!config::validTarget(target)) {
                 std::fprintf(stderr, "crewd --config: target must be 'desktop' or 'ios'\n");
                 return 2;
@@ -581,6 +593,8 @@ int serve(const std::string &path, const std::string &state, const std::string &
 void usage(FILE *out) {
     std::fprintf(out,
                  "Usage: crewd [--stdio | --stop] [--socket PATH] [--state FOLDER]\n"
+                 "       crewd --observe          Print recent activity without terminal content.\n"
+                 "       crewd --capture-prompt ID   Print a redacted prompt layout for tests.\n"
                  "       crewd --hook STATE [KIND]\n"
                  "       crewd --config <get|set|path|schema> [ARGS...]\n"
                  "Keeps Crew's agents running.\n\n"
@@ -604,7 +618,8 @@ int main(int argc, char *argv[]) {
         return hook(argv[2], argc >= 4 ? argv[3] : "");
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
-    bool stdio = false, stopping = false, configMode = false;
+    bool stdio = false, stopping = false, configMode = false, observe = false;
+    std::string capture;
     std::vector<std::string> configArgs;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -632,6 +647,12 @@ int main(int argc, char *argv[]) {
                 }
             }
             break;
+        } else if (arg == "--capture-prompt") {
+            value(&capture);
+            if (capture.empty())
+                return 2;
+        } else if (arg == "--observe") {
+            observe = true;
         } else if (arg == "--stdio") {
             stdio = true;
         } else if (arg == "--stop") {
@@ -655,6 +676,26 @@ int main(int argc, char *argv[]) {
             usage(stderr);
             return 2;
         }
+    }
+    if (!capture.empty()) {
+        Value reply;
+        if (!oneShotRequest(socket, Value::map({{"t", "capture_prompt"}, {"id", capture}}), &reply) ||
+            !reply["sample"].isMap()) {
+            std::fprintf(stderr, "crewd: no capturable prompt for that session\n");
+            return 1;
+        }
+        std::printf("%s\n", reply["sample"].toJson().c_str());
+        return 0;
+    }
+    if (observe) {
+        Value reply;
+        if (!oneShotRequest(socket, Value::map({{"t", "observe"}}), &reply) ||
+            reply["t"].toString() != "observations") {
+            std::fprintf(stderr, "crewd: no observer available at %s\n", socket.c_str());
+            return 1;
+        }
+        std::printf("%s\n", reply["sessions"].toJson().c_str());
+        return 0;
     }
     if (configMode)
         return runConfigCli(socket, state, configArgs);

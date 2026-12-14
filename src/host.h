@@ -84,6 +84,7 @@ public:
     void setAddress(const QString &address);
     QString directoryId() const { return m_directoryId; }
     void setDirectoryId(const QString &id);
+    void answer(const QString &id, const QString &requestId, const QString &choice, std::function<void(bool)> done);
     bool supportsPeek() const { return m_supportsPeek; }
     bool supportsPasteImage() const { return m_supportsPasteImage; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);

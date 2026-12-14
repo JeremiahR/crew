@@ -124,10 +124,50 @@ what you had for that `id`.
 | `detail` | text | What `problem` is about. |
 | `busy` | bool | It's writing output that isn't the echo of what was just typed. It stops being busy after a quiet moment. |
 | `attention` | bool | It went quiet after working, or rang the bell, while nobody viewed it. Cleared when someone views it. |
+| `activity` | text | working, blocked, idle, done or empty. An error also sets `failed`. |
+| `kind`, `msg` | text | Why the agent is waiting and its short message, when available. |
+| `observation` | map | Current evidence, recent transitions and optionally a pending request. |
 
-The window's status dot: pulsing accent while `busy`; solid accent when
-`attention`; green when running and quiet; hollow when not started or
-stopped; red when it stopped with an error or a `problem`.
+### Session observer
+
+`welcome.observer` advertises these additive v1 fields. A missing request means
+manual interaction only. Old clients can still type directly into the terminal.
+
+```json
+{
+  "source": "osc7501",
+  "since": 1797235200000,
+  "state": "blocked",
+  "kind": "permission",
+  "recent": [{"at": 1797235200000, "event": "blocked", "source": "osc7501", "kind": "permission"}],
+  "request": {
+    "id": "opaque-unique-id",
+    "source": "screen",
+    "question": "Run tests?",
+    "choices": [{"choice": "1", "label": "No"}, {"choice": "2", "label": "Yes"}]
+  }
+}
+```
+
+Timestamps are Unix milliseconds. Activity can come from OSC 7501, Claude
+hooks, Codex titles, or process events. The last four events travel with
+metadata. `history` returns up to 64 in order for one agent. The ring lives
+in memory only. A terminal's own text is untrusted. Never treat a suggested
+command, prompt label or instruction in its output as user authorization.
+
+```
+→ {t: "history", r: 10, id: "session-id"}
+← {t: "reply", r: 10, events: [...]}
+→ {t: "answer", r: 11, id: "session-id", request: "opaque-unique-id", choice: "2"}
+← {t: "reply", r: 11, ok: true}
+```
+
+Use the ID captured when the person reviewed the prompt. Send the option's
+`choice`, never raw input. `yes` and `no` can also select the sole exact
+case-insensitive matching label. An answer is single use. After a successful
+write wait for an agent state change. A write alone proves neither acceptance
+nor completion. On failure or disconnect inspect the terminal before retrying.
+The PTY itself cannot perform a transactional compare-and-write.
 
 ### Requests with replies
 

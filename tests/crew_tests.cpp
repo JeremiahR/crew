@@ -279,6 +279,15 @@ struct FakeAgents : VoiceAgents {
     void press(const QString &id, const QByteArray &keys) override {
         log << "press " + id + " " + QString::fromLatin1(keys).replace("\x1b", "<esc>").replace("\r", "<cr>");
     }
+    void answer(const QString &id, const QString &request, const QString &choice,
+                std::function<void(bool)> done) override {
+        if (request != "pending-" + id || choice == "enter") {
+            done(false);
+            return;
+        }
+        log << "answer " + id + " " + choice;
+        done(true);
+    }
     void focus(const QString &id) override { log << "focus " + id; }
     void close(const QString &id) override { log << "close " + id; }
     void create(const QString &computerKey, const QString &agent, const QString &folder, const QString &name,
@@ -599,6 +608,165 @@ private slots:
         terminal->attach(10, 60);
         QTRY_VERIFY(screen(terminal).contains("answered"));
         QVERIFY(screen(terminal).contains("osc=on session=" + QString::fromStdString(terminal->id())));
+    }
+
+    void observerFixtureRedactsContent() {
+        crewd::Observer observer;
+        observer.transition("blocked", "permission", "hook");
+        observer.tool("user-defined-private-name");
+        const auto sample = observer.fixture({"api_key=secret", "Publish secret?", "❯ 1. Yes", "2. No, I need secret"});
+        QVERIFY(sample.toJson().find("secret") == std::string::npos);
+        QVERIFY(observer.history().toJson().find("private") == std::string::npos);
+        QCOMPARE(sample["lines"].at(2).toString(), std::string("❯ 1. yes"));
+        QCOMPARE(sample["lines"].at(3).toString(), std::string("2. Text"));
+        QCOMPARE(observer.fixture({"private? [Y/n]"})["lines"].at(0).toString(), std::string("Prompt? [y/n]"));
+    }
+
+    void observerCorpus() {
+        QFile file(QFINDTESTDATA("observer-cases.json"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto cases = QJsonDocument::fromJson(file.readAll()).array();
+        QVERIFY(!cases.isEmpty());
+        for (const auto &item : cases) {
+            const auto example = item.toObject();
+            const auto name = example.value("name").toString();
+            crewd::Strings lines;
+            for (const auto &line : example.value("lines").toArray())
+                lines.push_back(line.toString().toStdString());
+            for (const auto *answer : {"yes", "no"}) {
+                crewd::Observer observer;
+                observer.transition(example.value("state").toString("blocked").toStdString(),
+                                    example.value("kind").toString().toStdString(), "osc7501");
+                observer.observe(lines);
+                const auto request = observer.snapshot()["request"];
+                QJsonArray labels;
+                for (const auto &choice : request["choices"].list())
+                    labels.append(QString::fromStdString(choice["label"].toString()));
+                QVERIFY2(labels == example.value("labels").toArray(), qPrintable(name));
+                const auto key = observer.take(request["id"].toString(), answer);
+                QVERIFY2(key == example.value(answer).toString().toStdString(), qPrintable(name));
+            }
+        }
+    }
+
+    void observerRejectsCompetingQuestions() {
+        crewd::Terminal t("test", "agy", "/tmp");
+        t.feed("Continue? (y/n)\033]7501;state=blocked:id=a:kind=permission\007");
+        QTRY_VERIFY(t.observer().pending());
+        const auto original = t.observer().snapshot()["request"]["id"].toString();
+        t.feed("\033]7501;state=blocked:id=b:kind=permission\007");
+        QTest::qWait(200);
+        QVERIFY(!t.observer().pending());
+        t.feed("\033]7501;state=clear:id=b\007");
+        QTRY_VERIFY(t.observer().pending());
+        QVERIFY(original != t.observer().snapshot()["request"]["id"].toString());
+        t.writeRaw("n");
+        QVERIFY(!t.observer().pending());
+        t.feed("\r\nContinue? (y/n)");
+        QTest::qWait(200);
+        QVERIFY(!t.observer().pending());
+    }
+
+    void observerMetadataRoundTrip() {
+        QTemporaryDir dir;
+        crewd::Daemon daemon(local8(dir.path()), local8(dir.path() + "/crewd.sock"));
+        auto *terminal = daemon.create("claude", local8(dir.path()), {}, false);
+        terminal->feed("\033]7501;state=blocked:kind=question\007Which file?\r\n❯ 1. First\r\n2. Second");
+        QTRY_VERIFY(terminal->observer().pending());
+        auto meta = QCborValue::fromCbor(QByteArray::fromStdString(daemon.meta(terminal).toCbor())).toMap();
+        Session session(nullptr, QString::fromStdString(terminal->id()));
+        session.apply(meta);
+        QCOMPARE(session.message(), QString("Which file?"));
+        QCOMPARE(session.observation().value("source").toString(), QString("osc7501"));
+        QCOMPARE(session.observation().value("request").toMap().value("choices").toArray().size(), 2);
+        Host host("remote", {}, {});
+        host.seed(QCborArray{meta});
+        QVERIFY(!host.seen().first().toMap().contains(QStringLiteral("observation")));
+        QVERIFY(!host.seen().first().toMap().contains(QStringLiteral("msg")));
+    }
+
+    void observerReplaysRenderedPrompts() {
+        crewd::Terminal term("observer", "claude", "/tmp");
+        const auto request = [&] { return term.observer().snapshot()["request"]; };
+        const std::string menu = "Do you want to proceed?\r\n❯ 1. No\r\n  2. Yes\r\n  3. Yes, always";
+        term.feed(menu);
+        QTest::qWait(200);
+        QVERIFY(request().isNull());
+        term.feed("\033]7501;state=blocked:kind=permission\007");
+        QTRY_VERIFY(request().isMap());
+        const auto id = request()["id"].toString();
+        QCOMPARE(request()["choices"].at(1)["label"].toString(), std::string("Yes"));
+        QCOMPARE(request()["question"].toString(), std::string("Do you want to proceed?"));
+        term.feed("\033[2J\033[HNew question? [Y/n]");
+        QTRY_VERIFY(request()["id"].toString() != id && request().isMap());
+        term.feed("\r\nHere is how to use that example.");
+        QTRY_VERIFY(request().isNull());
+        term.feed("\033]7501;state=blocked:kind=auth\007\033[2J\033[HSign in? (y/n)");
+        QTest::qWait(200);
+        QVERIFY(request().isNull());
+        term.feed("\033]7501;state=working\007");
+        QVERIFY(term.observer().history().toJson().find("Sign in") == std::string::npos);
+    }
+
+    void observerChecksChoicesAndConsumesOnce() {
+        crewd::Observer observer;
+        observer.transition("blocked", "permission", "hook");
+        for (const auto &lines : std::vector<std::vector<std::string>>{
+                 {"Proceed?", "1. Yes", "2. No"}, {"Proceed?", "❯ 1. Yes", "3. No"},
+                 {"Proceed?", "❯ 1. Yes", "❯ 2. No"}, {"Proceed? (y/n)", "More text"}}) {
+            QVERIFY(!observer.observe(lines));
+            QVERIFY(!observer.pending());
+        }
+        const std::vector<std::string> menu{"Proceed?", "❯ 1. No", "2. Yes", "3. Yes, always"};
+        QVERIFY(observer.observe(menu));
+        const auto token = [&] { return observer.snapshot()["request"]["id"].toString(); };
+        const auto id = token();
+        QVERIFY(!observer.observe(menu));
+        QVERIFY(observer.take("stale", "yes").empty());
+        QVERIFY(observer.take(id, "4").empty());
+        QVERIFY(observer.take(id, "enter").empty());
+        QCOMPARE(observer.take(id, "yes"), std::string("2"));
+        QVERIFY(observer.take(id, "yes").empty());
+        QVERIFY(!observer.observe(menu));
+        observer.transition("blocked", "question", "osc7501");
+        QVERIFY(observer.observe({"Overwrite? (y/n)"}));
+        QVERIFY(id != token());
+        QCOMPARE(observer.take(token(), "no"), std::string("n"));
+        for (int i = 0; i < 80; ++i)
+            observer.transition("working", {}, "hook");
+        QCOMPARE(observer.history().size(), size_t(64));
+    }
+
+    void observerPTYRejectsOldReplies() {
+        crewd::Terminal term("live", "claude", "/tmp");
+        term.setCommand({"/bin/sh", "-c",
+            "stty raw -echo; printf 'Continue? (y/n)'; key=$(dd bs=1 count=1 2>/dev/null); "
+            "printf '\\r\\nGot:%s' \"$key\"; sleep 5"});
+        term.attach(10, 60);
+        QTRY_VERIFY(screen(&term).contains("Continue?"));
+        term.hook("blocked", "permission", "Allow Bash?");
+        QTRY_VERIFY(term.observer().pending());
+        const auto token = [&] { return term.observer().snapshot()["request"]["id"].toString(); };
+        auto id = token();
+        term.feed("\033[2J\033[HDeploy? (y/n)");
+        QVERIFY(!term.answer(id, "yes"));
+        QTRY_VERIFY(term.observer().pending() && token() != id);
+        id = token();
+        QVERIFY(term.answer(id, "no"));
+        QVERIFY(!term.answer(id, "yes"));
+        QTRY_VERIFY(screen(&term).contains("Got:n"));
+    }
+
+    void observerKeepsSiblingRequestsAndFiltersHookData() {
+        crewd::Terminal term("test", "agy", "/tmp");
+        term.feed("\033]7501;id=a:state=blocked:kind=question\007");
+        term.feed("\033]7501;id=b:state=done\007");
+        QCOMPARE(term.activity(), std::string("blocked"));
+        term.feed("\033]7501;id=a:state=clear\007");
+        QCOMPARE(term.activity(), std::string("done"));
+        const auto event = crewd::Value::fromJson(R"({"tool_name":"Bash","tool_input":{"command":"secret","description":"Run tests"},"transcript_path":"private"})");
+        QCOMPARE(crewd::hookSummary(event, "permission"), std::string("Allow Bash: Run tests"));
+        QVERIFY(crewd::hookSummary(event, "auth").empty());
     }
 
     void reportsSayWhatTheAgentIsDoing() {
@@ -1700,6 +1868,9 @@ private slots:
         agents.screens["a1"] = QStringList{"one", "", "two   ", "   ", "three"};
         agents.screens["a3"] = QStringList{"Do you want to make this edit?", "❯ 1. Yes", "  2. No"};
         agents.asked = "a3";
+        agents.screens["a2"] = QStringList{"Allow Bash(rm -rf build)?", "❯ 1. Yes", "  2. No"};
+        for (int i : {1, 2})
+            agents.list[i].observation = {{"request", QJsonObject{{"id", "pending-" + agents.list[i].id}}}};
         VoiceTools tools(&agents);
         QJsonObject response;
         QString action;
@@ -1779,33 +1950,27 @@ private slots:
         QVERIFY(call("say", {{"agent", "crew"}, {"text", "git push --force"}, {"confirmed", true}}).value("ok").toBool());
         QCOMPARE(agents.log.takeFirst(), QString("say a1 git push --force"));
 
-        // An answer goes to the one that asked last, as a menu's number.
-        QVERIFY(call("answer", {{"choice", "yes"}}).value("ok").toBool());
-        QCOMPARE(agents.log.takeFirst(), QString("press a3 1"));
-        QCOMPARE(action, QString("answered dotfiles: yes"));
-        QVERIFY(call("answer", {{"choice", "no"}}).value("ok").toBool());
-        QCOMPARE(agents.log.takeFirst(), QString("press a3 <esc>"));
-        QVERIFY(call("answer", {{"choice", "2"}}).value("ok").toBool());
-        QCOMPARE(agents.log.takeFirst(), QString("press a3 2"));
-        // A yes/no prompt gets y or n.
-        agents.screens["a3"] = QStringList{"Overwrite? (y/n)"};
-        agents.list[2].question.clear();
-        QVERIFY(call("answer", {{"choice", "no"}}).value("ok").toBool());
-        QCOMPARE(agents.log.takeFirst(), QString("press a3 n"));
-        // ... but that one overwrites, so yes is read back first.
-        QVERIFY(call("answer", {{"choice", "yes"}}).value("needs_confirmation").toBool());
+        // Never turn a guess or a stale confirmation into a key.
+        QVERIFY(call("answer", {{"choice", "yes"}}).contains("error"));
+        QVERIFY(call("answer", {{"choice", "yes"}, {"request", "old"}, {"confirmed", true}}).contains("error"));
+        QVERIFY(call("say", {{"agent", "dotfiles"}, {"text", "1"}}).contains("error"));
         QVERIFY(agents.log.isEmpty());
-        QVERIFY(call("answer", {{"choice", "y"}, {"confirmed", true}}).value("ok").toBool());
-        QCOMPARE(agents.log.takeFirst(), QString("press a3 y"));
-
-        // A dangerous permission, read back as what it'll do.
-        QVERIFY(call("answer", {{"agent", "auneme"}, {"choice", "1"}}).value("needs_confirmation").toBool());
+        auto answer = [&](QString id, QString choice, bool confirmed = false) {
+            return call("answer", {{"agent", id == "a2" ? "auneme" : "dotfiles"}, {"request", "pending-" + id},
+                                   {"choice", choice}, {"confirmed", confirmed}});
+        };
+        QVERIFY(answer("a3", "yes").value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("answer a3 yes"));
+        QVERIFY(answer("a3", "enter").contains("error"));
+        agents.screens["a3"] = QStringList{"Overwrite? (y/n)"};
+        QVERIFY(answer("a3", "no").value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("answer a3 no"));
+        QVERIFY(answer("a3", "yes").value("needs_confirmation").toBool());
+        QVERIFY(answer("a2", "1").value("needs_confirmation").toBool());
         QCOMPARE(response.value("readback").toString(), QString("auneme wants to run rm -rf build"));
         QVERIFY(agents.log.isEmpty());
-        QVERIFY(call("answer", {{"agent", "auneme"}, {"choice", "1"}, {"confirmed", true}}).value("ok").toBool());
-        QCOMPARE(agents.log.takeFirst(), QString("press a2 1"));
-        QVERIFY(call("answer", {{"agent", "auneme"}, {"choice", "enter"}, {"confirmed", true}}).value("ok").toBool());
-        QCOMPARE(agents.log.takeFirst(), QString("press a2 <cr>"));
+        QVERIFY(answer("a2", "1", true).value("ok").toBool());
+        QCOMPARE(agents.log.takeFirst(), QString("answer a2 1"));
 
         // Nothing waiting.
         QCOMPARE(call("answer", {{"agent", "crew"}, {"choice", "yes"}}).value("error").toString(),
