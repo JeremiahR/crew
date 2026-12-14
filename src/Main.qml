@@ -82,6 +82,7 @@ ApplicationWindow {
     // The voice transcript beside the terminal: it opens when voice comes on,
     // and its open/closed state is remembered in window.json across restarts.
     readonly property bool transcriptOpen: backend.supervisorOpen
+    onTranscriptOpenChanged: voice.panelOpen = transcriptOpen
     readonly property bool showTranscript: transcriptOpen && width >= 900
     // Set once the decision to quit is made, so the close request that
     // quitting sends to the window is let through.
@@ -219,8 +220,7 @@ ApplicationWindow {
     onOverlayOpenChanged: if (!overlayOpen) Qt.callLater(focusTerminal)
     onActiveChanged: if (active) Qt.callLater(focusTerminal)
     Component.onCompleted: {
-        if (backend.supervisorOpen)
-            voice.warmUp()
+        voice.panelOpen = backend.supervisorOpen
         Qt.callLater(focusTerminal)
     }
 

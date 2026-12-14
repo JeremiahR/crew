@@ -814,20 +814,39 @@ void VoiceAnnouncer::update(const QList<voice::Agent> &agents, qint64 now) {
     m_seen = true;
 }
 
+void VoiceAnnouncer::seedWaiting(const QList<voice::Agent> &agents) {
+    for (const voice::Agent &agent : agents) {
+        m_states.insert(agent.id, agent.state);
+        if (agent.state != "needs you")
+            continue;
+        m_queue.removeIf([&](const Line &line) { return line.id == agent.id; });
+        const QString text = agent.question.isEmpty()
+                                 ? QStringLiteral("[crew] %1 needs you").arg(agent.name)
+                                 : QStringLiteral("[crew] %1 needs you: %2").arg(agent.name, agent.question);
+        m_queue << Line{agent.id, text, true};
+    }
+    m_seen = true;
+}
+
 void VoiceAnnouncer::acted(const QString &id, qint64 now) {
     m_actedId = id;
     m_actedAt = now;
 }
 
-QString VoiceAnnouncer::take(QStringList *ids) {
+QString VoiceAnnouncer::take(QStringList *ids, bool *hadNeedsYou) {
     std::stable_sort(m_queue.begin(), m_queue.end(),
                      [](const Line &a, const Line &b) { return a.needsYou && !b.needsYou; });
     QStringList lines;
+    bool anyNeedsYou = false;
     for (const Line &line : std::as_const(m_queue)) {
         lines << line.text;
+        if (line.needsYou)
+            anyNeedsYou = true;
         if (ids)
             *ids << line.id;
     }
+    if (hadNeedsYou)
+        *hadNeedsYou = anyNeedsYou;
     m_queue.clear();
     return lines.join('\n');
 }

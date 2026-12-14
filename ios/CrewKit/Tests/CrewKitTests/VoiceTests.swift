@@ -921,4 +921,86 @@ final class VoiceSessionTests: XCTestCase {
         session.tick()
         XCTAssertEqual(socket.sent("clientContent").count, countAfterFirst + 1)
     }
+
+    func testTypedAndVoiceModesSurfaceWaitingAgents() {
+        final class FakeTextClient: VoiceTextClient {
+            struct Req {
+                let body: JSON
+                let onEvent: (JSON) -> Void
+                let onComplete: (Result<Void, Error>) -> Void
+            }
+            var requests: [Req] = []
+            func stream(apiKey: String, body: JSON,
+                        onEvent: @escaping (JSON) -> Void,
+                        onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
+                requests.append(Req(body: body, onEvent: onEvent, onComplete: onComplete))
+                return {}
+            }
+        }
+
+        let localAgents = FakeAgents.standard()
+        localAgents.screens["o/2"] = ["Allow Bash(git status)?", "1. Yes", "2. No"]
+        let textClient = FakeTextClient()
+        let tools = VoiceTools(source: localAgents, now: { [unowned self] in self.clock.time })
+        var liveSockets: [FakeSocket] = []
+        let typed = VoiceSession(
+            tools: tools,
+            queue: nil,
+            now: { [unowned self] in self.clock.time },
+            after: { [unowned self] delay, block in self.clock.scheduled.append((self.clock.time + delay, block)) },
+            textClient: textClient,
+            makeSocket: { _ in
+                let s = FakeSocket()
+                liveSockets.append(s)
+                return s
+            }
+        )
+
+        typed.start(configuration, voiceOn: false)
+        typed.setPanelOpen(true)
+
+        // Transition to needsYou while voice is off posts notice AND fires fast text summary.
+        localAgents.set("o/2", .needsYou, question: "permission to go on")
+        typed.agentsChanged()
+        XCTAssertEqual(textClient.requests.count, 1)
+        XCTAssertTrue(liveSockets.isEmpty)
+        let reqSys = textClient.requests[0].body["systemInstruction"]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(reqSys.contains("live, authoritative snapshot"))
+        let reqUser = textClient.requests[0].body["contents"][0]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(reqUser.contains("[crew] auneme needs you: permission to go on"))
+        XCTAssertTrue(reqUser.contains("Allow Bash(git status)?"))
+        textClient.requests[0].onEvent(["candidates": [["content": ["parts": [["text": "auneme wants to run git status."]]]]]])
+        textClient.requests[0].onComplete(.success(()))
+        XCTAssertEqual(typed.transcript.last?.text, "auneme wants to run git status.")
+
+        // Transition to done while voice is off posts instant notice without another HTTP call.
+        localAgents.set("o/1", .done)
+        typed.agentsChanged()
+        XCTAssertEqual(textClient.requests.count, 1)
+        XCTAssertEqual(typed.transcript.last?.role, .notice)
+        XCTAssertEqual(typed.transcript.last?.text, "crew is done")
+
+        // Turning voice on while auneme is ALREADY needsYou warns about initial roster and announces it.
+        let voiceTools = VoiceTools(source: localAgents, now: { [unowned self] in self.clock.time })
+        let liveSession = VoiceSession(
+            tools: voiceTools,
+            queue: nil,
+            now: { [unowned self] in self.clock.time },
+            after: { [unowned self] delay, block in self.clock.scheduled.append((self.clock.time + delay, block)) },
+            textClient: textClient,
+            makeSocket: { _ in
+                let s = FakeSocket()
+                liveSockets.append(s)
+                return s
+            }
+        )
+        liveSession.start(configuration, voiceOn: true)
+        let liveSock = liveSockets.last!
+        let liveSys = liveSock.sent[0]["setup"]["systemInstruction"]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(liveSys.contains("only the initial snapshot"))
+        liveSock.server(#"{"setupComplete": {}}"#)
+        liveSession.tick()
+        let announced = liveSock.sent("clientContent").last?["clientContent"]["turns"][0]["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(announced.contains("[crew] auneme needs you: permission to go on"))
+    }
 }

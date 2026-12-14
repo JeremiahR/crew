@@ -128,6 +128,8 @@ public final class VoiceSession {
     private var announcements = AnnouncementQueue()
     private var outbox: [String] = []
     private var nextLine = 0
+    public private(set) var panelOpen = false
+    private var noticedWaiting: Set<String> = []
     /// Agent ids whose screen changed and should be pushed silently once output settles.
     private var dirtyScreens: [String: Date] = [:]
     /// Last screen tail sent to Gemini for each agent id (for deduplication).
@@ -246,6 +248,7 @@ public final class VoiceSession {
         usedHandle = handle != nil
         let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
         var instruction = configuration.prompt + "\n\n" + tools.roster()
+            + "\n\nNote: The roster above is only the initial snapshot when this voice session started. Call list_agents for current agent states unless a recent [crew] update just told you."
             + "\n\nAlways speak \(language.name) (\(language.code)), and expect the person to speak it too."
         if handle == nil {
             let recent = recentTranscriptContext()
@@ -346,6 +349,10 @@ public final class VoiceSession {
                     send(GeminiLive.text(message))
                     awaitingReplySince = now()
                 }
+            }
+            // Surface any agents already waiting for permission/input when voice starts fresh.
+            if voiceOn && !usedHandle {
+                seedWaitingAnnouncements()
             }
             if let focused = tools.source?.focusedAgent, !focused.isEmpty, lastSentScreen[focused] == nil {
                 scheduleScreenUpdate(focused, delay: 0.3)
@@ -559,7 +566,13 @@ public final class VoiceSession {
     private func startTextRequest(gen: Int, configuration: Configuration) {
         guard gen == textGen, let textClient else { return }
         let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
+        let allAgents = tools.source?.voiceAgents ?? []
+        var pendingBlock = ""
+        for agent in allAgents where agent.state == .needsYou && !agent.observation["request"].isNull {
+            pendingBlock += "\n[crew] Pending request for \(agent.name): \(agent.observation["request"].text)"
+        }
         let instruction = configuration.prompt + "\n\n" + tools.roster()
+            + "\n\nNote: The roster above is a live, authoritative snapshot captured right now for this turn (superseding earlier turns in this chat).\(pendingBlock)"
             + "\n\nAlways reply in \(language.name) (\(language.code))."
         let decls = GeminiLive.textDeclarations(from: configuration.declarations ?? GeminiLive.toolDeclarations)
         let body: JSON = [
@@ -768,12 +781,94 @@ public final class VoiceSession {
 
     // MARK: Agents and announcements
 
+    /// Updates whether the Supervisor chat UI is open. When opened in typed
+    /// mode, posts instant notices for any already-waiting agents not yet noticed.
+    public func setPanelOpen(_ open: Bool) {
+        guard open != panelOpen else { return }
+        panelOpen = open
+        if open && !voiceOn {
+            noticeAlreadyWaiting()
+        }
+    }
+
+    private func noticeAlreadyWaiting() {
+        let all = tools.source?.voiceAgents ?? []
+        for agent in all where agent.state == .needsYou && !noticedWaiting.contains(agent.id) {
+            noticedWaiting.insert(agent.id)
+            let name = tools.spokenName(agent, among: all)
+            let question = agent.questionText
+            append(.notice, question.isEmpty ? "\(name) needs you" : "\(name) needs you: \(question)", open: false)
+        }
+    }
+
+    private func seedWaitingAnnouncements() {
+        let all = tools.source?.voiceAgents ?? []
+        for agent in all where agent.state == .needsYou {
+            let name = tools.spokenName(agent, among: all)
+            let question = agent.questionText
+            announcements.add(Announcement(
+                id: agent.id, reason: .needsYou,
+                text: question.isEmpty ? "\(name) needs you" : "\(name) needs you: \(question)"))
+        }
+    }
+
     /// The agents changed: queue what's worth announcing.
     public func agentsChanged() {
+        let all = tools.source?.voiceAgents ?? []
+        for agent in all where agent.state != .needsYou {
+            noticedWaiting.remove(agent.id)
+        }
         guard isOn else { return }
         for announcement in tools.update() { announcements.add(announcement) }
+        if !voiceOn && textClient != nil && socket == nil {
+            if !panelOpen && chatHistory.isEmpty {
+                _ = announcements.takeItems(stillTrue: { _ in false })
+                return
+            }
+            deliverTyped()
+            return
+        }
         focusChanged()
         deliver()
+    }
+
+    /// Delivers announcements in typed mode (voice off, no Live socket):
+    /// always posts instant transcript notices; for `needsYou`, also runs a
+    /// fast streaming text summary with a 150ms-bounded screen tail.
+    private func deliverTyped() {
+        guard !announcements.isEmpty else { return }
+        let ordered = announcements.takeItems(stillTrue: tools.stillTrue)
+        guard !ordered.isEmpty else { return }
+        let baseText = ordered.map { "[crew] " + $0.text }.joined(separator: "\n")
+        append(.notice, ordered.map(\.text).joined(separator: "\n"), open: false)
+        for item in ordered where item.reason == .needsYou {
+            noticedWaiting.insert(item.id)
+        }
+        let hasNeedsYou = ordered.contains { $0.reason == .needsYou }
+        guard hasNeedsYou, textClient != nil, !textBusy, let source = tools.source else { return }
+        let primaryId = ordered[0].id
+        let primary = source.voiceAgents.first { $0.id == primaryId }
+        let current = generation
+        var fired = false
+        let finish: ([String]?) -> Void = { [weak self] lines in
+            guard !fired else { return }
+            fired = true
+            guard let self, self.isOn, !self.voiceOn, !self.textBusy, self.generation == current else { return }
+            var payload = baseText
+            if let primary, !primary.observation["request"].isNull {
+                payload += "\n[crew] Pending request for \(primary.name): \(primary.observation["request"].text)"
+            }
+            let tail = VoiceTools.lastLines(lines ?? [], 25)
+            if !tail.isEmpty {
+                self.lastSentScreen[primaryId] = tail
+                let label = (primary?.name.isEmpty == false) ? primary!.name : primaryId
+                let wherePart = (primary?.computer.isEmpty == false) ? " (on \(primary!.computer))" : ""
+                payload += "\n\n[crew] Current screen of \(label)\(wherePart):\n\(tail)"
+            }
+            self.sendTextHTTP(payload)
+        }
+        after(Self.screenAttachTimeout) { finish(nil) }
+        source.readScreen(primaryId, completion: finish)
     }
 
     /// Rendered terminal output changed for agent `id`. Schedules a debounced

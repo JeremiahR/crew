@@ -2502,6 +2502,73 @@ private slots:
         QCOMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Crew is passing tests."));
     }
 
+    void supervisorSurfacesWaitingAgentsInTypedAndVoiceModes() {
+        FakeGemini gemini;
+        FakeTextSse sse;
+        FakeAgents agents;
+        agents.list = {{"a1", "FullDNA Body Comp", "Antigravity", "~", "omarchy", "working", {}, false},
+                       {"a2", "Crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true}};
+        agents.screens["a1"] = QStringList{"Allow Bash(git status)?", "1. Yes", "2. No"};
+
+        const auto sseEvent = [](const QString &text) {
+            return QJsonObject{
+                {"candidates", QJsonArray{QJsonObject{
+                    {"content", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", text}}}}}}}}},
+            };
+        };
+        sse.queuedReplies.append({sseEvent(QStringLiteral("FullDNA Body Comp wants to run git status."))});
+
+        Voice::Options options;
+        options.url = gemini.url();
+        options.textUrl = sse.url();
+        options.key = "test-key";
+        options.audio = false;
+        Voice voice(&agents, options);
+        voice.setPanelOpen(true);
+
+        // Typed mode (voice off, panel open): needs-you transition posts notice AND fast LLM summary.
+        agents.list[0].state = "needs you";
+        agents.list[0].question = "permission to go on";
+        emit agents.changed();
+        QTRY_COMPARE_WITH_TIMEOUT(sse.bodies.size(), 1, 3000);
+        QTRY_COMPARE(voice.state(), QString("off"));
+        QCOMPARE(gemini.connections, 0);
+        const QString sysText = sse.bodies.first().value("systemInstruction").toObject().value("parts").toArray()
+                                    .at(0).toObject().value("text").toString();
+        QVERIFY(sysText.contains("live, authoritative snapshot"));
+        const QString userText = sse.bodies.first().value("contents").toArray().at(0).toObject()
+                                     .value("parts").toArray().at(0).toObject().value("text").toString();
+        QVERIFY(userText.contains("[crew] FullDNA Body Comp needs you: permission to go on"));
+        QVERIFY(userText.contains("Allow Bash(git status)?"));
+        QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
+                 QString("FullDNA Body Comp wants to run git status."));
+
+        // Done transition while voice off posts an instant notice without spending an HTTP call.
+        agents.list[1].state = "done";
+        emit agents.changed();
+        QTest::qWait(50);
+        QCOMPARE(sse.bodies.size(), 1);
+        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("note"));
+        QCOMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Crew is done"));
+
+        // Turning voice on while an agent is ALREADY waiting seeds an announcement on connect
+        // and warns Live that the startup roster is initial-only.
+        Voice voiceLive(&agents, options);
+        voiceLive.start();
+        QTRY_COMPARE(gemini.received.size(), 1);
+        const QString liveSys = gemini.received.takeFirst().value("setup").toObject()
+                                    .value("systemInstruction").toObject().value("parts").toArray()
+                                    .at(0).toObject().value("text").toString();
+        QVERIFY(liveSys.contains("only the initial snapshot"));
+        gemini.send({{"setupComplete", QJsonObject()}});
+        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 3000);
+        const QJsonObject ann = gemini.received.takeFirst().value("clientContent").toObject();
+        QVERIFY(ann.value("turnComplete").toBool());
+        const QString annText = ann.value("turns").toArray().at(0).toObject()
+                                    .value("parts").toArray().at(0).toObject().value("text").toString();
+        QVERIFY(annText.contains("[crew] FullDNA Body Comp needs you: permission to go on"));
+    }
+
     void voicePlaysASampleOfAVoice() {
         FakeGemini gemini;
         FakeAgents agents;

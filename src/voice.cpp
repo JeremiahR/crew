@@ -96,9 +96,17 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
     m_announcer.update(m_agents->agents(), now());
     connect(m_agents, &VoiceAgents::changed, this, [this] {
         const QList<voice::Agent> list = m_agents->agents();
+        for (const voice::Agent &agent : list)
+            if (agent.state != QLatin1String("needs you"))
+                m_noticedWaiting.remove(agent.id);
         m_announcer.update(list, now());
         if (!m_on) {
-            m_announcer.clear();
+            if (!m_panelOpen && m_chatHistory.isEmpty()) {
+                m_announcer.clear();
+                return;
+            }
+            if (m_announcer.pending())
+                announceTyped();
             return;
         }
         for (const voice::Agent &agent : list) {
@@ -518,6 +526,30 @@ void Voice::cooldown() {
         m_cooldown.start();
 }
 
+void Voice::setPanelOpen(bool open) {
+    if (open == m_panelOpen)
+        return;
+    m_panelOpen = open;
+    emit panelOpenChanged();
+    if (open) {
+        warmUp();
+        if (!m_on)
+            noticeAlreadyWaiting();
+    }
+}
+
+void Voice::noticeAlreadyWaiting() {
+    for (const voice::Agent &agent : m_agents->agents()) {
+        if (agent.state != QLatin1String("needs you") || m_noticedWaiting.contains(agent.id))
+            continue;
+        m_noticedWaiting.insert(agent.id);
+        const QString line = agent.question.isEmpty()
+                                 ? QStringLiteral("%1 needs you").arg(agent.name)
+                                 : QStringLiteral("%1 needs you: %2").arg(agent.name, agent.question);
+        note("note", line);
+    }
+}
+
 void Voice::setVoiceOn(bool on) {
     if (on == m_voiceOn && (!on || m_on))
         return;
@@ -905,7 +937,9 @@ void Voice::sendSetup() {
     // Say the language outright: left to guess from a quiet microphone,
     // Gemini has answered in Korean.
     const QString language = speaks();
-    QString speak = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
+    QString speak = QStringLiteral("\n\nNote: The roster above is only the initial snapshot when this voice session "
+                                   "started. Call list_agents for current agent states unless a recent [crew] update "
+                                   "just told you.\n\nAlways speak %1 (%2), and expect the person to speak it too.")
                         .arg(QLocale::languageToString(QLocale(language).language()), language);
     if (m_handle.isEmpty()) {
         if (const QString recent = recentTranscriptContext(); !recent.isEmpty())
@@ -969,6 +1003,9 @@ void Voice::received(const QByteArray &data) {
         // What was typed while it connected.
         for (const QString &msg : std::exchange(m_outbox, {}))
             tell(msg);
+        // Surface any agents already waiting for permission/input when voice starts fresh.
+        if (m_voiceOn && m_handle.isEmpty())
+            m_announcer.seedWaiting(m_agents->agents());
         if (!m_lastFocusedId.isEmpty() && !m_lastSentScreen.contains(m_lastFocusedId))
             scheduleScreenUpdate(m_lastFocusedId, 300);
     }
@@ -1111,6 +1148,57 @@ void Voice::announce() {
         tell(payload);
         updateState();
     });
+}
+
+// Delivers announcements in typed mode (voice off) without opening a Live socket.
+// Always posts an instant notice line; for `needs you`, also runs a fast streaming
+// summary with the agent's screen tail so the Supervisor proactively surfaces the prompt.
+void Voice::announceTyped() {
+    QStringList ids;
+    bool hadNeedsYou = false;
+    const QString text = m_announcer.take(&ids, &hadNeedsYou);
+    if (text.isEmpty())
+        return;
+    for (const QString &line : text.split('\n'))
+        note("note", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
+    const QList<voice::Agent> all = m_agents->agents();
+    for (const QString &id : std::as_const(ids)) {
+        for (const voice::Agent &a : all)
+            if (a.id == id && a.state == QLatin1String("needs you"))
+                m_noticedWaiting.insert(id);
+    }
+    if (!hadNeedsYou || m_options.textUrl.isEmpty() || key().isEmpty() || m_textBusy || ids.isEmpty())
+        return;
+
+    const QString primaryId = ids.first();
+    voice::Agent primary;
+    for (const voice::Agent &a : all)
+        if (a.id == primaryId) {
+            primary = a;
+            break;
+        }
+    auto fired = std::make_shared<bool>(false);
+    QPointer<Voice> guard(this);
+    auto finish = [this, guard, fired, text, primaryId, primary](const QStringList &rows) {
+        if (!guard || *fired || m_on || m_textBusy)
+            return;
+        *fired = true;
+        QString payload = text;
+        const auto request = primary.observation.value("request").toObject();
+        if (!request.isEmpty())
+            payload += QStringLiteral("\n[crew] Pending request for %1: %2")
+                           .arg(primary.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
+        const QString tail = trimScreen(rows, 25);
+        if (!tail.isEmpty()) {
+            m_lastSentScreen.insert(primaryId, tail);
+            const QString label = primary.name.isEmpty() ? primaryId : primary.name;
+            const QString where = primary.computer.isEmpty() ? QString() : QStringLiteral(" (on %1)").arg(primary.computer);
+            payload += QStringLiteral("\n\n[crew] Current screen of %1%2:\n%3").arg(label, where, tail);
+        }
+        sendTextHttp(payload);
+    };
+    QTimer::singleShot(150, this, [finish] { finish({}); });
+    m_agents->screen(primaryId, finish);
 }
 
 void Voice::scheduleScreenUpdate(const QString &id, qint64 delayMs) {
@@ -1278,8 +1366,17 @@ void Voice::startTextRequest(int gen) {
         return;
     const QList<voice::Agent> agents = m_agents->agents();
     const QString language = speaks();
-    const QString speak = QStringLiteral("\n\nAlways reply in %1 (%2).")
-                              .arg(QLocale::languageToString(QLocale(language).language()), language);
+    QString pendingBlock;
+    for (const voice::Agent &a : agents) {
+        const auto req = a.observation.value("request").toObject();
+        if (a.state == QLatin1String("needs you") && !req.isEmpty())
+            pendingBlock += QStringLiteral("\n[crew] Pending request for %1: %2")
+                                .arg(a.name, QString::fromUtf8(QJsonDocument(req).toJson(QJsonDocument::Compact)));
+    }
+    const QString speak = QStringLiteral("\n\nNote: The roster above is a live, authoritative snapshot captured right "
+                                         "now for this turn (superseding earlier turns in this chat).%1\n\nAlways reply "
+                                         "in %2 (%3).")
+                              .arg(pendingBlock, QLocale::languageToString(QLocale(language).language()), language);
     const QJsonObject body{
         {"systemInstruction",
          QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents) + speak}}}}}},

@@ -32,6 +32,8 @@ class Voice : public QObject {
     // Voice mode: the microphone is heard and the supervisor is heard
     // speaking. Off, the same conversation goes on typed.
     Q_PROPERTY(bool voiceOn READ voiceOn WRITE setVoiceOn NOTIFY voiceOnChanged)
+    // Whether the Supervisor panel is currently open in the UI.
+    Q_PROPERTY(bool panelOpen READ panelOpen WRITE setPanelOpen NOTIFY panelOpenChanged)
     Q_PROPERTY(bool hasKey READ hasKey NOTIFY stateChanged)
     // Where the key goes.
     Q_PROPERTY(QString keyFile READ keyFile CONSTANT)
@@ -141,6 +143,8 @@ public:
     Q_INVOKABLE void toggle() { setVoiceOn(!m_voiceOn); }
     bool voiceOn() const { return m_voiceOn; }
     void setVoiceOn(bool on);
+    bool panelOpen() const { return m_panelOpen; }
+    void setPanelOpen(bool open);
     // A typed message, which may @mention agents. Starts the conversation,
     // without voice, if it isn't going.
     Q_INVOKABLE void send(const QString &text);
@@ -164,6 +168,7 @@ signals:
     void bargeInChanged();
     void voiceNameChanged();
     void voiceOnChanged();
+    void panelOpenChanged();
     void languageChanged();
     void previewingChanged();
     void transcriptChanged();
@@ -189,6 +194,8 @@ private:
     void stopInput();
     void startSession();
     void announce();
+    void announceTyped();
+    void noticeAlreadyWaiting();
     void flushScreenUpdates();
     void scheduleScreenUpdate(const QString &id, qint64 delayMs);
     void tell(const QString &text);
@@ -222,7 +229,8 @@ private:
 
     QString m_state = QStringLiteral("off"), m_error;
     bool m_on = false, m_ready = false, m_failed = false;
-    bool m_muted = false, m_bargeIn = false, m_voiceOn = false;
+    bool m_muted = false, m_bargeIn = false, m_voiceOn = false, m_panelOpen = false;
+    QSet<QString> m_noticedWaiting;
     // Typed before the session was ready.
     QStringList m_outbox;
     // The voice or language changed: what to tell it once connected, so

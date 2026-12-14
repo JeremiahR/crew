@@ -155,6 +155,7 @@ struct TranscriptView: View {
                     voice.warmUp()
                     scrollToBottom(reader, animated: false)
                 }
+                .onDisappear { voice.panelClosed() }
                 .onChange(of: voice.transcript.last?.id) { _, _ in scrollToBottom(reader, animated: true) }
                 .onChange(of: voice.transcript.last?.text) { _, _ in scrollToBottom(reader, animated: false) }
                 .onChange(of: showThinking) { _, _ in scrollToBottom(reader, animated: true) }

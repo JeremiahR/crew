@@ -78,9 +78,18 @@ final class VoiceModel {
 
     var isOn: Bool { session.isOn }
 
-    /// Keeps computer connections ready when the Supervisor sheet opens.
+    /// Keeps computer connections ready and activates typed-mode announcements
+    /// while the Supervisor sheet is open.
     func warmUp() {
         app.connectAll()
+        if !session.isOn, GeminiKey.load() != nil {
+            _ = startSession(voiceOn: false)
+        }
+        session.setPanelOpen(true)
+    }
+
+    func panelClosed() {
+        session.setPanelOpen(false)
     }
 
     /// Current agents across all computers, for `@mention` suggestions.

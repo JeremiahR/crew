@@ -178,12 +178,14 @@ class VoiceAnnouncer {
 public:
     // The agents as they are now; changes since the last time queue lines.
     void update(const QList<voice::Agent> &agents, qint64 now);
+    // Queues announcements for agents already in "needs you" (e.g. on voice start).
+    void seedWaiting(const QList<voice::Agent> &agents);
     // The person's own say or answer just went to this one.
     void acted(const QString &id, qint64 now);
     bool pending() const { return !m_queue.isEmpty(); }
     // What to tell the supervisor, and an empty queue after. If `ids` is given,
     // receives the announced agents' ids in the same priority order.
-    QString take(QStringList *ids = nullptr);
+    QString take(QStringList *ids = nullptr, bool *hadNeedsYou = nullptr);
     void clear() { m_queue.clear(); }
 
 private:

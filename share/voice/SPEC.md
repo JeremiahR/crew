@@ -211,10 +211,19 @@ after it matched as a spoken name is. Screen attachment on typed sends uses a
 Watch every session's state and rendered output:
 
 - **Announcements:** When an agent enters `needs you`, or goes from `working` to
-  `done`, queue an announcement. Deliver it when the supervisor is not speaking
-  and the person hasn't spoken for 1.5 s, attaching the last ~25 non-blank
-  lines of that agent's screen (via `crewd` `peek` or local scrollback + screen)
-  so the supervisor immediately knows what finished or what choices are shown:
+  `done`, queue an announcement.
+  - **Voice on (Live):** Deliver it when the supervisor is not speaking and the
+    person hasn't spoken for 1.5 s, attaching the last ~25 non-blank lines of
+    that agent's screen (via `crewd` `peek` or local scrollback + screen) so the
+    supervisor immediately knows what finished or what choices are shown. When a
+    fresh voice session connects and any agent is already in `needs you`, seed
+    an announcement for it immediately so waiting agents are never missed.
+  - **Voice off (typed panel open or active chat):** Immediately post the
+    concise notice line into the transcript; for `needs you`, also peek the
+    screen tail (150 ms timeout) and run a fast streaming text summary so the
+    supervisor proactively surfaces the prompt and choices without opening a
+    Live WebSocket. Opening the panel also posts notices for any already-waiting
+    agents not yet noticed.
 
   ```json
   {"clientContent": {"turns": [{"role": "user", "parts": [{"text": "[crew] auneme needs you: Allow Bash(rm -rf build)?\n\n[crew] Current screen of auneme (on omarchy):\n..."}]}], "turnComplete": true}}
