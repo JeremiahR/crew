@@ -243,6 +243,7 @@
   "answered %1: %2": "answered %1: %2",
   "asked to confirm: %1": "asked to confirm: %1",
   "auto": "auto",
+  "checked settings": "checked settings",
   "closed %1": "closed %1",
   "crewd answered with something Crew can't read.": "crewd answered with something Crew can't read.",
   "crewd isn't installed on %1.": "crewd isn't installed on %1.",
@@ -253,5 +254,6 @@
   "sent %1: %2": "sent %1: %2",
   "showed %1": "showed %1",
   "started %1 on %2": "started %1 on %2",
+  "updated %1 %2": "updated %1 %2",
   "user@host": "user@host"
 }

@@ -3,16 +3,24 @@ import SwiftUI
 @main
 struct CrewApp: App {
     @State private var model: AppModel
+    @State private var config: ConfigModel
     @State private var voice: VoiceModel
     @State private var sync: SyncModel
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let model = AppModel()
+        let config = ConfigModel()
         let sync = SyncModel(app: model)
         model.sync = sync
+        sync.config = config
+        config.sync = sync
+        model.onConfigRequest = { [weak config] req in
+            config?.handleRequest(req) ?? ["ok": false, "error": "config isn't available"]
+        }
         _model = State(initialValue: model)
-        _voice = State(initialValue: VoiceModel(app: model))
+        _config = State(initialValue: config)
+        _voice = State(initialValue: VoiceModel(app: model, config: config))
         _sync = State(initialValue: sync)
     }
 
@@ -28,6 +36,7 @@ struct CrewApp: App {
             .sheet(isPresented: $voice.showingTranscript) { TranscriptView() }
             .sheet(isPresented: $voice.showingSettings) { VoiceSettingsSheet() }
             .environment(model)
+            .environment(config)
             .environment(voice)
             .environment(sync)
             .tint(.crewAccent)

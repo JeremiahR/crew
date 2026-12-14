@@ -368,11 +368,10 @@ struct VoiceSettingsSheet: View {
 /// The Gemini API key, and the voice.
 struct VoiceSettingsView: View {
     @Environment(VoiceModel.self) private var voice
+    @Environment(ConfigModel.self) private var config
     @State private var key = ""
     @State private var replacing = false
     @State private var saveFailed = false
-    @State private var voiceName = VoiceSettings.voice
-    @State private var language = VoiceSettings.language
     @FocusState private var keyFocused: Bool
 
     var body: some View {
@@ -408,17 +407,18 @@ struct VoiceSettingsView: View {
                 }
 
                 Section {
-                    Picker("Voice", selection: $voiceName) {
+                    Picker("Voice", selection: Binding(get: { config.voiceName }, set: { config.voiceName = $0 })) {
                         ForEach(GeminiLive.voices, id: \.self) { Text($0).tag($0) }
                     }
-                    .onChange(of: voiceName) { _, name in VoiceSettings.voice = name }
-                    Picker("Language", selection: $language) {
+                    Picker("Language", selection: Binding(get: { config.voiceLanguage }, set: { config.voiceLanguage = $0 })) {
                         Text("Automatic: \(Self.name(GeminiLive.language().code))").tag("")
                         ForEach(Self.languages, id: \.self) { Text(Self.name($0)).tag($0) }
                     }
-                    .onChange(of: language) { _, code in VoiceSettings.language = code }
+                    Stepper(value: Binding(get: { Int(config.fontSize) }, set: { config.fontSize = Double($0) }), in: 8...22) {
+                        LabeledContent("Terminal text size", value: "\(Int(config.fontSize)) pt")
+                    }
                 } footer: {
-                    Text("It speaks the language, with its accent, and listens for it. Automatic follows the phone's. Changes take effect the next time you start talking.")
+                    Text("Settings are stored in flat config files and synced with your Crew hub, so any agent can view or edit them.")
                 }
 
                 Section("How it works") {

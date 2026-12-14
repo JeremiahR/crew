@@ -11,6 +11,7 @@
 
 #include "voicetools.h"
 
+class ConfigStore;
 class QWebSocket;
 class Speaker;
 class VoiceInput;
@@ -68,6 +69,9 @@ public:
         // Where barge-in, the voice and the language are remembered; nowhere
         // when empty.
         QString settingsFile;
+        // Flat config store (desktop config.json + Hub sync); takes precedence
+        // over settingsFile when provided.
+        ConfigStore *config = nullptr;
         // The computer's languages, best first: the system's when empty.
         QStringList systemLanguages;
         // Where voice samples are kept, once fetched; nowhere when empty.
@@ -161,6 +165,7 @@ private:
     void setPreviewing(const QString &name);
     QString previewFile(const QString &name) const;
     void saveSettings() const;
+    void applyConfigFromStore();
     void connectNow();
     void reconnect(bool now);
     void dropSocket();

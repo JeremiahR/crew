@@ -20,15 +20,17 @@ final class VoiceModel {
     var showingSettings = false
 
     @ObservationIgnored private let app: AppModel
+    @ObservationIgnored private let config: ConfigModel
     @ObservationIgnored private let source: AppAgents
     @ObservationIgnored private let session: VoiceSession
     @ObservationIgnored private let audio = VoiceAudio()
     @ObservationIgnored private var ticker: Timer?
     @ObservationIgnored private var starting = false
 
-    init(app: AppModel) {
+    init(app: AppModel, config: ConfigModel) {
         self.app = app
-        source = AppAgents(app: app)
+        self.config = config
+        source = AppAgents(app: app, config: config)
         session = VoiceSession(tools: VoiceTools(source: source)) { key in GeminiSocket(apiKey: key) }
 
         session.onState = { [weak self] state in
@@ -157,8 +159,8 @@ final class VoiceModel {
             return false
         }
         app.connectAll()
-        session.start(.init(apiKey: key, voice: VoiceSettings.voice, prompt: Self.prompt, declarations: Self.declarations,
-                            language: VoiceSettings.language.isEmpty ? nil : VoiceSettings.language),
+        session.start(.init(apiKey: key, voice: config.voiceName, prompt: Self.prompt, declarations: Self.declarations,
+                            language: config.voiceLanguage.isEmpty ? nil : config.voiceLanguage),
                       voiceOn: voiceOn)
         ticker?.invalidate()
         ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -268,8 +270,12 @@ final class VoiceModel {
 /// here is `<computer id>/<agent id>`.
 final class AppAgents: VoiceAgentSource {
     private weak var app: AppModel?
+    private weak var configModel: ConfigModel?
 
-    init(app: AppModel) { self.app = app }
+    init(app: AppModel, config: ConfigModel) {
+        self.app = app
+        self.configModel = config
+    }
 
     private func find(_ id: String) -> (HostModel, String)? {
         MainActor.assumeIsolated {
@@ -391,6 +397,13 @@ final class AppAgents: VoiceAgentSource {
             case .failure(let problem):
                 completion(.failed(problem.message))
             }
+        }
+    }
+
+    func config(action: String, target: String, key: String, value: JSON) -> JSON {
+        MainActor.assumeIsolated {
+            configModel?.handleRequest(action: action, target: target, key: key, value: value)
+                ?? ["ok": false, "error": "config isn't available"]
         }
     }
 }

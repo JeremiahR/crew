@@ -362,8 +362,26 @@ void SyncClient::signOut() {
         m_putReply = nullptr;
         m_putInFlight = false;
     }
+    if (m_configFetchReply) {
+        m_configFetchReply->disconnect(this);
+        m_configFetchReply->abort();
+        m_configFetchReply->deleteLater();
+        m_configFetchReply = nullptr;
+        m_configFetchInFlight = false;
+    }
+    if (m_configPutReply) {
+        m_configPutReply->disconnect(this);
+        m_configPutReply->abort();
+        m_configPutReply->deleteLater();
+        m_configPutReply = nullptr;
+        m_configPutInFlight = false;
+    }
     const auto pending = std::exchange(m_mutations, {});
     for (const auto &m : pending)
+        if (m.done)
+            m.done(false, tr("Signed out."));
+    const auto pendingCfg = std::exchange(m_configMutations, {});
+    for (const auto &m : pendingCfg)
         if (m.done)
             m.done(false, tr("Signed out."));
 
@@ -381,15 +399,23 @@ void SyncClient::signOut() {
     m_hasDirectory = false;
     m_serverComputers = {};
     m_computers = {};
+    m_configServerVersion = 0;
+    m_hasConfig = false;
+    m_serverConfig = {};
+    m_config = {};
     updatePolling();
     save();
     emit stateChanged();
     emit directoryChanged();
+    emit configChanged();
     emit signedOut();
 }
 
 void SyncClient::syncNow() {
-    if (!isSignedIn() || m_fetchInFlight)
+    if (!isSignedIn())
+        return;
+    fetchConfig();
+    if (m_fetchInFlight)
         return;
     m_fetchInFlight = true;
     emit stateChanged();
@@ -673,6 +699,155 @@ void SyncClient::startPut(const QJsonArray &candidate) {
     });
 }
 
+void SyncClient::fetchConfig() {
+    if (!isSignedIn() || m_configFetchInFlight)
+        return;
+    m_configFetchInFlight = true;
+
+    QNetworkRequest request(QUrl(m_hubUrl + QStringLiteral("/v1/config")));
+    request.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+    QNetworkReply *reply = m_network->get(request);
+    m_configFetchReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (reply != m_configFetchReply)
+            return;
+        m_configFetchReply = nullptr;
+        m_configFetchInFlight = false;
+
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        // Older hubs without /v1/config return 404; treat silently.
+        if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300)
+            return;
+
+        const QJsonObject obj = QJsonDocument::fromJson(body).object();
+        if (!m_configPutInFlight) {
+            const int version = obj.value(QStringLiteral("version")).toInt(0);
+            const QJsonObject cfg = obj.value(QStringLiteral("config")).toObject();
+            const bool changed = !m_hasConfig || version != m_configServerVersion || cfg != m_serverConfig;
+            m_configServerVersion = version;
+            m_serverConfig = cfg;
+            m_hasConfig = true;
+            recomputeConfig();
+            save();
+            if (changed)
+                emit configChanged();
+        }
+        flushConfigMutations();
+    });
+}
+
+void SyncClient::mutateConfig(ConfigMutation transform, Callback done) {
+    if (!isSignedIn()) {
+        if (done)
+            done(false, tr("Not signed in."));
+        return;
+    }
+    m_configMutations.append(PendingConfigMutation{std::move(transform), std::move(done), 0});
+    recomputeConfig();
+    if (!m_configPutInFlight) {
+        if (!m_hasConfig)
+            fetchConfig();
+        else
+            flushConfigMutations();
+    }
+}
+
+void SyncClient::recomputeConfig() {
+    QJsonObject cfg = m_serverConfig;
+    for (const PendingConfigMutation &m : std::as_const(m_configMutations))
+        cfg = m.apply(cfg);
+    m_config = cfg;
+}
+
+void SyncClient::flushConfigMutations() {
+    if (m_configPutInFlight || m_configMutations.isEmpty() || !isSignedIn())
+        return;
+    const QJsonObject candidate = m_configMutations.first().apply(m_serverConfig);
+    startConfigPut(candidate);
+}
+
+void SyncClient::startConfigPut(const QJsonObject &candidate) {
+    m_configPutInFlight = true;
+
+    const int sentVersion = m_configServerVersion;
+    QNetworkRequest request(QUrl(m_hubUrl + QStringLiteral("/v1/config")));
+    request.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    const QJsonObject payload{{QStringLiteral("version"), sentVersion},
+                              {QStringLiteral("config"), candidate}};
+    QNetworkReply *reply = m_network->put(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_configPutReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, sentVersion, candidate] {
+        reply->deleteLater();
+        if (reply != m_configPutReply)
+            return;
+        m_configPutReply = nullptr;
+        m_configPutInFlight = false;
+
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+
+        if (status == 409 && !m_configMutations.isEmpty()) {
+            const QJsonObject obj = QJsonDocument::fromJson(body).object();
+            const bool hasServerState = obj.contains(QStringLiteral("version")) && obj.contains(QStringLiteral("config"));
+            if (hasServerState) {
+                m_configServerVersion = obj.value(QStringLiteral("version")).toInt(m_configServerVersion);
+                m_serverConfig = obj.value(QStringLiteral("config")).toObject();
+                m_hasConfig = true;
+            }
+            PendingConfigMutation &head = m_configMutations.first();
+            if (head.retries < maxConflictRetries) {
+                ++head.retries;
+                if (hasServerState) {
+                    recomputeConfig();
+                    emit configChanged();
+                    flushConfigMutations();
+                } else {
+                    fetchConfig();
+                }
+                return;
+            }
+            const PendingConfigMutation failed = m_configMutations.takeFirst();
+            recomputeConfig();
+            save();
+            emit configChanged();
+            if (failed.done)
+                failed.done(false, tr("Couldn't save changes after repeated conflicts."));
+            flushConfigMutations();
+            return;
+        }
+
+        if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
+            const PendingConfigMutation failed = m_configMutations.isEmpty() ? PendingConfigMutation{} : m_configMutations.takeFirst();
+            recomputeConfig();
+            if (failed.done)
+                failed.done(false, status > 0 ? tr("Couldn't save changes (HTTP %1).").arg(status) : reply->errorString());
+            flushConfigMutations();
+            return;
+        }
+
+        const QJsonObject obj = QJsonDocument::fromJson(body).object();
+        m_configServerVersion = obj.contains(QStringLiteral("version")) ? obj.value(QStringLiteral("version")).toInt()
+                                                                        : sentVersion + 1;
+        m_serverConfig = obj.value(QStringLiteral("config")).isObject()
+            ? obj.value(QStringLiteral("config")).toObject()
+            : candidate;
+        m_hasConfig = true;
+
+        const PendingConfigMutation completed = m_configMutations.isEmpty() ? PendingConfigMutation{} : m_configMutations.takeFirst();
+        recomputeConfig();
+        save();
+        emit configChanged();
+        if (completed.done)
+            completed.done(true, {});
+        flushConfigMutations();
+    });
+}
+
 void SyncClient::updatePolling() {
     if (isSignedIn()) {
         if (!m_pollTimer.isActive())
@@ -700,6 +875,12 @@ void SyncClient::load() {
         m_hasDirectory = !m_serverComputers.isEmpty() || m_serverVersion > 0;
         m_computers = m_serverComputers;
     }
+    if (obj.contains(QStringLiteral("configVersion")) || obj.contains(QStringLiteral("config"))) {
+        m_configServerVersion = obj.value(QStringLiteral("configVersion")).toInt(0);
+        m_serverConfig = obj.value(QStringLiteral("config")).toObject();
+        m_hasConfig = !m_serverConfig.isEmpty() || m_configServerVersion > 0;
+        m_config = m_serverConfig;
+    }
 }
 
 void SyncClient::save() {
@@ -716,6 +897,10 @@ void SyncClient::save() {
     if (m_hasDirectory) {
         obj.insert(QStringLiteral("version"), m_serverVersion);
         obj.insert(QStringLiteral("computers"), m_serverComputers);
+    }
+    if (m_hasConfig) {
+        obj.insert(QStringLiteral("configVersion"), m_configServerVersion);
+        obj.insert(QStringLiteral("config"), m_serverConfig);
     }
     QSaveFile file(m_configFile);
     file.setDirectWriteFallback(false);

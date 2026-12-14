@@ -1,4 +1,5 @@
 import { validateRedirectUri, verifyAccessJwt } from "./access.js";
+import { parseStoredConfig, validateConfigPayload } from "./config.js";
 import { randomToken, sha256Hex } from "./crypto.js";
 import {
   parseStoredDirectory,
@@ -8,6 +9,7 @@ import {
   extractBearerToken,
   jsonResponse,
   MAX_AUTH_BODY_BYTES,
+  MAX_CONFIG_BODY_BYTES,
   MAX_DIRECTORY_BODY_BYTES,
   readBoundedText,
 } from "./http.js";
@@ -30,6 +32,11 @@ interface TokenAuthResult {
 interface AccountRow {
   version: number;
   directory_json: string;
+}
+
+interface AccountConfigRow {
+  config_version: number;
+  config_json: string;
 }
 
 async function authenticateBearer(
@@ -164,6 +171,104 @@ async function handlePutDirectory(
       error: "conflict",
       version: current.version,
       computers: parseStoredDirectory(current.directory_json),
+    },
+    409,
+  );
+}
+
+async function handleGetConfig(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  now: number,
+): Promise<Response> {
+  const auth = await authenticateBearer(request, env);
+  if (!auth) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+
+  scheduleTouchToken(env, ctx, auth.tokenHash, now);
+
+  const account = await env.DB.prepare(
+    "SELECT config_version, config_json FROM accounts WHERE email = ?",
+  )
+    .bind(auth.email)
+    .first<AccountConfigRow>();
+
+  if (!account) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+
+  return jsonResponse({
+    version: account.config_version,
+    config: parseStoredConfig(account.config_json),
+  });
+}
+
+async function handlePutConfig(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  now: number,
+): Promise<Response> {
+  const auth = await authenticateBearer(request, env);
+  if (!auth) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+
+  scheduleTouchToken(env, ctx, auth.tokenHash, now);
+
+  const bodyResult = await readBoundedText(request, MAX_CONFIG_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return jsonResponse({ error: "payload_too_large" }, 413);
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(bodyResult.text);
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+
+  const validation = validateConfigPayload(parsedBody);
+  if (!validation.ok) {
+    return jsonResponse(
+      { error: "invalid_config", message: validation.message },
+      400,
+    );
+  }
+
+  const { version: expectedVersion, config } = validation.data;
+  const configJson = JSON.stringify(config);
+
+  const updateResult = await env.DB.prepare(
+    "UPDATE accounts SET config_json = ?, config_version = config_version + 1, updated_at = ? WHERE email = ? AND config_version = ?",
+  )
+    .bind(configJson, now, auth.email, expectedVersion)
+    .run();
+
+  if (updateResult.meta.changes === 1) {
+    return jsonResponse({
+      version: expectedVersion + 1,
+      config,
+    });
+  }
+
+  const current = await env.DB.prepare(
+    "SELECT config_version, config_json FROM accounts WHERE email = ?",
+  )
+    .bind(auth.email)
+    .first<AccountConfigRow>();
+
+  if (!current) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+
+  return jsonResponse(
+    {
+      error: "conflict",
+      version: current.config_version,
+      config: parseStoredConfig(current.config_json),
     },
     409,
   );
@@ -359,6 +464,15 @@ export async function handleRequest(
         }
         if (request.method === "PUT") {
           return await handlePutDirectory(request, env, ctx, now);
+        }
+        return methodNotAllowed("GET, PUT");
+
+      case "/v1/config":
+        if (request.method === "GET") {
+          return await handleGetConfig(request, env, ctx, now);
+        }
+        if (request.method === "PUT") {
+          return await handlePutConfig(request, env, ctx, now);
         }
         return methodNotAllowed("GET, PUT");
 

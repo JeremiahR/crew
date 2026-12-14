@@ -91,10 +91,20 @@ One row per account in `accounts`: `(email, version, directory_json)`.
   - `PUT /v1/directory` with `{ version, computers }` → a single atomic
     `UPDATE accounts SET directory_json = ?, version = version + 1 WHERE email = ? AND version = ?`.
     If 0 rows match, return `409 Conflict`; the client re-reads and retries.
-- **Polling:** clients fetch the directory on startup, on returning to the
-  foreground, and every few minutes. No WebSockets, no Durable Objects.
-- **Not synced:** last-seen agents cache, currently selected agent, font size,
-  voice key, last agent kind. They stay local on each device.
+- **Polling:** clients fetch the directory and config on startup, on returning
+  to the foreground, and every few minutes. No WebSockets, no Durable Objects.
+- **Synced config (`GET`/`PUT /v1/config`):** desktop (`config.json`) and iOS
+  (`ios.json`) flat configuration files (terminal font size, supervisor voice,
+  spoken language, barge-in) are versioned in `accounts.config_version` /
+  `accounts.config_json` with the same optimistic concurrency (`409 Conflict`).
+  Desktop mirrors both in `~/.config/crew/config.json` and
+  `~/.config/crew/ios.json` with live file watching; iOS stores flat files in
+  Application Support. Managed agents on local or remote servers can read/edit
+  either target via `crewd --config` (relayed through any connected Crew client)
+  or the Supervisor's `config` tool.
+- **Not synced:** secrets (`gemini.env`, bearer tokens, SSH keys, machine `id`),
+  last-seen agents cache, currently selected agent, last agent kind. They stay
+  local on each device.
 
 ### What the hub can and can't do
 

@@ -280,6 +280,65 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(filePerms, 0o600)
         #endif
     }
+
+    // MARK: Config sync and flat files
+
+    func testFlatConfigStoreAndValidation() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("crew-cfg-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = FlatConfigStore(directory: dir)
+        XCTAssertEqual(store.read(target: "ios")["display"]["fontSize"].int, 13)
+        XCTAssertEqual(store.read(target: "desktop")["display"]["fontSize"].int, 14)
+
+        let res = CrewConfig.handleRequest(
+            action: "set", target: "ios", key: "display.fontSize", value: .number(16),
+            desktop: store.read(target: "desktop"), ios: store.read(target: "ios")
+        )
+        XCTAssertEqual(res.response["ok"], true)
+        XCTAssertNotNil(res.updatedIos)
+        XCTAssertTrue(store.write(target: "ios", doc: res.updatedIos!))
+        XCTAssertEqual(store.read(target: "ios")["display"]["fontSize"].int, 16)
+
+        // Unknown keys preserved, invalid values rejected.
+        let custom = CrewConfig.handleRequest(
+            action: "set", target: "ios", key: "custom.flag", value: .bool(true),
+            desktop: store.read(target: "desktop"), ios: store.read(target: "ios")
+        )
+        XCTAssertEqual(custom.response["ok"], true)
+        XCTAssertEqual(custom.updatedIos?["custom"]["flag"], true)
+        XCTAssertEqual(custom.updatedIos?["display"]["fontSize"].int, 16)
+
+        let bad = CrewConfig.handleRequest(
+            action: "set", target: "ios", key: "display.fontSize", value: .number(99),
+            desktop: store.read(target: "desktop"), ios: store.read(target: "ios")
+        )
+        XCTAssertEqual(bad.response["ok"], false)
+        XCTAssertTrue((bad.response["error"].string ?? "").contains("8 and 22"))
+    }
+
+    func testConfigSyncWithOptimisticRetry() async throws {
+        let mock = MockHTTP([
+            .json(200, #"{"version":1,"config":{"desktop":{"display":{"fontSize":15}},"ios":{"display":{"fontSize":14}}}}"#),
+            .json(409, #"{"error":"conflict","version":2,"config":{"desktop":{"display":{"fontSize":18}},"ios":{"display":{"fontSize":14}}}}"#),
+            .json(200, #"{"version":3,"config":{"desktop":{"display":{"fontSize":18}},"ios":{"display":{"fontSize":16}}}}"#),
+        ])
+        let client = SyncClient(hubURL: URL(string: "https://hub.example.com")!, token: "tok", transport: mock.transport)
+        let fetched = try await client.fetchConfig()
+        XCTAssertEqual(fetched.version, 1)
+        XCTAssertEqual(fetched.desktop["display"]["fontSize"].int, 15)
+
+        let updated = try await client.mutateConfig(initial: fetched) { current in
+            var map = current.object ?? [:]
+            map["ios"] = ["display": ["fontSize": 16]]
+            return .object(map)
+        }
+        XCTAssertEqual(updated.version, 3)
+        XCTAssertEqual(updated.desktop["display"]["fontSize"].int, 18)
+        XCTAssertEqual(updated.ios["display"]["fontSize"].int, 16)
+        XCTAssertEqual(mock.requests.count, 3)
+        XCTAssertEqual(mock.requests[0].url?.path, "/v1/config")
+    }
 }
 
 private final class MockHTTP: @unchecked Sendable {

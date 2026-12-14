@@ -36,7 +36,7 @@ activity/kind/msg) and already send (input bytes).
   "generationConfig": {"responseModalities": ["AUDIO"],
     "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}}}},
   "systemInstruction": {"parts": [{"text": "<prompt.md>\n\n<agent roster, see below>"}]},
-  "tools": [{"functionDeclarations": [ …the seven tools below, each with "behavior": "NON_BLOCKING"… ]}],
+  "tools": [{"functionDeclarations": [ …the eight tools below, each with "behavior": "NON_BLOCKING"… ]}],
   "inputAudioTranscription": {"customVocabulary": ["crew", "auneme", …]},
   "outputAudioTranscription": {},
   "sessionResumption": {},
@@ -132,6 +132,11 @@ on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "mon
    `confirmed` isn't true, start nothing and return
    `{"needs_confirmation": true, "readback": "Start <Agent> in <folder> on <computer> with permission prompts off?"}`.
    Returns `{"ok": true, "name", "agent", "folder", "computer"}`.
+8. `config(action, target?, key?, value?)` → reads (`action: "get"`) or updates
+   (`action: "set"`) Crew's flat configuration for `desktop`, `ios`, or `all`
+   (get only). Keys are dotted paths like `display.fontSize`, `voice.voice`,
+   `voice.language`, or `voice.bargeIn`. Changes apply live and sync through
+   the Hub. Returns `{"ok": true, "config" | "value": ...}` or `{"error": "..."}`.
 
 Declarations, given to the model verbatim (both apps):
 
@@ -143,7 +148,8 @@ Declarations, given to the model verbatim (both apps):
  {"name": "answer", "behavior": "NON_BLOCKING", "description": "Answer the question or permission prompt an agent is waiting on.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "Omit for the agent that asked most recently."}, "choice": {"type": "STRING", "description": "1-9 for a numbered option, yes, no, enter or esc."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of a destructive action."}}, "required": ["choice"]}},
  {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}},
  {"name": "close", "behavior": "NON_BLOCKING", "description": "Close an agent: stop it and take it off the list. Always read it back and wait for a yes first.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back."}}, "required": ["agent"]}},
- {"name": "create", "behavior": "NON_BLOCKING", "description": "Start a new agent (claude, codex, or agy) in a folder on a computer.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "claude (Claude Code), codex (Codex), or agy (Antigravity)."}, "folder": {"type": "STRING", "description": "Folder path on that computer (e.g. ~/Work/crew), or a project name from its recent folders; empty for home."}, "computer": {"type": "STRING", "description": "Computer name; omit to use the focused or only connected computer."}, "name": {"type": "STRING", "description": "Optional display name for the agent; defaults to the folder's name."}, "skip_permissions": {"type": "BOOLEAN", "description": "Run without permission prompts. Only set true after the person confirms your read-back."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of starting with skip_permissions."}}, "required": ["agent"]}}
+ {"name": "create", "behavior": "NON_BLOCKING", "description": "Start a new agent (claude, codex, or agy) in a folder on a computer.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "claude (Claude Code), codex (Codex), or agy (Antigravity)."}, "folder": {"type": "STRING", "description": "Folder path on that computer (e.g. ~/Work/crew), or a project name from its recent folders; empty for home."}, "computer": {"type": "STRING", "description": "Computer name; omit to use the focused or only connected computer."}, "name": {"type": "STRING", "description": "Optional display name for the agent; defaults to the folder's name."}, "skip_permissions": {"type": "BOOLEAN", "description": "Run without permission prompts. Only set true after the person confirms your read-back."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of starting with skip_permissions."}}, "required": ["agent"]}},
+ {"name": "config", "behavior": "NON_BLOCKING", "description": "Read or update Crew configuration for desktop or ios (e.g. display.fontSize, voice.voice, voice.language, voice.bargeIn). Changes apply live and sync across devices.", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING", "description": "get or set."}, "target": {"type": "STRING", "description": "desktop, ios, or all (for get)."}, "key": {"type": "STRING", "description": "Dotted setting key such as display.fontSize, voice.voice, voice.language, or voice.bargeIn."}, "value": {"type": "STRING", "description": "New value when action is set (e.g. 16, Kore, da-DK, true)."}}, "required": ["action"]}}
 ]
 ```
 

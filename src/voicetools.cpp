@@ -9,7 +9,9 @@
 #include <memory>
 
 #include "backend.h"
+#include "config.h"
 #include "session.h"
+#include "../crewd/config.h"
 
 namespace voice {
 
@@ -337,6 +339,13 @@ void BackendAgents::create(const QString &computerKey, const QString &agent, con
     m_backend->createAgent(computerKey, agent, folder, name, skipPermissions, std::move(done));
 }
 
+QJsonObject BackendAgents::config(const QString &action, const QString &target, const QString &key,
+                                  const QJsonValue &value) {
+    if (!m_backend || !m_backend->config())
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("config isn't available")}};
+    return m_backend->config()->handleRequest(action, target, key, value);
+}
+
 QString BackendAgents::lastAsked() const {
     QString best;
     qint64 latest = -1;
@@ -411,6 +420,8 @@ void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &
         close(args, done);
     } else if (name == "create") {
         create(args, done);
+    } else if (name == "config") {
+        config(args, done);
     } else {
         done({{"error", QStringLiteral("no tool called %1").arg(name)}}, {});
     }
@@ -434,6 +445,27 @@ void VoiceTools::close(const QJsonObject &args, const Done &done) {
     }
     m_agents->close(agent.id);
     done({{"ok", true}}, tr("closed %1").arg(agent.name));
+}
+
+void VoiceTools::config(const QJsonObject &args, const Done &done) {
+    const QString action = args.value("action").toString().trimmed().toLower();
+    const QString target = args.value("target").toString().trimmed().toLower();
+    const QString key = args.value("key").toString().trimmed();
+    QJsonValue value = args.value("value");
+    if (value.isString()) {
+        const crewd::Value parsed = crewd::config::parseCliValue(value.toString().toStdString());
+        const crewd::Value wrapped = crewd::Value::map({{"v", parsed}});
+        value = QJsonDocument::fromJson(QByteArray::fromStdString(wrapped.toJson())).object().value(QStringLiteral("v"));
+    }
+    const QJsonObject res = m_agents->config(action, target, key, value);
+    if (!res.value("ok").toBool()) {
+        done(QJsonObject{{"error", res.value("error").toString(QStringLiteral("config failed"))}}, {});
+        return;
+    }
+    if (action == "set")
+        done(res, tr("updated %1 %2").arg(target, key));
+    else
+        done(res, tr("checked settings"));
 }
 
 void VoiceTools::create(const QJsonObject &args, const Done &done) {

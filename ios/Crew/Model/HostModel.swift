@@ -32,6 +32,8 @@ final class HostModel {
     @ObservationIgnored var onChange: (() -> Void)?
     /// An agent's rendered terminal screen changed (qualified id: "computer/agent").
     @ObservationIgnored var onScreenChange: ((String) -> Void)?
+    /// Handles a relayed `crewd --config` request from an agent on this computer.
+    @ObservationIgnored var onConfigRequest: ((JSON) -> JSON)?
     /// Terminals a view has attached, and ones the voice supervisor is
     /// reading: each is detached only when neither wants it.
     @ObservationIgnored private var viewAttached: Set<String> = []
@@ -64,6 +66,11 @@ final class HostModel {
                 self.screenVersions[id, default: 0] += 1
                 self.screenWatchers[id]?()
                 self.onScreenChange?("\(self.computer.id)/\(id)")
+            }
+        }
+        connection.onConfigRequest = { [weak self] req in
+            MainActor.assumeIsolated {
+                self?.onConfigRequest?(req) ?? ["ok": false, "error": "config isn't available"]
             }
         }
     }

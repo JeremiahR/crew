@@ -186,5 +186,48 @@ final class CrewdTests: XCTestCase {
         XCTAssertEqual(smallTail?.count, 3)
         XCTAssertEqual(smallTail?.last, "got: row-12")
     }
+
+    func testRelaysCrewdConfigCliToConnectedClient() throws {
+        var desktopCfg = CrewConfig.defaults(for: "desktop")
+        var iosCfg = CrewConfig.defaults(for: "ios")
+        on {
+            connection.onConfigRequest = { req in
+                let outcome = CrewConfig.handleRequest(
+                    action: req["action"].string ?? "",
+                    target: req["target"].string ?? "",
+                    key: req["key"].string ?? "",
+                    value: req["value"],
+                    desktop: desktopCfg,
+                    ios: iosCfg
+                )
+                if let d = outcome.updatedDesktop { desktopCfg = d }
+                if let i = outcome.updatedIos { iosCfg = i }
+                return outcome.response
+            }
+            connection.connect()
+        }
+        wait("the welcome") { connection.isConnected }
+
+        // Run `crewd --config set ios display.fontSize 18` against the live daemon;
+        // crewd relays it to `connection.onConfigRequest` and returns the updated JSON!
+        let crewd = ProcessInfo.processInfo.environment["CREWD"]!
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: crewd)
+        process.arguments = [
+            "--config",
+            "--socket", folder.appendingPathComponent("crewd.sock").path,
+            "--state", folder.appendingPathComponent("state").path,
+            "set", "ios", "display.fontSize", "18",
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let out = try JSON.parse(data)
+        XCTAssertEqual(out["display"]["fontSize"].int, 18)
+        XCTAssertEqual(on { iosCfg["display"]["fontSize"].int }, 18)
+    }
 }
 #endif

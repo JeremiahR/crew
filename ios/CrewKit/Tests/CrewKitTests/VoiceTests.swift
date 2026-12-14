@@ -63,7 +63,7 @@ final class VoiceCasesTests: XCTestCase {
         XCTAssertEqual(GeminiLive.toolDeclarations, block)
         XCTAssertEqual(GeminiLive.declarations(fromSpec: spec), block)
         XCTAssertNil(GeminiLive.declarations(fromSpec: "no block"))
-        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus", "close", "create"])
+        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus", "close", "create", "config"])
         for tool in block.array { XCTAssertEqual(tool["behavior"], "NON_BLOCKING") }
     }
 
@@ -92,7 +92,7 @@ final class GeminiLiveTests: XCTestCase {
         XCTAssertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
         XCTAssertEqual(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore")
         XCTAssertEqual(setup["systemInstruction"]["parts"][0]["text"], "prompt\n\nAgents right now: none.")
-        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 7)
+        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 8)
         XCTAssertEqual(setup["inputAudioTranscription"]["customVocabulary"], ["crew", "auneme"])
         XCTAssertEqual(setup["outputAudioTranscription"], [:])
         XCTAssertEqual(setup["sessionResumption"], [:])
@@ -181,6 +181,8 @@ class FakeAgents: VoiceAgentSource {
     var closed: [String] = []
     var created: [(computerId: String, agent: String, folder: String, name: String, skip: Bool)] = []
     var createError: String?
+    var desktopConfig: JSON = CrewConfig.defaults(for: "desktop")
+    var iosConfig: JSON = CrewConfig.defaults(for: "ios")
 
     func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) { completion(screens[id]) }
     func type(_ id: String, _ text: String) { typed.append((id, text)) }
@@ -196,6 +198,16 @@ class FakeAgents: VoiceAgentSource {
         if let createError { return completion(.failed(createError)) }
         let effective = name.isEmpty ? NameMatcher.basename(folder.isEmpty ? "~" : folder) : name
         completion(.created(effective))
+    }
+
+    func config(action: String, target: String, key: String, value: JSON) -> JSON {
+        let outcome = CrewConfig.handleRequest(
+            action: action, target: target, key: key, value: value,
+            desktop: desktopConfig, ios: iosConfig
+        )
+        if let d = outcome.updatedDesktop { desktopConfig = d }
+        if let i = outcome.updatedIos { iosConfig = i }
+        return outcome.response
     }
 
     func set(_ id: String, _ state: VoiceAgent.State, question: String = "") {
@@ -397,6 +409,19 @@ final class VoiceToolsTests: XCTestCase {
         let r3 = run("create", ["agent": "agy", "computer": "devbox", "skip_permissions": true, "confirmed": true])
         XCTAssertEqual(r3["ok"], true)
         XCTAssertEqual(agents.created.last?.skip, true)
+    }
+
+    func testConfigToolGetsAndSetsDesktopAndIOS() {
+        let initial = run("config", ["action": "get", "target": "ios", "key": "display.fontSize"])
+        XCTAssertEqual(initial["ok"], true)
+        XCTAssertEqual(initial["value"].int, 13)
+
+        let updated = run("config", ["action": "set", "target": "ios", "key": "voice.voice", "value": "Kore"])
+        XCTAssertEqual(updated["ok"], true)
+        XCTAssertEqual(agents.iosConfig["voice"]["voice"], "Kore")
+
+        let bad = run("config", ["action": "set", "target": "desktop", "key": "display.fontSize", "value": "99"])
+        XCTAssertNotNil(bad["error"].string)
     }
 
     func testAnnouncements() {

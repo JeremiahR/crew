@@ -108,6 +108,8 @@ public:
     // Sends a request and calls back with crewd's reply, or with {"lost":
     // true} when the connection goes first.
     void request(QCborMap message, const std::function<void(const QCborMap &)> &reply);
+    // Handler for relayed `crewd --config` requests from agents on this host.
+    void setConfigHandler(std::function<QCborMap(const QCborMap &)> handler) { m_configHandler = std::move(handler); }
 
 signals:
     void nameChanged();
@@ -156,6 +158,7 @@ private:
     QHash<QString, QCborMap> m_meta;
     void applyList(const QCborArray &list);
     QHash<qint64, std::function<void(const QCborMap &)>> m_requests;
+    std::function<QCborMap(const QCborMap &)> m_configHandler;
     qint64 m_nextRequest = 1;
     QTimer m_retry;
     int m_retryDelay = 500;

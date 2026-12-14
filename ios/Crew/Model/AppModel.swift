@@ -26,6 +26,8 @@ final class AppModel {
     @ObservationIgnored var onScreenChanged: ((String) -> Void)?
     /// The focused agent on screen changed.
     @ObservationIgnored var onFocusChanged: (() -> Void)?
+    /// Relayed `crewd --config` request from any connected host.
+    @ObservationIgnored var onConfigRequest: ((JSON) -> JSON)?
     /// Sync model that mirrors local directory edits to the hub when signed in.
     @ObservationIgnored weak var sync: SyncModel?
 
@@ -45,6 +47,9 @@ final class AppModel {
         host.onHostKey = { [weak self] hostKey in self?.pin(computer.id, hostKey) }
         host.onChange = { [weak self] in self?.onAgentsChanged?() }
         host.onScreenChange = { [weak self] id in self?.onScreenChanged?(id) }
+        host.onConfigRequest = { [weak self] req in
+            self?.onConfigRequest?(req) ?? ["ok": false, "error": "config isn't available"]
+        }
         hosts[computer.id] = host
     }
 

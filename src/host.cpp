@@ -259,7 +259,10 @@ void Host::attachDevice(QIODevice *device) {
         lost(isLocal() ? tr("crewd answered with something Crew can't read.")
                        : tr("Something on %1 answered in crewd's place. Is the shell printing a greeting?").arg(m_key));
     });
-    m_channel->send({{"t", "hello"}, {"v", wire::protocolVersion}});
+    QCborMap hello{{"t", "hello"}, {"v", wire::protocolVersion}};
+    if (m_configHandler)
+        hello.insert(QStringLiteral("config"), true);
+    m_channel->send(hello);
 }
 
 void Host::lost(const QString &why) {
@@ -439,5 +442,10 @@ void Host::received(const QCborMap &message) {
     } else if (type == "reply") {
         if (const auto reply = m_requests.take(message.value("r").toInteger()))
             reply(message);
+    } else if (type == "config_req" && m_configHandler) {
+        QCborMap res = m_configHandler(message);
+        res.insert(QStringLiteral("t"), QStringLiteral("config_res"));
+        res.insert(QStringLiteral("r"), message.value("r"));
+        send(res);
     }
 }

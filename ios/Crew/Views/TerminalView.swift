@@ -60,7 +60,7 @@ struct TerminalView: View {
     /// Bumped to take the keyboard.
     var typeRequest = 0
 
-    @AppStorage("fontSize") private var fontSize = 13.0
+    @Environment(ConfigModel.self) private var config
     @Environment(\.colorScheme) private var colorScheme
     @State private var following = true
     @State private var jump = 0
@@ -69,11 +69,11 @@ struct TerminalView: View {
     var body: some View {
         // Screen changes go straight to the terminal, not through here.
         TerminalSurfaceView(
-            host: host, id: id, theme: .of(colorScheme), fontSize: fontSize,
+            host: host, id: id, theme: .of(colorScheme), fontSize: config.fontSize,
             jump: jump, typeRequest: typeRequest,
             onFollowing: { following = $0 },
             onLoaded: { loaded = true },
-            onZoom: { scale in fontSize = min(22, max(8, (fontSize * scale).rounded())) },
+            onZoom: { scale in config.fontSize = min(22, max(8, (config.fontSize * scale).rounded())) },
             onTyping: onTyping, onMessage: onMessage)
             .overlay(alignment: .bottomTrailing) {
                 if !following {

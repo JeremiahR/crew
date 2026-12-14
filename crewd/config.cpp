@@ -1,0 +1,396 @@
+#include "config.h"
+
+#include "system.h"
+
+#include <cctype>
+#include <climits>
+#include <cstdlib>
+#include <sys/stat.h>
+
+namespace crewd::config {
+
+namespace {
+
+std::vector<std::string> splitDotted(const std::string &key) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= key.size()) {
+        const size_t dot = key.find('.', start);
+        const std::string part = dot == std::string::npos ? key.substr(start) : key.substr(start, dot - start);
+        if (part.empty())
+            return {};
+        parts.push_back(part);
+        if (dot == std::string::npos)
+            break;
+        start = dot + 1;
+    }
+    return parts;
+}
+
+Value mergeObjects(const Value &base, const Value &overrideVal) {
+    if (!base.isMap())
+        return overrideVal.isNull() ? base : overrideVal;
+    if (!overrideVal.isMap())
+        return base;
+    Value out = Value::map();
+    for (const auto &[k, v] : base.entries()) {
+        if (overrideVal.contains(k)) {
+            const Value &ov = overrideVal[k];
+            out.insert(k, (v.isMap() && ov.isMap()) ? mergeObjects(v, ov) : ov);
+        } else {
+            out.insert(k, v);
+        }
+    }
+    for (const auto &[k, v] : overrideVal.entries()) {
+        if (!base.contains(k))
+            out.insert(k, v);
+    }
+    return out;
+}
+
+void setPath(Value &node, const std::vector<std::string> &parts, size_t index, const Value &value) {
+    if (!node.isMap())
+        node = Value::map();
+    const std::string &part = parts[index];
+    if (index + 1 == parts.size()) {
+        node.insert(part, value);
+        return;
+    }
+    Value child = node.contains(part) && node[part].isMap() ? node[part] : Value::map();
+    setPath(child, parts, index + 1, value);
+    node.insert(part, std::move(child));
+}
+
+bool parseIntValue(const Value &v, int64_t *out) {
+    if (v.type() == Value::Int) {
+        *out = v.toInt();
+        return true;
+    }
+    if (v.type() == Value::Double) {
+        const double d = v.toDouble();
+        if (double(int64_t(d)) == d) {
+            *out = int64_t(d);
+            return true;
+        }
+        return false;
+    }
+    if (v.isString()) {
+        const std::string s = trimmed(v.toString());
+        if (s.empty())
+            return false;
+        char *end = nullptr;
+        const long long parsed = std::strtoll(s.c_str(), &end, 10);
+        if (end && *end == '\0') {
+            *out = int64_t(parsed);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool parseBoolValue(const Value &v, bool *out) {
+    if (v.type() == Value::Bool) {
+        *out = v.toBool();
+        return true;
+    }
+    if (v.isString()) {
+        const std::string s = lowercase(trimmed(v.toString()));
+        if (s == "true" || s == "1" || s == "yes" || s == "on") {
+            *out = true;
+            return true;
+        }
+        if (s == "false" || s == "0" || s == "no" || s == "off") {
+            *out = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+const std::vector<std::string> &voices() {
+    static const std::vector<std::string> list = {
+        "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr",
+    };
+    return list;
+}
+
+std::string canonicalVoice(const std::string &name) {
+    const std::string want = lowercase(trimmed(name));
+    for (const std::string &voice : voices())
+        if (lowercase(voice) == want)
+            return voice;
+    return {};
+}
+
+bool validLanguage(const std::string &code) {
+    if (code.empty())
+        return true;
+    const size_t dash = code.find('-');
+    if (dash == std::string::npos || dash < 2 || dash > 3 || code.size() != dash + 3)
+        return false;
+    for (size_t i = 0; i < dash; ++i)
+        if (code[i] < 'a' || code[i] > 'z')
+            return false;
+    for (size_t i = dash + 1; i < code.size(); ++i)
+        if (code[i] < 'A' || code[i] > 'Z')
+            return false;
+    return true;
+}
+
+bool validTarget(const std::string &target) { return target == "desktop" || target == "ios"; }
+
+std::string filePath(const std::string &stateDir, const std::string &target) {
+    return stateDir + (target == "ios" ? "/ios.json" : "/config.json");
+}
+
+Value defaults(const std::string &target) {
+    if (target == "ios") {
+        return Value::map({
+            {"display", Value::map({{"fontSize", int64_t(13)}})},
+            {"voice", Value::map({{"voice", "Puck"}, {"language", ""}})},
+        });
+    }
+    return Value::map({
+        {"display", Value::map({{"fontSize", int64_t(14)}})},
+        {"voice", Value::map({{"voice", "Puck"}, {"language", ""}, {"bargeIn", false}})},
+    });
+}
+
+Value mergeDefaults(const std::string &target, const Value &raw) {
+    return mergeObjects(defaults(target), raw.isMap() ? raw : Value::map());
+}
+
+Value readFile(const std::string &stateDir, const std::string &target) {
+    std::string text;
+    if (crewd::readFile(filePath(stateDir, target), &text)) {
+        bool ok = false;
+        const Value parsed = Value::fromJson(text, &ok);
+        if (ok && parsed.isMap())
+            return mergeDefaults(target, parsed);
+    }
+    return defaults(target);
+}
+
+bool writeFile(const std::string &stateDir, const std::string &target, const Value &doc, std::string *error) {
+    const std::string path = filePath(stateDir, target);
+    if (!makePath(parentPath(path))) {
+        if (error)
+            *error = "couldn't create config directory";
+        return false;
+    }
+    const Value merged = mergeDefaults(target, doc);
+    if (!writeFileAtomically(path, merged.toJson() + "\n")) {
+        if (error)
+            *error = "couldn't write " + path;
+        return false;
+    }
+    ::chmod(path.c_str(), 0644);
+    return true;
+}
+
+bool getKey(const Value &doc, const std::string &dottedKey, Value *out) {
+    const std::vector<std::string> parts = splitDotted(dottedKey);
+    if (parts.empty())
+        return false;
+    const Value *cur = &doc;
+    for (const std::string &part : parts) {
+        if (!cur->isMap() || !cur->contains(part))
+            return false;
+        cur = &(*cur)[part];
+    }
+    if (out)
+        *out = *cur;
+    return true;
+}
+
+bool setKey(const std::string &target, Value &doc, const std::string &dottedKey, const Value &value,
+            std::string *error) {
+    if (!validTarget(target)) {
+        if (error)
+            *error = "target must be 'desktop' or 'ios'";
+        return false;
+    }
+    const std::vector<std::string> parts = splitDotted(dottedKey);
+    if (parts.empty()) {
+        if (error)
+            *error = "invalid config key";
+        return false;
+    }
+    doc = mergeDefaults(target, doc);
+    Value normalized = value;
+
+    if (dottedKey == "display.fontSize") {
+        int64_t size = 0;
+        const int64_t minSize = target == "ios" ? 8 : 9;
+        const int64_t maxSize = target == "ios" ? 22 : 32;
+        if (!parseIntValue(value, &size) || size < minSize || size > maxSize) {
+            if (error)
+                *error = "display.fontSize must be an integer between " + std::to_string(minSize) + " and "
+                       + std::to_string(maxSize);
+            return false;
+        }
+        normalized = Value(size);
+    } else if (dottedKey == "voice.voice") {
+        const std::string canonical = value.isString() ? canonicalVoice(value.toString()) : std::string();
+        if (canonical.empty()) {
+            if (error)
+                *error = "voice.voice must be one of: Puck, Charon, Kore, Fenrir, Aoede, Leda, Orus, Zephyr";
+            return false;
+        }
+        normalized = Value(canonical);
+    } else if (dottedKey == "voice.language") {
+        if (!value.isString()) {
+            if (error)
+                *error = "voice.language must be empty (automatic) or a BCP-47 code like en-US or da-DK";
+            return false;
+        }
+        const std::string code = trimmed(value.toString());
+        if (!validLanguage(code)) {
+            if (error)
+                *error = "voice.language must be empty (automatic) or a BCP-47 code like en-US or da-DK";
+            return false;
+        }
+        normalized = Value(code);
+    } else if (dottedKey == "voice.bargeIn") {
+        bool flag = false;
+        if (!parseBoolValue(value, &flag)) {
+            if (error)
+                *error = "voice.bargeIn must be true or false";
+            return false;
+        }
+        normalized = Value(flag);
+    }
+
+    setPath(doc, parts, 0, normalized);
+    return true;
+}
+
+Value parseCliValue(const std::string &raw) {
+    const std::string t = trimmed(raw);
+    if (t.empty())
+        return Value(std::string());
+    if (t == "true")
+        return Value(true);
+    if (t == "false")
+        return Value(false);
+    if (t == "null")
+        return Value(nullptr);
+    // Explicit JSON object, array, or quoted string.
+    if (t.front() == '{' || t.front() == '[' || t.front() == '"') {
+        bool ok = false;
+        Value parsed = Value::fromJson(t, &ok);
+        if (ok)
+            return parsed;
+    }
+    // Plain integer.
+    char *end = nullptr;
+    const long long num = std::strtoll(t.c_str(), &end, 10);
+    if (end && *end == '\0')
+        return Value(int64_t(num));
+    return Value(raw);
+}
+
+Value schema() {
+    return Value::map({
+        {"targets", Value::strings({"desktop", "ios"})},
+        {"desktop", Value::map({
+            {"file", "config.json"},
+            {"keys", Value::map({
+                {"display.fontSize", Value::map({{"type", "integer"}, {"min", int64_t(9)}, {"max", int64_t(32)}, {"default", int64_t(14)}})},
+                {"voice.voice", Value::map({{"type", "string"}, {"enum", Value::strings(voices())}, {"default", "Puck"}})},
+                {"voice.language", Value::map({{"type", "string"}, {"default", ""}, {"description", "Empty for automatic, or BCP-47 like en-US or da-DK"}})},
+                {"voice.bargeIn", Value::map({{"type", "boolean"}, {"default", false}})},
+            })},
+        })},
+        {"ios", Value::map({
+            {"file", "ios.json"},
+            {"keys", Value::map({
+                {"display.fontSize", Value::map({{"type", "integer"}, {"min", int64_t(8)}, {"max", int64_t(22)}, {"default", int64_t(13)}})},
+                {"voice.voice", Value::map({{"type", "string"}, {"enum", Value::strings(voices())}, {"default", "Puck"}})},
+                {"voice.language", Value::map({{"type", "string"}, {"default", ""}, {"description", "Empty for automatic, or BCP-47 like en-US or da-DK"}})},
+            })},
+        })},
+    });
+}
+
+const char *agentSkillMarkdown() {
+    return R"(---
+name: crew
+description: Inspect and edit Crew configuration (desktop and iOS) via flat JSON dotfiles or the crewd --config CLI. Use whenever the user asks to view or change Crew settings such as terminal font size, supervisor voice, spoken language, or barge-in on desktop or iOS.
+---
+
+# Crew Configuration
+
+Crew stores its non-secret settings in flat JSON files and syncs both desktop and iOS configuration through the Crew Sync Hub so changes made by any agent take effect live on every device.
+
+## Preferred Method: `crewd --config` CLI (works on local & remote machines)
+
+Every agent running inside Crew has `CREW_CONFIG_DIR` and `CREW_CONFIG` set in its environment (`crewd --config` is also on `PATH`). Using the CLI works everywhere — locally on desktop/macOS and on headless remote servers (where `crewd` relays the change through any connected Crew desktop or iOS client, which saves the flat file and syncs with the Hub):
+
+```sh
+# Show all desktop + iOS config
+crewd --config get
+
+# Show one platform's config ("desktop" or "ios") or a single dotted key
+crewd --config get ios
+crewd --config get ios display.fontSize
+crewd --config get desktop voice.voice
+
+# Update a setting (validated, live-reloaded, and synced via Hub)
+crewd --config set ios display.fontSize 16
+crewd --config set ios voice.voice Kore
+crewd --config set ios voice.language da-DK
+crewd --config set desktop display.fontSize 15
+crewd --config set desktop voice.bargeIn true
+
+# Show flat-file paths or the full schema with valid values
+crewd --config path
+crewd --config schema
+```
+
+## Direct Flat-File Editing (Desktop / Omarchy Dotfiles)
+
+On desktop (Linux/Omarchy/macOS), Crew reads and live-watches flat JSON files in `~/.config/crew/` (or `$CREW_CONFIG_DIR`):
+
+- `~/.config/crew/config.json` — desktop settings (live-reloaded immediately and synced to the Hub)
+- `~/.config/crew/ios.json` — iOS settings (synced bidirectionally with the Hub and live-applied on iPhone)
+
+Editing either JSON file directly works whenever Crew desktop is running (or on next launch). On headless remote servers without Crew desktop, use `crewd --config` instead so the edit relays to a connected Crew client and the Hub.
+
+## Schema & Valid Values
+
+| Target | Key | Type | Valid Values / Default |
+| --- | --- | --- | --- |
+| `desktop` | `display.fontSize` | integer | `9`–`32` (default `14`) |
+| `desktop` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
+| `desktop` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
+| `desktop` | `voice.bargeIn` | boolean | `true` or `false` (default `false`) |
+| `ios` | `display.fontSize` | integer | `8`–`22` (default `13`) |
+| `ios` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
+| `ios` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
+
+Secrets (`gemini.env`, `sync.json`, `id`) are intentionally stored separately and are never part of synced config files.
+)";
+}
+
+void installAgentSkill(const std::string &homeDir) {
+    if (homeDir.empty())
+        return;
+    const std::string skillDir = homeDir + "/.agents/skills/crew";
+    struct stat st{};
+    if (::lstat(skillDir.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
+        return; // Respect user-managed symlink.
+    if (!makePath(skillDir))
+        return;
+    const std::string skillPath = skillDir + "/SKILL.md";
+    const std::string desired = agentSkillMarkdown();
+    std::string current;
+    if (crewd::readFile(skillPath, &current) && current == desired)
+        return;
+    if (writeFileAtomically(skillPath, desired))
+        ::chmod(skillPath.c_str(), 0644);
+}
+
+} // namespace crewd::config

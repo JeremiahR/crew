@@ -10,6 +10,7 @@
 
 #include <functional>
 
+#include "config.h"
 #include "host.h"
 #include "session.h"
 #include "sync.h"
@@ -57,6 +58,7 @@ public:
     QList<QObject *> hosts() const;
     QString lastHost() const { return m_lastHost; }
     SyncClient *sync() const { return m_sync; }
+    ConfigStore *config() const { return m_config; }
     bool canMigrate() const { return m_canMigrate; }
     bool needsSelfAdd() const { return m_needsSelfAdd; }
     QString localCrewdId() const { return m_localCrewdId; }
@@ -133,6 +135,7 @@ private:
 
     QString m_stateFile, m_legacyFile;
     SyncClient *m_sync = nullptr;
+    ConfigStore *m_config = nullptr;
     Host *m_localHost = nullptr;
     QString m_localCrewdId;
     bool m_localIdTimedOut = false;

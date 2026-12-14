@@ -60,6 +60,16 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
 
     readLocalCrewdIdFromDisk(stateDirectory);
     m_sync = new SyncClient(directory + "/sync.json", this);
+    m_config = new ConfigStore(directory, this);
+    m_config->attachSync(m_sync);
+    m_fontSize = m_config->fontSize();
+    connect(m_config, &ConfigStore::desktopChanged, this, [this] {
+        const int next = m_config->fontSize();
+        if (next != m_fontSize) {
+            m_fontSize = next;
+            emit fontSizeChanged();
+        }
+    });
     connect(m_sync, &SyncClient::directoryChanged, this, &Backend::reconcileDirectory);
     connect(m_sync, &SyncClient::stateChanged, this, &Backend::updateSyncFlags);
     connect(m_sync, &SyncClient::signedOut, this, &Backend::restoreLocalHosts);
@@ -189,6 +199,14 @@ void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::sessionsChanged, this, &Backend::rebuild);
     connect(host, &Host::sessionChanged, this, &Backend::runningChanged);
     connect(host, &Host::sessionBlocked, this, &Backend::blocked);
+    host->setConfigHandler([this](const QCborMap &req) {
+        const QJsonObject res = m_config->handleRequest(
+            req.value(QStringLiteral("action")).toString(),
+            req.value(QStringLiteral("target")).toString(),
+            req.value(QStringLiteral("key")).toString(),
+            req.value(QStringLiteral("value")).toJsonValue());
+        return QCborValue::fromJsonValue(res).toMap();
+    });
 }
 
 Host *Backend::addHostObject(Host *host) {
@@ -357,6 +375,8 @@ void Backend::setFontSize(int size) {
     if (size == m_fontSize)
         return;
     m_fontSize = size;
+    if (m_config)
+        m_config->setFontSize(size);
     emit fontSizeChanged();
     m_saveLater.start();
 }
@@ -841,7 +861,7 @@ void Backend::load() {
             m_saveLater.start();
         }
     }
-    m_fontSize = qBound(9, state.value("fontSize").toInt(14), 32);
+    m_fontSize = m_config ? m_config->fontSize() : qBound(9, state.value("fontSize").toInt(14), 32);
     m_seen = state.value("seen").toObject();
     m_lastAgent = state.value("lastAgent").toString("claude");
     if (!knownAgent(m_lastAgent))

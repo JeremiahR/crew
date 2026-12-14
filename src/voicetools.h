@@ -87,6 +87,14 @@ public:
         Q_UNUSED(skipPermissions)
         done(QStringLiteral("creating agents isn't available"), {});
     }
+    // Reads or updates Crew configuration (desktop or ios).
+    virtual QJsonObject config(const QString &action, const QString &target, const QString &key, const QJsonValue &value) {
+        Q_UNUSED(action)
+        Q_UNUSED(target)
+        Q_UNUSED(key)
+        Q_UNUSED(value)
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("config isn't available")}};
+    }
     // The agent that most recently began to need the person, if any still does.
     virtual QString lastAsked() const = 0;
 
@@ -112,6 +120,7 @@ public:
     void create(const QString &computerKey, const QString &agent, const QString &folder, const QString &name,
                 bool skipPermissions,
                 std::function<void(const QString &error, const QString &createdName)> done) override;
+    QJsonObject config(const QString &action, const QString &target, const QString &key, const QJsonValue &value) override;
     QString lastAsked() const override;
 
 private:
@@ -149,6 +158,7 @@ private:
     void answer(const QJsonObject &args, const Done &done);
     void close(const QJsonObject &args, const Done &done);
     void create(const QJsonObject &args, const Done &done);
+    void config(const QJsonObject &args, const Done &done);
 
     VoiceAgents *m_agents;
     QString m_actedOn;

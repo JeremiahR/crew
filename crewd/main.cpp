@@ -16,6 +16,7 @@
 // It's plain C++ with libvterm and nothing else, so one static binary runs
 // on any Linux, and it builds anywhere there's a C++ compiler.
 
+#include "config.h"
 #include "daemon.h"
 #include "protocol.h"
 #include "system.h"
@@ -369,7 +370,176 @@ int hook(const std::string &state, const std::string &kind) {
     return 0;
 }
 
+// Sends a single CBOR config request to a running crewd and waits for its
+// `config_res` reply; returns false if crewd isn't reachable.
+bool requestConfigFromDaemon(const std::string &socketPath, const Value &req, Value *reply) {
+    const int sock = connectTo(socketPath);
+    if (sock < 0)
+        return false;
+    setNonblocking(sock);
+    std::string out = frame(req);
+    for (int64_t until = nowMs() + 3000; !out.empty() && nowMs() < until;) {
+        if (!drain(sock, out, true) || (!out.empty() && !waitFor(sock, POLLOUT, int(until - nowMs())))) {
+            ::close(sock);
+            return false;
+        }
+    }
+    if (!out.empty()) {
+        ::close(sock);
+        return false;
+    }
+    std::string in;
+    for (int64_t until = nowMs() + 6000; nowMs() < until;) {
+        if (in.size() >= 4) {
+            const uint32_t len = (uint32_t(uint8_t(in[0])) << 24) | (uint32_t(uint8_t(in[1])) << 16)
+                               | (uint32_t(uint8_t(in[2])) << 8) | uint32_t(uint8_t(in[3]));
+            if (len > frameLimit) {
+                ::close(sock);
+                return false;
+            }
+            if (in.size() >= 4 + len) {
+                bool ok = false;
+                Value parsed = Value::fromCbor(in.substr(4, len), &ok);
+                ::close(sock);
+                if (!ok)
+                    return false;
+                *reply = std::move(parsed);
+                return true;
+            }
+        }
+        if (!waitFor(sock, POLLIN, int(until - nowMs())))
+            break;
+        char chunk[65536];
+        const ssize_t n = ::read(sock, chunk, sizeof chunk);
+        if (n > 0)
+            in.append(chunk, size_t(n));
+        else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+            break;
+    }
+    ::close(sock);
+    return false;
+}
+
+int runConfigCli(const std::string &socketPath, const std::string &stateDir, const std::vector<std::string> &args) {
+    const auto printUsage = [](FILE *out) {
+        std::fprintf(out,
+                     "Usage:\n"
+                     "  crewd --config get [desktop|ios] [key]\n"
+                     "  crewd --config set <desktop|ios> <key> <value>\n"
+                     "  crewd --config path [desktop|ios]\n"
+                     "  crewd --config schema\n");
+    };
+    if (args.empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        printUsage(stdout);
+        return 0;
+    }
+    const std::string &cmd = args[0];
+    if (cmd == "schema") {
+        std::printf("%s\n", config::schema().toJson().c_str());
+        return 0;
+    }
+    if (cmd == "path") {
+        if (args.size() >= 2) {
+            if (!config::validTarget(args[1])) {
+                std::fprintf(stderr, "crewd --config: target must be 'desktop' or 'ios'\n");
+                return 2;
+            }
+            std::printf("%s\n", config::filePath(stateDir, args[1]).c_str());
+        } else {
+            const Value paths = Value::map({
+                {"desktop", config::filePath(stateDir, "desktop")},
+                {"ios", config::filePath(stateDir, "ios")},
+            });
+            std::printf("%s\n", paths.toJson().c_str());
+        }
+        return 0;
+    }
+    if (cmd == "get" || cmd == "list") {
+        const std::string target = args.size() >= 2 ? args[1] : "all";
+        const std::string key = args.size() >= 3 ? args[2] : "";
+        Value req = Value::map({{"t", "config"}, {"r", int64_t(1)}, {"action", "get"}, {"target", target}});
+        if (!key.empty())
+            req.insert("key", key);
+        Value reply;
+        if (!requestConfigFromDaemon(socketPath, req, &reply)) {
+            if (target == "all") {
+                reply = Value::map({
+                    {"ok", true},
+                    {"config", Value::map({
+                        {"desktop", config::readFile(stateDir, "desktop")},
+                        {"ios", config::readFile(stateDir, "ios")},
+                    })},
+                });
+            } else if (!config::validTarget(target)) {
+                std::fprintf(stderr, "crewd --config: target must be 'desktop', 'ios', or 'all'\n");
+                return 2;
+            } else {
+                const Value doc = config::readFile(stateDir, target);
+                if (!key.empty()) {
+                    Value found;
+                    if (!config::getKey(doc, key, &found)) {
+                        std::fprintf(stderr, "crewd --config: no key '%s' in %s config\n", key.c_str(), target.c_str());
+                        return 1;
+                    }
+                    reply = Value::map({{"ok", true}, {"value", found}});
+                } else {
+                    reply = Value::map({{"ok", true}, {"config", doc}});
+                }
+            }
+        }
+        if (!reply["ok"].toBool()) {
+            std::fprintf(stderr, "crewd --config: %s\n", reply["error"].toString().c_str());
+            return 1;
+        }
+        const Value &out = reply.contains("value") ? reply["value"] : reply["config"];
+        std::printf("%s\n", out.toJson().c_str());
+        return 0;
+    }
+    if (cmd == "set") {
+        if (args.size() < 4) {
+            std::fprintf(stderr, "crewd --config: set requires <desktop|ios> <key> <value>\n");
+            return 2;
+        }
+        const std::string &target = args[1];
+        const std::string &key = args[2];
+        const Value val = config::parseCliValue(args[3]);
+        Value req = Value::map({
+            {"t", "config"},
+            {"r", int64_t(1)},
+            {"action", "set"},
+            {"target", target},
+            {"key", key},
+            {"value", val},
+        });
+        Value reply;
+        if (!requestConfigFromDaemon(socketPath, req, &reply)) {
+            if (!config::validTarget(target)) {
+                std::fprintf(stderr, "crewd --config: target must be 'desktop' or 'ios'\n");
+                return 2;
+            }
+            Value doc = config::readFile(stateDir, target);
+            std::string error;
+            if (!config::setKey(target, doc, key, val, &error) || !config::writeFile(stateDir, target, doc, &error)) {
+                std::fprintf(stderr, "crewd --config: %s\n", error.c_str());
+                return 1;
+            }
+            reply = Value::map({{"ok", true}, {"config", doc}});
+        }
+        if (!reply["ok"].toBool()) {
+            std::fprintf(stderr, "crewd --config: %s\n", reply["error"].toString().c_str());
+            return 1;
+        }
+        std::printf("%s\n", reply["config"].toJson().c_str());
+        return 0;
+    }
+    std::fprintf(stderr, "crewd --config: unknown subcommand '%s'\n", cmd.c_str());
+    printUsage(stderr);
+    return 2;
+}
+
 int serve(const std::string &path, const std::string &state, const std::string &self) {
+    if (env("CREW_SCOPE") != "0")
+        config::installAgentSkill(homePath());
     // $CREW_PROGRAM_CLAUDE, _AGY or _CODEX, when set, is a shell script run
     // in place of that agent: the tests use it, and it helps when debugging.
     std::map<std::string, Strings> programs;
@@ -412,10 +582,12 @@ void usage(FILE *out) {
     std::fprintf(out,
                  "Usage: crewd [--stdio | --stop] [--socket PATH] [--state FOLDER]\n"
                  "       crewd --hook STATE [KIND]\n"
+                 "       crewd --config <get|set|path|schema> [ARGS...]\n"
                  "Keeps Crew's agents running.\n\n"
                  "  --stdio          Relay stdin and stdout to crewd, starting it if needed.\n"
                  "  --stop           Stop every agent and crewd.\n"
                  "  --hook STATE     Tell crewd what the agent in $CREW_SESSION is doing.\n"
+                 "  --config CMD     Read or update Crew desktop/iOS configuration.\n"
                  "  --socket PATH    Where crewd listens.\n"
                  "  --state FOLDER   Where crewd keeps its agents.\n"
                  "  --version        Show crewd's version.\n");
@@ -432,7 +604,8 @@ int main(int argc, char *argv[]) {
         return hook(argv[2], argc >= 4 ? argv[3] : "");
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
-    bool stdio = false, stopping = false;
+    bool stdio = false, stopping = false, configMode = false;
+    std::vector<std::string> configArgs;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const auto value = [&](std::string *into) {
@@ -442,7 +615,24 @@ int main(int argc, char *argv[]) {
             }
             *into = argv[++i];
         };
-        if (arg == "--stdio") {
+        if (arg == "--config") {
+            configMode = true;
+            for (int j = i + 1; j < argc; ++j) {
+                const std::string sub = argv[j];
+                if (sub == "--socket" && j + 1 < argc) {
+                    socket = argv[++j];
+                } else if (startsWith(sub, "--socket=")) {
+                    socket = sub.substr(9);
+                } else if (sub == "--state" && j + 1 < argc) {
+                    state = argv[++j];
+                } else if (startsWith(sub, "--state=")) {
+                    state = sub.substr(8);
+                } else {
+                    configArgs.push_back(sub);
+                }
+            }
+            break;
+        } else if (arg == "--stdio") {
             stdio = true;
         } else if (arg == "--stop") {
             stopping = true;
@@ -466,6 +656,8 @@ int main(int argc, char *argv[]) {
             return 2;
         }
     }
+    if (configMode)
+        return runConfigCli(socket, state, configArgs);
     if (stdio)
         return relay(executablePath(argv[0]), socket, state);
     if (stopping)

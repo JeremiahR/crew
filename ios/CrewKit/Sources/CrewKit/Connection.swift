@@ -33,6 +33,9 @@ public final class Connection {
     /// A terminal's screen changed.
     public var onScreen: ((_ id: String) -> Void)?
     public var onBell: ((_ id: String) -> Void)?
+    /// Handles a relayed `crewd --config` request from an agent on this computer.
+    /// Set before `connect()` so `hello` advertises `config: true`.
+    public var onConfigRequest: ((_ request: JSON) -> JSON)?
 
     private let makeTransport: () -> Transport
     private var transport: Transport?
@@ -81,7 +84,11 @@ public final class Connection {
             onClose: { [weak self] reason in
                 queue.async { [weak self] in self?.closed(reason, generation: current) }
             })
-        transport.send(Frame.encode(["t": "hello", "v": CBOR(protocolVersion)]))
+        var hello: [String: CBOR] = ["t": "hello", "v": CBOR(protocolVersion)]
+        if onConfigRequest != nil {
+            hello["config"] = .bool(true)
+        }
+        transport.send(Frame.encode(.map(hello)))
     }
 
     public func disconnect() {
@@ -200,6 +207,14 @@ public final class Connection {
         case "reply":
             if let r = message["r"].int, let reply = replies.removeValue(forKey: r) {
                 reply(message)
+            }
+        case "config_req":
+            if let handler = onConfigRequest {
+                let res = handler(message.json)
+                var map = (CBOR(json: res).mapValue ?? [:])
+                map["t"] = .text("config_res")
+                map["r"] = message["r"]
+                send(.map(map))
             }
         default:
             break

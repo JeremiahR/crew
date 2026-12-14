@@ -65,6 +65,20 @@ public struct Directory: Codable, Equatable, Sendable {
     }
 }
 
+/// The versioned desktop + iOS configuration bundle stored by the sync hub.
+public struct SyncedConfig: Codable, Equatable, Sendable {
+    public var version: Int
+    public var config: JSON
+
+    public init(version: Int = 0, config: JSON = ["desktop": [:], "ios": [:]]) {
+        self.version = version
+        self.config = config
+    }
+
+    public var desktop: JSON { config["desktop"].object != nil ? config["desktop"] : [:] }
+    public var ios: JSON { config["ios"].object != nil ? config["ios"] : [:] }
+}
+
 /// The bearer token and account email returned by `POST /v1/auth/exchange`.
 public struct AuthExchangeResult: Codable, Equatable, Sendable {
     public var token: String
@@ -80,6 +94,7 @@ public enum SyncError: Error, Equatable, Sendable, LocalizedError {
     case missingToken
     case unauthorized
     case conflict(Directory)
+    case configConflict(SyncedConfig)
     case httpError(status: Int, message: String)
     case invalidResponse(String)
 
@@ -91,6 +106,8 @@ public enum SyncError: Error, Equatable, Sendable, LocalizedError {
             return "Sync session expired or was revoked. Sign in again."
         case .conflict:
             return "The computer list changed on another device."
+        case .configConflict:
+            return "Configuration changed on another device."
         case .httpError(let status, let message):
             return message.isEmpty ? "The sync hub returned HTTP \(status)." : "The sync hub returned HTTP \(status): \(message)"
         case .invalidResponse(let message):
@@ -262,6 +279,67 @@ public struct SyncClient: Sendable {
             }
         }
         throw SyncError.conflict(current)
+    }
+
+    // MARK: Config
+
+    /// Reads the current versioned config bundle (`GET /v1/config`).
+    public func fetchConfig() async throws -> SyncedConfig {
+        guard token != nil else { throw SyncError.missingToken }
+        let request = makeRequest(path: "/v1/config", method: "GET", authenticated: true)
+        let (data, response) = try await transport(request)
+        switch response.statusCode {
+        case 200:
+            return try decode(SyncedConfig.self, from: data)
+        case 401:
+            throw SyncError.unauthorized
+        default:
+            throw SyncError.httpError(status: response.statusCode, message: Self.errorMessage(from: data))
+        }
+    }
+
+    /// Writes the config bundle with optimistic concurrency (`PUT /v1/config`).
+    public func putConfig(_ synced: SyncedConfig) async throws -> SyncedConfig {
+        guard token != nil else { throw SyncError.missingToken }
+        var request = makeRequest(path: "/v1/config", method: "PUT", authenticated: true)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(synced)
+
+        let (data, response) = try await transport(request)
+        switch response.statusCode {
+        case 200:
+            return try decode(SyncedConfig.self, from: data)
+        case 409:
+            let latest = try decode(SyncedConfig.self, from: data)
+            throw SyncError.configConflict(latest)
+        case 401:
+            throw SyncError.unauthorized
+        default:
+            throw SyncError.httpError(status: response.statusCode, message: Self.errorMessage(from: data))
+        }
+    }
+
+    /// Applies `apply` to the config bundle and writes it back, automatically
+    /// retrying on `409 Conflict` up to `maxRetries` times.
+    public func mutateConfig(
+        initial: SyncedConfig,
+        apply: @Sendable (JSON) -> JSON,
+        maxRetries: Int = 3
+    ) async throws -> SyncedConfig {
+        var current = initial
+        let attempts = max(0, maxRetries)
+        for attempt in 0...attempts {
+            let candidate = SyncedConfig(version: current.version, config: apply(current.config))
+            do {
+                return try await putConfig(candidate)
+            } catch SyncError.configConflict(let latest) {
+                current = latest
+                if attempt == attempts {
+                    throw SyncError.configConflict(latest)
+                }
+            }
+        }
+        throw SyncError.configConflict(current)
     }
 
     // MARK: Helpers

@@ -124,6 +124,8 @@ public protocol VoiceAgentSource: AnyObject {
     /// Starts a new agent on a computer.
     func createAgent(computerId: String, agent: String, folder: String, name: String, skipPermissions: Bool,
                      completion: @escaping (VoiceCreateResult) -> Void)
+    /// Reads or updates Crew configuration (desktop or ios).
+    func config(action: String, target: String, key: String, value: JSON) -> JSON
 }
 
 public extension VoiceAgentSource {
@@ -131,6 +133,9 @@ public extension VoiceAgentSource {
     func createAgent(computerId: String, agent: String, folder: String, name: String, skipPermissions: Bool,
                      completion: @escaping (VoiceCreateResult) -> Void) {
         completion(.failed("creating agents isn't available"))
+    }
+    func config(action: String, target: String, key: String, value: JSON) -> JSON {
+        ["ok": false, "error": "config isn't available"]
     }
 }
 
@@ -269,6 +274,7 @@ public final class VoiceTools {
         case "focus": completion(focus(args))
         case "close": completion(close(args))
         case "create": create(args, completion: completion)
+        case "config": completion(configTool(args))
         default: completion(["error": .string("there's no tool called \(name)")])
         }
     }
@@ -507,6 +513,25 @@ public final class VoiceTools {
         case .failure(let failure):
             return failure.response
         }
+    }
+
+    private func configTool(_ args: JSON) -> JSON {
+        guard let source else { return ["error": "Crew isn't ready"] }
+        let action = (args["action"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let target = (args["target"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = (args["key"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawValue = args["value"]
+        let value: JSON = rawValue.string.map(CrewConfig.parseCLIValue) ?? rawValue
+        let res = source.config(action: action, target: target, key: key, value: value)
+        guard res["ok"].bool == true else {
+            return ["error": .string(res["error"].string ?? "config failed")]
+        }
+        if action == "set" {
+            onAction?("Updated \(target) \(key)")
+        } else {
+            onAction?("Checked settings")
+        }
+        return res
     }
 
     private func create(_ args: JSON, completion: @escaping (JSON) -> Void) {

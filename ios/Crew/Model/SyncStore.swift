@@ -12,6 +12,7 @@ enum SyncStore {
     private static let hubURLKey = "syncHubURL"
     private static let emailKey = "syncEmail"
     private static let directoryKey = "syncDirectory"
+    private static let configKey = "syncConfig"
 
     private static var tokenQuery: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -76,6 +77,19 @@ enum SyncStore {
             UserDefaults.standard.set(data, forKey: directoryKey)
         } else {
             UserDefaults.standard.removeObject(forKey: directoryKey)
+        }
+    }
+
+    static func loadConfig() -> SyncedConfig? {
+        guard let data = UserDefaults.standard.data(forKey: configKey) else { return nil }
+        return try? JSONDecoder().decode(SyncedConfig.self, from: data)
+    }
+
+    static func saveConfig(_ config: SyncedConfig?) {
+        if let config, let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: configKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: configKey)
         }
     }
 }

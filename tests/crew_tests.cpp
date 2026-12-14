@@ -26,7 +26,9 @@
 #include <csignal>
 
 #include "backend.h"
+#include "config.h"
 #include "embeddedcrewd.h"
+#include "../crewd/config.h"
 #include "rows.h"
 #include "sync.h"
 #include "tailscale.h"
@@ -330,8 +332,12 @@ struct FakeHub : QObject {
     QString email = QStringLiteral("mike@example.com");
     int version = 0;
     QJsonArray computers;
+    int configVersion = 0;
+    QJsonObject config{{QStringLiteral("desktop"), QJsonObject{}}, {QStringLiteral("ios"), QJsonObject{}}};
     int getCount = 0;
     int putCount = 0;
+    int configGetCount = 0;
+    int configPutCount = 0;
     int conflictCount = 0;
     int exchangeCount = 0;
     int logoutCount = 0;
@@ -420,6 +426,24 @@ struct FakeHub : QObject {
                         ++version;
                         computers = req.value("computers").toArray();
                         reply(200, "OK", {{"version", version}, {"computers", computers}});
+                        return;
+                    }
+                    if (method == "GET" && path == "/v1/config") {
+                        ++configGetCount;
+                        reply(200, "OK", {{"version", configVersion}, {"config", config}});
+                        return;
+                    }
+                    if (method == "PUT" && path == "/v1/config") {
+                        ++configPutCount;
+                        const QJsonObject req = QJsonDocument::fromJson(body).object();
+                        if (req.value("version").toInt(-1) != configVersion) {
+                            ++conflictCount;
+                            reply(409, "Conflict", {{"version", configVersion}, {"config", config}});
+                            return;
+                        }
+                        ++configVersion;
+                        config = req.value("config").toObject();
+                        reply(200, "OK", {{"version", configVersion}, {"config", config}});
                         return;
                     }
                     reply(404, "Not Found", {{"error", "not found"}});
@@ -1650,7 +1674,7 @@ private slots:
             names << value.toObject().value("name").toString();
             QCOMPARE(value.toObject().value("behavior").toString(), QString("NON_BLOCKING"));
         }
-        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus", "close", "create"}));
+        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus", "close", "create", "config"}));
 
         voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true};
         voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "needs you", "Allow Bash(rm -rf build)?", false};
@@ -1886,7 +1910,7 @@ private slots:
         QVERIFY(!gemini.path.contains("test-key"));
         const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
         QCOMPARE(setup.value("model").toString(), QString("models/gemini-4-live"));
-        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 7);
+        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 8);
         QVERIFY(setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
                     .value("text").toString().contains("auneme (Codex, ~/Work/auneme, on omarchy): working"));
         QVERIFY(setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray().contains("auneme"));
@@ -3335,6 +3359,111 @@ JSON
         QCOMPARE(backend.tailscaleHosts().size(), 2);
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void flatConfigFilesLiveReloadSyncAndRelayToAgents() {
+        // Embedded agent skill matches share/agent-skills/crew/SKILL.md verbatim.
+        QFile skillFile(CREW_SOURCE_DIR "/share/agent-skills/crew/SKILL.md");
+        QVERIFY(skillFile.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(skillFile.readAll()), QString::fromUtf8(crewd::config::agentSkillMarkdown()));
+
+        // installAgentSkill installs cleanly into <home>/.agents/skills/crew/SKILL.md.
+        QTemporaryDir fakeHome;
+        crewd::config::installAgentSkill(local8(fakeHome.path()));
+        QFile installedSkill(fakeHome.path() + "/.agents/skills/crew/SKILL.md");
+        QVERIFY(installedSkill.exists() && installedSkill.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(installedSkill.readAll()), QString::fromUtf8(crewd::config::agentSkillMarkdown()));
+
+        // Legacy migration from window.json + voice.json into flat config.json.
+        QTemporaryDir legacyDir;
+        QVERIFY(write(legacyDir.path() + "/window.json", R"({"fontSize": 18})"));
+        QVERIFY(write(legacyDir.path() + "/voice.json", R"({"voice": "Leda", "language": "da-DK", "bargeIn": true})"));
+        ConfigStore migrated(legacyDir.path());
+        QCOMPARE(migrated.fontSize(), 18);
+        QCOMPARE(migrated.voiceName(), QString("Leda"));
+        QCOMPARE(migrated.voiceLanguage(), QString("da-DK"));
+        QCOMPARE(migrated.bargeIn(), true);
+        QVERIFY(QFileInfo::exists(migrated.desktopFile()));
+        QVERIFY(QFileInfo::exists(migrated.iosFile()));
+
+        // Full end-to-end: Backend + ConfigStore + Voice + FakeHub + crewd --config relay + Supervisor tool.
+        FakeHub hub;
+        hub.configVersion = 1;
+        hub.config = QJsonObject{
+            {"desktop", QJsonObject{{"display", QJsonObject{{"fontSize", 15}}},
+                                    {"voice", QJsonObject{{"voice", "Kore"}, {"language", "en-US"}, {"bargeIn", true}}}}},
+            {"ios", QJsonObject{{"display", QJsonObject{{"fontSize", 16}}},
+                                {"voice", QJsonObject{{"voice", "Leda"}, {"language", ""}}}}},
+        };
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'dir=%s cli=%s\\n' \"$CREW_CONFIG_DIR\" \"$CREW_CONFIG\"; sleep 30"}}});
+        QTRY_VERIFY(rig.local()->connected());
+
+        // Spawned agents receive CREW_CONFIG_DIR in their environment.
+        QTemporaryDir work;
+        QCOMPARE(create(*rig.backend, "local", "claude", work.path(), "envcheck"), QString());
+        QTRY_COMPARE(rig.backend->sessions().size(), 1);
+        Session *sess = rig.backend->session(0);
+        sess->attach(10, 80);
+        QTRY_VERIFY(screen(sess).contains("dir="));
+
+        // Voice wired to Backend's ConfigStore live-reloads from Hub sync.
+        BackendAgents voiceAgents(rig.backend.get());
+        Voice::Options voiceOpts;
+        voiceOpts.audio = false;
+        voiceOpts.config = rig.backend->config();
+        Voice voice(&voiceAgents, voiceOpts);
+
+        QCOMPARE(rig.backend->sync()->configureToken(hub.url(), hub.expectedToken), QString());
+        QTRY_COMPARE(rig.backend->fontSize(), 15);
+        QTRY_COMPARE(voice.voiceName(), QString("Kore"));
+        QCOMPARE(voice.language(), QString("en-US"));
+        QCOMPARE(voice.bargeIn(), true);
+        QCOMPARE(rig.backend->config()->ios().value("display").toObject().value("fontSize").toInt(), 16);
+
+        // Editing flat ios.json on disk pushes to Hub automatically.
+        QVERIFY(write(rig.backend->config()->iosFile(),
+                      R"({"display":{"fontSize":19},"voice":{"voice":"Fenrir","language":"da-DK"}})"));
+        QTRY_COMPARE_WITH_TIMEOUT(hub.config.value("ios").toObject().value("display").toObject().value("fontSize").toInt(),
+                                  19, 3000);
+        QCOMPARE(hub.config.value("ios").toObject().value("voice").toObject().value("voice").toString(),
+                 QString("Fenrir"));
+
+        // Editing flat config.json on disk live-reloads Backend + Voice and pushes to Hub.
+        QVERIFY(write(rig.backend->config()->desktopFile(),
+                      R"({"display":{"fontSize":20},"voice":{"voice":"Aoede","language":"","bargeIn":false}})"));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->fontSize(), 20, 3000);
+        QTRY_COMPARE(voice.voiceName(), QString("Aoede"));
+        QCOMPARE(voice.bargeIn(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(hub.config.value("desktop").toObject().value("display").toObject().value("fontSize").toInt(),
+                                  20, 3000);
+
+        // Running `crewd --config set ios display.fontSize 17` relays through crewd -> connected Host -> ConfigStore -> Hub!
+        QProcess cli;
+        cli.start(CREWD_PROGRAM, QStringList{"--config", "--socket", rig.socket(), "--state", rig.dir.path() + "/crewd",
+                                             "set", "ios", "display.fontSize", "17"});
+        QVERIFY(cli.waitForStarted(5000));
+        QTRY_VERIFY_WITH_TIMEOUT(cli.state() == QProcess::NotRunning, 5000);
+        QCOMPARE(cli.exitCode(), 0);
+        const QJsonObject cliOut = QJsonDocument::fromJson(cli.readAllStandardOutput()).object();
+        QCOMPARE(cliOut.value("display").toObject().value("fontSize").toInt(), 17);
+        QCOMPARE(rig.backend->config()->ios().value("display").toObject().value("fontSize").toInt(), 17);
+        QTRY_COMPARE_WITH_TIMEOUT(hub.config.value("ios").toObject().value("display").toObject().value("fontSize").toInt(),
+                                  17, 3000);
+
+        // Supervisor `config` tool reads and updates desktop + iOS config too.
+        VoiceTools tools(&voiceAgents);
+        QJsonObject toolResp;
+        QString toolAction;
+        tools.call("config", {{"action", "set"}, {"target", "ios"}, {"key", "voice.voice"}, {"value", "Orus"}},
+                   [&](const QJsonObject &r, const QString &a) {
+                       toolResp = r;
+                       toolAction = a;
+                   });
+        QVERIFY(toolResp.value("ok").toBool());
+        QCOMPARE(toolAction, QString("updated ios voice.voice"));
+        QCOMPARE(rig.backend->config()->ios().value("voice").toObject().value("voice").toString(), QString("Orus"));
+        QTRY_COMPARE_WITH_TIMEOUT(hub.config.value("ios").toObject().value("voice").toObject().value("voice").toString(),
+                                  QString("Orus"), 3000);
     }
 };
 

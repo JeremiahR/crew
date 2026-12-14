@@ -937,6 +937,82 @@ describe("Crew Sync Hub", () => {
     });
   });
 
+  describe("GET & PUT /v1/config", () => {
+    it("reads, updates, preserves unknown keys, and enforces optimistic concurrency", async () => {
+      const token = "cfg-token-1";
+      await seedAccountAndToken("cfg@example.com", token);
+
+      const { response: initialRes, flush: f1 } = await call(
+        new Request("https://hub.example/v1/config", {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      );
+      await f1();
+      expect(initialRes.status).toBe(200);
+      expect(await initialRes.json()).toEqual({
+        version: 0,
+        config: { desktop: {}, ios: {} },
+      });
+
+      const { response: putRes, flush: f2 } = await call(
+        new Request("https://hub.example/v1/config", {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            version: 0,
+            config: {
+              desktop: { display: { fontSize: 16 }, voice: { voice: "Kore", bargeIn: true }, custom: 42 },
+              ios: { display: { fontSize: 15 }, voice: { voice: "Leda", language: "da-DK" } },
+            },
+          }),
+        }),
+      );
+      await f2();
+      expect(putRes.status).toBe(200);
+      const putJson = (await putRes.json()) as { version: number; config: Record<string, unknown> };
+      expect(putJson.version).toBe(1);
+      expect(putJson.config).toEqual({
+        desktop: { display: { fontSize: 16 }, voice: { voice: "Kore", bargeIn: true }, custom: 42 },
+        ios: { display: { fontSize: 15 }, voice: { voice: "Leda", language: "da-DK" } },
+      });
+
+      // Stale version returns 409 Conflict with current server config
+      const { response: conflictRes, flush: f3 } = await call(
+        new Request("https://hub.example/v1/config", {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            version: 0,
+            config: { desktop: {}, ios: { display: { fontSize: 10 } } },
+          }),
+        }),
+      );
+      await f3();
+      expect(conflictRes.status).toBe(409);
+      expect(await conflictRes.json()).toEqual({
+        error: "conflict",
+        version: 1,
+        config: putJson.config,
+      });
+
+      // Invalid payloads return 400; missing auth returns 401
+      const { response: badRes, flush: f4 } = await call(
+        new Request("https://hub.example/v1/config", {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ version: 1, config: { desktop: "nope", ios: {} } }),
+        }),
+      );
+      await f4();
+      expect(badRes.status).toBe(400);
+
+      const { response: unauthRes } = await call(
+        new Request("https://hub.example/v1/config"),
+      );
+      expect(unauthRes.status).toBe(401);
+    });
+  });
+
   describe("scripts/mint-token.mjs", () => {
     it("generates valid SQL and a working bearer token", async () => {
       const scriptPath = path.resolve(

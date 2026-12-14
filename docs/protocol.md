@@ -54,8 +54,11 @@ Each message is a **CBOR map** (RFC 8949), sent as a frame:
 The client speaks first:
 
 ```
-→ {t: "hello", v: 1}
+→ {t: "hello", v: 1, config: true}
 ```
+
+`config: true` is optional and tells `crewd` this client can serve relayed
+`config_req` messages (from `crewd --config` running inside an agent).
 
 A crewd of the same version answers with `welcome`, then the list of agents:
 
@@ -70,6 +73,7 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | `version` | crewd's own version (0.3.0 on). Informational. |
 | `id` | Persistent lowercase UUIDv4 identifying this computer (from `~/.config/crew/id`). Optional (omitted by older crewds). |
 | `peek` | `true` when this crewd supports the `peek` request. Optional. |
+| `config` | `true` when this crewd supports relaying `crewd --config` requests. Optional. |
 | `host` | The computer's hostname, to show. |
 | `home` | The user's home folder there, to show paths as `~/…`. |
 | `pid` | crewd's process id. Informational. |
@@ -156,6 +160,22 @@ agent doesn't start until someone attaches.
 `peek`: the last `lines` (default 40, max 200) non-blank lines across
 scrollback and the visible screen, without attaching, resizing, or starting
 the agent. Returns an empty list if the agent hasn't started or doesn't exist.
+
+### Config relay (`crewd --config`)
+
+When an agent runs `crewd --config get|set ...`, the CLI connects to `crewd`'s
+socket and sends `{t: "config", r, action, target, key?, value?}` (no `hello`
+needed). If a connected client advertised `config: true`, `crewd` relays the
+request to it so even headless remote servers can read and update desktop and
+iOS configuration synced through the Hub:
+
+```
+← {t: "config_req", r: 1, action: "set", target: "ios", key: "display.fontSize", value: 16}
+→ {t: "config_res", r: 1, ok: true, config: {display: {fontSize: 16}, voice: {…}}}
+```
+
+If no client handles config, `crewd` reads/writes local `config.json` and
+`ios.json` in its state directory directly.
 
 ### Commands
 

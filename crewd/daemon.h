@@ -97,9 +97,16 @@ private:
         Loop::Id watch = 0;
         std::string in, out;
         bool greeted = false;
+        bool handlesConfig = false;
         bool gone = false;
         std::map<Terminal *, Watch> watching;
         Terminal *viewing = nullptr;
+    };
+    struct PendingConfig {
+        Client *requester = nullptr;
+        Value requestId;
+        Client *handler = nullptr;
+        std::unique_ptr<Timer> timeout;
     };
 
     void accept();
@@ -114,6 +121,8 @@ private:
                   const std::string &name, bool skipPermissions);
     Terminal *byId(const std::string &id) const;
     void handle(Client *client, const Value &message);
+    void handleConfigRequest(Client *client, const Value &message);
+    Value handleLocalConfig(const Value &message);
     void input(Terminal *terminal, const Value &message);
     void stateChanged(Terminal *terminal);
 
@@ -137,6 +146,7 @@ private:
     Strings codexSessionFolders() const;
     bool codexConversationExists(const std::string &id) const;
 
+    std::string m_stateDirectory;
     std::string m_stateFile;
     std::string m_idFile;
     std::string m_id;
@@ -147,6 +157,8 @@ private:
     Loop::Id m_listenWatch = 0;
     int m_lockFd = -1;
     std::vector<std::unique_ptr<Client>> m_clients;
+    std::map<int64_t, PendingConfig> m_pendingConfig;
+    int64_t m_nextConfigRelay = 0;
     std::vector<Terminal *> m_terminals;
     // Closed, and gone once their processes have had a moment to hear it.
     std::vector<std::unique_ptr<Terminal>> m_closing;

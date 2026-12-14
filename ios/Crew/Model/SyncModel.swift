@@ -21,11 +21,15 @@ final class SyncModel {
     private(set) var lastSyncedAt: Date?
     private(set) var lastError: String?
     private(set) var remoteDirectory: Directory?
+    private(set) var remoteConfig: SyncedConfig?
 
     @ObservationIgnored private weak var app: AppModel?
+    @ObservationIgnored weak var config: ConfigModel?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var mutationTask: Task<Void, Never>?
     @ObservationIgnored private var pendingMutations: [@Sendable ([DirectoryComputer]) -> [DirectoryComputer]] = []
+    @ObservationIgnored private var configMutationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingConfigMutations: [@Sendable (JSON) -> JSON] = []
     @ObservationIgnored private var lastPollAttempt: Date?
     @ObservationIgnored private var authSession: ASWebAuthenticationSession?
     @ObservationIgnored private var authContext: WebAuthPresentationContext?
@@ -35,6 +39,7 @@ final class SyncModel {
         hubURLText = SyncStore.hubURL
         email = SyncStore.email
         remoteDirectory = SyncStore.loadDirectory()
+        remoteConfig = SyncStore.loadConfig()
         isSignedIn = SyncClient.parseHubURL(SyncStore.hubURL) != nil && SyncStore.loadToken() != nil
     }
 
@@ -143,9 +148,11 @@ final class SyncModel {
                 SyncStore.hubURL = hubURL.absoluteString
                 SyncStore.email = result.email
                 SyncStore.saveDirectory(nil)
+                SyncStore.saveConfig(nil)
                 self.hubURLText = hubURL.absoluteString
                 self.email = result.email
                 self.remoteDirectory = nil
+                self.remoteConfig = nil
                 self.isSignedIn = true
                 self.lastError = nil
                 self.becameActive(force: true)
@@ -174,8 +181,10 @@ final class SyncModel {
         SyncStore.hubURL = url.absoluteString
         SyncStore.email = ""
         SyncStore.saveDirectory(nil)
+        SyncStore.saveConfig(nil)
         email = ""
         remoteDirectory = nil
+        remoteConfig = nil
         isSignedIn = true
         lastError = nil
         becameActive(force: true)
@@ -187,15 +196,20 @@ final class SyncModel {
         mutationTask?.cancel()
         mutationTask = nil
         pendingMutations.removeAll()
+        configMutationTask?.cancel()
+        configMutationTask = nil
+        pendingConfigMutations.removeAll()
 
         let existingClient = client
         SyncStore.deleteToken()
         SyncStore.email = ""
         SyncStore.saveDirectory(nil)
+        SyncStore.saveConfig(nil)
 
         isSignedIn = false
         email = ""
         remoteDirectory = nil
+        remoteConfig = nil
         lastSyncedAt = nil
         lastError = nil
 
@@ -238,6 +252,10 @@ final class SyncModel {
         do {
             let directory = try await client.fetchDirectory()
             applyRemoteDirectory(directory)
+            // Config sync is best-effort so older hubs without /v1/config stay usable.
+            if configMutationTask == nil, let fetchedConfig = try? await client.fetchConfig() {
+                applyRemoteConfig(fetchedConfig)
+            }
             lastSyncedAt = Date()
             lastError = nil
         } catch SyncError.unauthorized {
@@ -259,6 +277,54 @@ final class SyncModel {
             return
         }
         app.reconcile(directory.computers)
+    }
+
+    private func applyRemoteConfig(_ synced: SyncedConfig) {
+        remoteConfig = synced
+        SyncStore.saveConfig(synced)
+        config?.applySynced(synced)
+    }
+
+    func enqueueConfigMutation(_ transform: @escaping @Sendable (JSON) -> JSON) {
+        guard isSignedIn else { return }
+        pendingConfigMutations.append(transform)
+        if configMutationTask == nil {
+            configMutationTask = Task { [weak self] in
+                await self?.drainConfigMutations()
+            }
+        }
+    }
+
+    private func drainConfigMutations() async {
+        defer { configMutationTask = nil }
+        while !pendingConfigMutations.isEmpty {
+            guard isSignedIn, let client else {
+                pendingConfigMutations.removeAll()
+                return
+            }
+            let batch = pendingConfigMutations
+            pendingConfigMutations.removeAll()
+            do {
+                let initial: SyncedConfig
+                if let remoteConfig {
+                    initial = remoteConfig
+                } else {
+                    initial = try await client.fetchConfig()
+                }
+                let updated = try await client.mutateConfig(initial: initial) { current in
+                    batch.reduce(current) { cfg, transform in transform(cfg) }
+                }
+                remoteConfig = updated
+                SyncStore.saveConfig(updated)
+                if pendingConfigMutations.isEmpty {
+                    config?.applySynced(updated)
+                }
+            } catch SyncError.configConflict(let latest) {
+                applyRemoteConfig(latest)
+            } catch {
+                // Keep local flat file intact; next sync will reconcile.
+            }
+        }
     }
 
     // MARK: Mutations

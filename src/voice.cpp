@@ -22,6 +22,7 @@
 #include <QPermissions>
 #endif
 
+#include "config.h"
 #include "voiceaudio.h"
 
 // QT_LOGGING_RULES=crew.voice.debug=true shows the conversation and the
@@ -65,7 +66,14 @@ Voice::Options Voice::fromEnvironment() {
 
 Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
     : QObject(parent), m_agents(agents), m_tools(agents), m_options(options) {
-    if (!m_options.settingsFile.isEmpty()) {
+    if (m_options.config) {
+        m_bargeIn = m_options.config->bargeIn();
+        if (const QString name = m_options.config->voiceName(); voices().contains(name))
+            m_options.voiceName = name;
+        if (const QString code = m_options.config->voiceLanguage(); validLanguage(code))
+            m_language = code;
+        connect(m_options.config, &ConfigStore::desktopChanged, this, &Voice::applyConfigFromStore);
+    } else if (!m_options.settingsFile.isEmpty()) {
         QFile file(m_options.settingsFile);
         if (file.open(QIODevice::ReadOnly)) {
             const QJsonObject settings = QJsonDocument::fromJson(file.readAll()).object();
@@ -423,7 +431,44 @@ void Voice::preview(const QString &name) {
     m_previewTimeout.start();
 }
 
+void Voice::applyConfigFromStore() {
+    if (!m_options.config)
+        return;
+    const bool nextBargeIn = m_options.config->bargeIn();
+    if (nextBargeIn != m_bargeIn) {
+        m_bargeIn = nextBargeIn;
+        emit bargeInChanged();
+    }
+    const QString nextVoice = m_options.config->voiceName();
+    bool reconnectNeeded = false;
+    if (nextVoice != m_options.voiceName && voices().contains(nextVoice)) {
+        m_options.voiceName = nextVoice;
+        emit voiceNameChanged();
+        reconnectNeeded = m_on;
+    }
+    const QString nextLanguage = m_options.config->voiceLanguage();
+    const QString beforeSpoken = speaks();
+    if (nextLanguage != m_language && (nextLanguage.isEmpty() || validLanguage(nextLanguage))) {
+        m_language = nextLanguage;
+        emit languageChanged();
+        if (m_on && speaks() != beforeSpoken)
+            reconnectNeeded = true;
+    }
+    if (reconnectNeeded) {
+        m_retry.stop();
+        if (m_speaker)
+            m_speaker->flush();
+        reconnect(true);
+    }
+}
+
 void Voice::saveSettings() const {
+    if (m_options.config) {
+        m_options.config->setBargeIn(m_bargeIn);
+        m_options.config->setVoiceName(m_options.voiceName);
+        m_options.config->setVoiceLanguage(m_language);
+        return;
+    }
     if (m_options.settingsFile.isEmpty())
         return;
     QDir().mkpath(QFileInfo(m_options.settingsFile).path());

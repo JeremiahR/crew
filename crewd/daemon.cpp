@@ -1,5 +1,6 @@
 #include "daemon.h"
 
+#include "config.h"
 #include "protocol.h"
 #include "system.h"
 
@@ -78,7 +79,8 @@ bool hasRollout(const std::string &folder, const std::string &suffix, int depth)
 
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
                std::map<std::string, Strings> programs)
-    : m_stateFile(stateDirectory + "/sessions.json"), m_idFile(stateDirectory + "/id"), m_socketPath(socketPath),
+    : m_stateDirectory(stateDirectory), m_stateFile(stateDirectory + "/sessions.json"),
+      m_idFile(stateDirectory + "/id"), m_socketPath(socketPath),
       m_programs(std::move(programs)) {
     // Saving waits for a quiet moment, so dragging through a rename or a
     // reorder writes the file once.
@@ -278,6 +280,20 @@ void Daemon::drop(Client *client) {
     if (client->viewing)
         client->viewing->removeViewer();
     client->viewing = nullptr;
+    for (auto it = m_pendingConfig.begin(); it != m_pendingConfig.end();) {
+        if (it->second.requester == client) {
+            it = m_pendingConfig.erase(it);
+        } else if (it->second.handler == client) {
+            Client *requester = it->second.requester;
+            const Value reqId = it->second.requestId;
+            it = m_pendingConfig.erase(it);
+            if (requester && !requester->gone)
+                send(requester, Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                                            {"error", "Crew client disconnected"}}));
+        } else {
+            ++it;
+        }
+    }
     // Whoever is looping over the clients may still hold it; it goes later.
     Loop::instance().post([this, alive = std::weak_ptr<bool>(m_alive), client] {
         if (alive.expired())
@@ -332,17 +348,24 @@ void Daemon::handle(Client *client, const Value &message) {
     }
     if (client->gone)
         return;
+    // `crewd --config`: one-shot config request from an agent or CLI, no hello needed.
+    if (type == "config") {
+        handleConfigRequest(client, message);
+        return;
+    }
     if (type == "hello") {
         if (message["v"].toInt() != protocolVersion) {
             send(client, Value::map({{"t", "incompatible"}, {"v", protocolVersion}}));
             return;
         }
         client->greeted = true;
+        client->handlesConfig = message["config"].toBool();
         send(client, Value::map({{"t", "welcome"},
                                  {"v", protocolVersion},
                                  {"version", version},
                                  {"id", m_id},
                                  {"peek", true},
+                                 {"config", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
@@ -359,6 +382,27 @@ void Daemon::handle(Client *client, const Value &message) {
     }
     if (!client->greeted)
         return;
+
+    if (type == "config_res") {
+        const int64_t relayId = message["r"].toInt();
+        auto it = m_pendingConfig.find(relayId);
+        if (it == m_pendingConfig.end())
+            return;
+        Client *requester = it->second.requester;
+        const Value reqId = it->second.requestId;
+        m_pendingConfig.erase(it);
+        if (requester && !requester->gone) {
+            Value reply = Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", message["ok"].toBool()}});
+            if (message.contains("config"))
+                reply.insert("config", message["config"]);
+            if (message.contains("value"))
+                reply.insert("value", message["value"]);
+            if (message.contains("error"))
+                reply.insert("error", message["error"]);
+            send(requester, reply);
+        }
+        return;
+    }
 
     const Value &request = message["r"];
     Terminal *terminal = byId(message["id"].toString());
@@ -616,6 +660,100 @@ Terminal *Daemon::create(const std::string &agent, const std::string &directory,
     return terminal;
 }
 
+void Daemon::handleConfigRequest(Client *client, const Value &message) {
+    Client *handler = nullptr;
+    for (const auto &candidate : m_clients) {
+        if (!candidate->gone && candidate->greeted && candidate->handlesConfig) {
+            handler = candidate.get();
+            break;
+        }
+    }
+    if (!handler) {
+        send(client, handleLocalConfig(message));
+        return;
+    }
+    const int64_t relayId = ++m_nextConfigRelay;
+    auto timer = std::make_unique<Timer>();
+    timer->setSingleShot(true);
+    timer->setInterval(5000);
+    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId] {
+        if (alive.expired())
+            return;
+        auto it = m_pendingConfig.find(relayId);
+        if (it == m_pendingConfig.end())
+            return;
+        Client *requester = it->second.requester;
+        const Value reqId = it->second.requestId;
+        m_pendingConfig.erase(it);
+        if (requester && !requester->gone)
+            send(requester, Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                                        {"error", "timed out waiting for Crew client"}}));
+    });
+    timer->start();
+    m_pendingConfig.emplace(relayId, PendingConfig{client, message["r"], handler, std::move(timer)});
+
+    Value forwarded = Value::map({{"t", "config_req"}, {"r", relayId}, {"action", message["action"]}});
+    if (message.contains("target"))
+        forwarded.insert("target", message["target"]);
+    if (message.contains("key"))
+        forwarded.insert("key", message["key"]);
+    if (message.contains("value"))
+        forwarded.insert("value", message["value"]);
+    send(handler, forwarded);
+}
+
+Value Daemon::handleLocalConfig(const Value &message) {
+    const Value &reqId = message["r"];
+    const std::string action = message["action"].toString();
+    const std::string target = message["target"].toString();
+    const std::string key = message["key"].toString();
+
+    if (action == "get") {
+        if (target.empty() || target == "all") {
+            return Value::map({
+                {"t", "config_res"},
+                {"r", reqId},
+                {"ok", true},
+                {"config", Value::map({
+                    {"desktop", config::readFile(m_stateDirectory, "desktop")},
+                    {"ios", config::readFile(m_stateDirectory, "ios")},
+                })},
+            });
+        }
+        if (!config::validTarget(target))
+            return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                               {"error", "target must be 'desktop', 'ios', or 'all'"}});
+        const Value doc = config::readFile(m_stateDirectory, target);
+        if (!key.empty()) {
+            Value found;
+            if (!config::getKey(doc, key, &found))
+                return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                                   {"error", "no key '" + key + "' in " + target + " config"}});
+            return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", true}, {"value", found}});
+        }
+        return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", true}, {"config", doc}});
+    }
+
+    if (action == "set") {
+        if (!config::validTarget(target))
+            return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                               {"error", "target must be 'desktop' or 'ios'"}});
+        if (key.empty())
+            return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                               {"error", "key is required"}});
+        Value doc = config::readFile(m_stateDirectory, target);
+        std::string error;
+        if (!config::setKey(target, doc, key, message["value"], &error))
+            return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false}, {"error", error}});
+        if (!config::writeFile(m_stateDirectory, target, doc, &error))
+            return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false}, {"error", error}});
+        return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", true}, {"config", doc}});
+    }
+
+    return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                       {"error", "unknown config action '" + action + "'"}});
+}
+
 Terminal *Daemon::add(const std::string &id, const std::string &agent, const std::string &directory,
                       const std::string &name, bool skipPermissions) {
     auto *terminal = new Terminal(id, agent, directory);
@@ -623,10 +761,13 @@ Terminal *Daemon::add(const std::string &id, const std::string &agent, const std
     if (!trimmed(name).empty())
         terminal->setName(name);
     terminal->setCommand(commandFor(terminal));
-    // What `crewd --hook` needs to reach this crewd about this agent.
-    Strings environment = {"CREW_SESSION=" + id, "CREW_SOCKET=" + m_socketPath};
-    if (!m_hookProgram.empty())
+    // What `crewd --hook` and `crewd --config` need to reach this crewd and its config.
+    Strings environment = {"CREW_SESSION=" + id, "CREW_SOCKET=" + m_socketPath,
+                           "CREW_CONFIG_DIR=" + m_stateDirectory};
+    if (!m_hookProgram.empty()) {
         environment.push_back("CREW_HOOK=" + m_hookProgram);
+        environment.push_back("CREW_CONFIG=" + m_hookProgram + " --config");
+    }
     terminal->setEnvironment(environment);
 
     Terminal::Events &on = terminal->on;

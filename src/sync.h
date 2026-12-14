@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QObject>
 #include <QPointer>
 #include <QString>
@@ -42,6 +43,9 @@ public:
     int version() const { return m_serverVersion; }
     bool hasDirectory() const { return m_hasDirectory; }
     QJsonArray computers() const { return m_computers; }
+    int configVersion() const { return m_configServerVersion; }
+    bool hasConfig() const { return m_hasConfig; }
+    QJsonObject config() const { return m_config; }
     QString configFile() const { return m_configFile; }
 
     // Starts the browser sign-in flow using a temporary localhost callback
@@ -59,8 +63,11 @@ public:
     // Queues a directory mutation, applies it optimistically, and pushes it to
     // the hub with optimistic concurrency retry on 409 Conflict.
     using Mutation = std::function<QJsonArray(const QJsonArray &)>;
+    using ConfigMutation = std::function<QJsonObject(const QJsonObject &)>;
     using Callback = std::function<void(bool ok, const QString &error)>;
     void mutate(Mutation transform, Callback done = {});
+    void mutateConfig(ConfigMutation transform, Callback done = {});
+    void fetchConfig();
     void addComputer(const QString &id, const QString &name, const QString &address, Callback done = {});
     void removeComputer(const QString &id, Callback done = {});
     void renameComputer(const QString &id, const QString &name, Callback done = {});
@@ -86,11 +93,17 @@ public:
 signals:
     void stateChanged();
     void directoryChanged();
+    void configChanged();
     void signedOut();
 
 private:
     struct PendingMutation {
         Mutation apply;
+        Callback done;
+        int retries = 0;
+    };
+    struct PendingConfigMutation {
+        ConfigMutation apply;
         Callback done;
         int retries = 0;
     };
@@ -100,6 +113,9 @@ private:
     void recomputeComputers();
     void flushMutations();
     void startPut(const QJsonArray &candidate);
+    void recomputeConfig();
+    void flushConfigMutations();
+    void startConfigPut(const QJsonObject &candidate);
     void handleLoopbackConnection();
     void exchangeCode(const QString &hubUrl, const QString &code);
     void stopAuthServer();
@@ -111,14 +127,23 @@ private:
     bool m_hasDirectory = false;
     QJsonArray m_serverComputers;
     QJsonArray m_computers;
+    int m_configServerVersion = 0;
+    bool m_hasConfig = false;
+    QJsonObject m_serverConfig;
+    QJsonObject m_config;
 
     QNetworkAccessManager *m_network = nullptr;
     QPointer<QNetworkReply> m_fetchReply;
     QPointer<QNetworkReply> m_putReply;
+    QPointer<QNetworkReply> m_configFetchReply;
+    QPointer<QNetworkReply> m_configPutReply;
     QPointer<QNetworkReply> m_exchangeReply;
     bool m_fetchInFlight = false;
     bool m_putInFlight = false;
+    bool m_configFetchInFlight = false;
+    bool m_configPutInFlight = false;
     QList<PendingMutation> m_mutations;
+    QList<PendingConfigMutation> m_configMutations;
 
     // Browser sign-in state.
     bool m_signingIn = false;

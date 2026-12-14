@@ -23,6 +23,7 @@ target_compile_options(vterm PRIVATE -w)
 # crewd: the agents' terminals, in plain C++. The window shares only its
 # protocol.h, and links the rest for look mode and the tests.
 set(crewd_sources
+  crewd/config.cpp crewd/config.h
   crewd/daemon.cpp crewd/daemon.h
   crewd/loop.cpp crewd/loop.h
   crewd/protocol.h
@@ -157,4 +158,5 @@ endif()
 install(TARGETS crew RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/crew.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/crew.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES share/agent-skills/crew/SKILL.md DESTINATION ${CMAKE_INSTALL_DATADIR}/crew/agent-skills/crew)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/crew)

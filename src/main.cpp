@@ -69,7 +69,9 @@ int main(int argc, char *argv[]) {
 
     // The voice supervisor, off until it's turned on.
     BackendAgents agents(&backend);
-    Voice voice(&agents, Voice::fromEnvironment());
+    Voice::Options voiceOptions = Voice::fromEnvironment();
+    voiceOptions.config = backend.config();
+    Voice voice(&agents, voiceOptions);
 
     // Forward crew://auth?... custom URL callbacks (macOS) to SyncClient.
     struct UrlHandler : QObject {
