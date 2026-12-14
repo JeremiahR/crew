@@ -3985,7 +3985,8 @@ JSON
         QTRY_VERIFY(localSession->running());
 
         TerminalView view;
-        view.setSize(QSizeF(960, 400));
+        // Leave room for long runner temp paths even with wide fallback fonts.
+        view.setSize(QSizeF(2400, 400));
         view.setSession(localSession);
 
         QImage img(4, 4, QImage::Format_RGBA8888);
@@ -4016,6 +4017,8 @@ JSON
         savedLocal.close();
         QFile::remove(localPath);
 
+        // Start the next paste on a fresh row so the path cannot split the text.
+        localSession->writeRaw("\r");
         // Text + image together on clipboard (e.g. copied spreadsheet cells): text wins.
         auto *both = new QMimeData();
         both->setText("plain-cell-text");
