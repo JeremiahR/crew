@@ -3692,15 +3692,18 @@ JSON
         view.setScrollSpeed(1.0);
         view.scrollToBottom();
         sendWheel(QPoint(0, 0), QPoint(0, 0), Qt::ScrollBegin);
-        sendWheel(QPoint(0, 10), QPoint(0, 0), Qt::ScrollUpdate);
+        // Keep the gesture above the acceleration threshold even if the runner
+        // takes the full 100 ms sampling interval to deliver the second event.
+        constexpr int fastDelta = 44;
+        sendWheel(QPoint(0, fastDelta), QPoint(0, 0), Qt::ScrollUpdate);
         const qreal firstStep = view.scrollPixels();
-        QVERIFY(qAbs(firstStep - 10.0 * tpMult) < 0.1);
+        QVERIFY(qAbs(firstStep - fastDelta * tpMult) < 0.1);
         QTest::qWait(10);
-        sendWheel(QPoint(0, 10), QPoint(0, 0), Qt::ScrollUpdate);
+        sendWheel(QPoint(0, fastDelta), QPoint(0, 0), Qt::ScrollUpdate);
         const qreal secondStep = view.scrollPixels() - firstStep;
-        QVERIFY2(secondStep > 10.0 * tpMult * 1.05,
+        QVERIFY2(secondStep > fastDelta * tpMult * 1.05,
                  qPrintable(QString("expected accelerated delta > %1, got %2")
-                                .arg(10.0 * tpMult * 1.05)
+                                .arg(fastDelta * tpMult * 1.05)
                                 .arg(secondStep)));
         const qreal atLift = view.scrollPixels();
         sendWheel(QPoint(0, 0), QPoint(0, 0), Qt::ScrollEnd);
