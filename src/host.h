@@ -85,7 +85,11 @@ public:
     QString directoryId() const { return m_directoryId; }
     void setDirectoryId(const QString &id);
     bool supportsPeek() const { return m_supportsPeek; }
+    bool supportsPasteImage() const { return m_supportsPasteImage; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
+    // Saves a pasted screenshot on this computer (locally, via crewd pasteImage,
+    // or via ssh fallback on older remote crewd) and pastes its path into the session.
+    void pasteImage(const QString &sessionId, const QByteArray &data, const QString &ext = QStringLiteral("png"));
     bool isLocal() const { return m_local; }
     QString status() const { return m_status; }
     bool connected() const { return m_status == QLatin1String("connected"); }
@@ -145,6 +149,7 @@ private:
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
     bool m_supportsPeek = false;
+    bool m_supportsPasteImage = false;
     // ssh found no crewd there.
     bool m_missing = false;
     bool m_installWhenMissing = false;

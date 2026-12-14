@@ -1,11 +1,15 @@
+#include <QClipboard>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJSValue>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QMimeData>
 #include <QPainter>
 #include <QProcess>
 #include <QQmlApplicationEngine>
@@ -3755,6 +3759,113 @@ JSON
         for (int i = 0; i < reopened.sessions().size(); ++i)
             reopenedNames << reopened.session(i)->name();
         QCOMPARE(reopenedNames, QStringList({"far-2", "local-a", "far-1", "local-b"}));
+    }
+
+    void pasteScreenshotLocalAndRemote() {
+        // 1. Local session: clipboard image (PNG) is saved to temp dir (0600) and
+        //    its path is bracketed-pasted via TerminalView::paste() and Ctrl+V.
+        Rig rig({{"claude", {"/bin/sh", "-c", "cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(backend, "local", "claude", rig.dir.path(), "shot"), QString());
+        QTRY_COMPARE(backend.sessions().size(), 1);
+        Session *localSession = backend.session(0);
+        localSession->attach(24, 120);
+        QTRY_VERIFY(localSession->running());
+
+        TerminalView view;
+        view.setSize(QSizeF(960, 400));
+        view.setSession(localSession);
+
+        QImage img(4, 4, QImage::Format_RGBA8888);
+        img.fill(Qt::blue);
+        auto *cb = QGuiApplication::clipboard();
+        QVERIFY(cb);
+        cb->setImage(img);
+        view.paste();
+
+        const QRegularExpression pathRe(QStringLiteral(R"((/\S+/crew-paste-[0-9a-f-]+\.png))"));
+        QString localPath;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QString s = screen(localSession);
+            const auto m = pathRe.match(s);
+            if (m.hasMatch()) {
+                localPath = m.captured(1);
+                return true;
+            }
+            return false;
+        }()), 5000);
+        QFileInfo localInfo(localPath);
+        QVERIFY(localInfo.exists());
+        QCOMPARE(localInfo.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther),
+                 QFileDevice::Permissions());
+        QFile savedLocal(localPath);
+        QVERIFY(savedLocal.open(QIODevice::ReadOnly));
+        QCOMPARE(savedLocal.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
+        savedLocal.close();
+        QFile::remove(localPath);
+
+        // Text + image together on clipboard (e.g. copied spreadsheet cells): text wins.
+        auto *both = new QMimeData();
+        both->setText("plain-cell-text");
+        both->setImageData(img);
+        cb->setMimeData(both);
+        view.paste();
+        QTRY_VERIFY(screen(localSession).contains("plain-cell-text"));
+
+        // 2. Remote session with new crewd (supports pasteImage over CBOR):
+        //    crewd writes the PNG on the remote computer and pastes its path.
+        QTemporaryDir far;
+        EmbeddedCrewd remote(far.path(), far.path() + "/crewd.sock",
+                             {{"claude", {"/bin/sh", "-c", "cat"}}});
+        const QString sshScript = far.path() + "/ssh";
+        QVERIFY(write(sshScript,
+                      QString("#!/bin/sh\nexec '%1' --stdio --socket '%2'\n")
+                          .arg(QStringLiteral(CREWD_PROGRAM), remote.socketPath())
+                          .toUtf8()));
+        QFile::setPermissions(sshScript, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const bool hadSsh = qEnvironmentVariableIsSet("CREW_SSH");
+        const QByteArray savedSsh = qgetenv("CREW_SSH");
+        qputenv("CREW_SSH", sshScript.toLocal8Bit());
+        auto restoreSsh = qScopeGuard([&] {
+            if (hadSsh) qputenv("CREW_SSH", savedSsh);
+            else qunsetenv("CREW_SSH");
+        });
+
+        QCOMPARE(backend.addHost("far"), QString());
+        Host *farHost = qobject_cast<Host *>(backend.host("far"));
+        QVERIFY(farHost);
+        QTRY_VERIFY(farHost->connected());
+        QVERIFY(farHost->supportsPasteImage());
+
+        QCOMPARE(create(backend, "far", "claude", far.path(), "remote-shot"), QString());
+        QTRY_COMPARE(farHost->sessionCount(), 1);
+        Session *remoteSession = farHost->sessions().first();
+        remoteSession->attach(24, 120);
+        QTRY_VERIFY(remoteSession->running());
+
+        view.setSession(remoteSession);
+        cb->setImage(img);
+        view.paste();
+
+        QString remotePath;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QString s = screen(remoteSession);
+            const auto m = pathRe.match(s);
+            if (m.hasMatch()) {
+                remotePath = m.captured(1);
+                return true;
+            }
+            return false;
+        }()), 5000);
+        QFile savedRemote(remotePath);
+        QVERIFY(savedRemote.open(QIODevice::ReadOnly));
+        QCOMPARE(savedRemote.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
+        savedRemote.close();
+        QFile::remove(remotePath);
+
+        cb->clear();
     }
 };
 

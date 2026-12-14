@@ -1,14 +1,23 @@
 #include "terminalview.h"
 
+#include "host.h"
 #include "wire.h"
 
+#include <QBuffer>
 #include <QClipboard>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QGuiApplication>
+#include <QImage>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QMimeData>
 #include <QPainter>
+#include <QUrl>
 #include <QWheelEvent>
 
 #include <cmath>
@@ -47,10 +56,85 @@ constexpr bool altPrefixesText = true;
 
 bool continuation(const VTermScreenCell &cell) { return cell.chars[0] == uint32_t(-1); }
 
+bool isImageExtension(const QString &ext) {
+    const QString e = ext.toLower();
+    return e == QLatin1String("png") || e == QLatin1String("jpg") || e == QLatin1String("jpeg")
+        || e == QLatin1String("webp") || e == QLatin1String("gif");
+}
+
+QString quotePathIfNeeded(const QString &path) {
+    for (const QChar c : path) {
+        if (c.isSpace() || c == QLatin1Char('\'') || c == QLatin1Char('"') || c == QLatin1Char('\\')) {
+            QString escaped = path;
+            escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+            return QLatin1Char('\'') + escaped + QLatin1Char('\'');
+        }
+    }
+    return path;
+}
+
+bool extractImageBytes(const QMimeData *mime, QByteArray *bytes, QString *ext) {
+    if (!mime)
+        return false;
+    struct Format {
+        const char *mimeType;
+        const char *ext;
+    };
+    static constexpr Format formats[] = {
+        {"image/png", "png"},
+        {"image/jpeg", "jpg"},
+        {"image/webp", "webp"},
+        {"image/gif", "gif"},
+    };
+    for (const Format &f : formats) {
+        if (mime->hasFormat(QLatin1String(f.mimeType))) {
+            const QByteArray raw = mime->data(QLatin1String(f.mimeType));
+            if (!raw.isEmpty()) {
+                *bytes = raw;
+                *ext = QLatin1String(f.ext);
+                return true;
+            }
+        }
+    }
+    if (mime->hasImage()) {
+        const QImage img = qvariant_cast<QImage>(mime->imageData());
+        if (!img.isNull()) {
+            QByteArray encoded;
+            QBuffer buf(&encoded);
+            buf.open(QIODevice::WriteOnly);
+            if (img.save(&buf, "PNG") && !encoded.isEmpty()) {
+                *bytes = encoded;
+                *ext = QStringLiteral("png");
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+QStringList localImageFiles(const QMimeData *mime) {
+    if (!mime || !mime->hasUrls())
+        return {};
+    const QList<QUrl> urls = mime->urls();
+    if (urls.isEmpty())
+        return {};
+    QStringList paths;
+    for (const QUrl &url : urls) {
+        if (!url.isLocalFile())
+            return {};
+        const QFileInfo info(url.toLocalFile());
+        if (!info.isFile() || !isImageExtension(info.suffix()))
+            return {};
+        paths << info.absoluteFilePath();
+    }
+    return paths;
+}
+
 } // namespace
 
 TerminalView::TerminalView(QQuickItem *parent) : QQuickPaintedItem(parent) {
     setFlag(ItemAcceptsInputMethod, true);
+    setFlag(ItemAcceptsDrops, true);
     setFlag(ItemIsFocusScope, false);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton | Qt::RightButton);
     setOpaquePainting(true);
@@ -462,6 +546,17 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
         }
     }
 
+    // Ctrl+V with an image on the clipboard (and no plain text) pastes the
+    // screenshot directly — matching Claude Code, Antigravity, and Codex while
+    // also working on remote SSH hosts that have no local clipboard.
+    if (mods == controlKey && event->key() == Qt::Key_V) {
+        const QClipboard *cb = QGuiApplication::clipboard();
+        if (cb && cb->text().isEmpty() && pasteMimeData(cb->mimeData(), true)) {
+            event->accept();
+            return;
+        }
+    }
+
     VTermKey key = VTERM_KEY_NONE;
     switch (event->key()) {
     case Qt::Key_Return:
@@ -740,13 +835,128 @@ void TerminalView::copy() {
         QGuiApplication::clipboard()->setText(text);
 }
 
-void TerminalView::paste() {
-    const QString text = QGuiApplication::clipboard()->text();
-    if (m_session && m_session->running() && !text.isEmpty()) {
-        m_session->paste(text);
+void TerminalView::pasteLocalPath(const QString &path) {
+    if (!m_session || !m_session->running() || path.isEmpty())
+        return;
+    const QFileInfo info(path);
+    const bool remote = m_session->host() && !m_session->host()->isLocal();
+    if (remote && info.isFile() && isImageExtension(info.suffix())) {
+        QFile file(info.absoluteFilePath());
+        if (file.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = file.read(32 * 1024 * 1024 + 1);
+            if (!bytes.isEmpty() && bytes.size() <= 32 * 1024 * 1024) {
+                m_session->pasteImage(bytes, info.suffix());
+                return;
+            }
+        }
+    }
+    m_session->paste(quotePathIfNeeded(path));
+}
+
+bool TerminalView::pasteMimeData(const QMimeData *mime, bool imagesOnly) {
+    if (!m_session || !m_session->running() || !mime)
+        return false;
+
+    const QStringList imageFiles = localImageFiles(mime);
+    if (!imageFiles.isEmpty()) {
+        const bool remote = m_session->host() && !m_session->host()->isLocal();
+        if (remote) {
+            for (const QString &file : imageFiles)
+                pasteLocalPath(file);
+        } else {
+            QStringList quoted;
+            for (const QString &file : imageFiles)
+                quoted << quotePathIfNeeded(file);
+            m_session->paste(quoted.join(QLatin1Char(' ')));
+        }
         clearSelection();
         scrollToBottom();
+        return true;
     }
+
+    if (!imagesOnly) {
+        const QString text = mime->text();
+        if (!text.isEmpty()) {
+            m_session->paste(text);
+            clearSelection();
+            scrollToBottom();
+            return true;
+        }
+    }
+
+    QByteArray imageBytes;
+    QString ext;
+    if (extractImageBytes(mime, &imageBytes, &ext)) {
+        m_session->pasteImage(imageBytes, ext);
+        clearSelection();
+        scrollToBottom();
+        return true;
+    }
+
+    // Fallback: QClipboard::image() can still yield an image on some platforms
+    // even when mimeData()->hasImage() wasn't populated directly.
+    if (const QClipboard *cb = QGuiApplication::clipboard(); cb && mime == cb->mimeData()) {
+        const QImage img = cb->image();
+        if (!img.isNull()) {
+            QByteArray encoded;
+            QBuffer buf(&encoded);
+            buf.open(QIODevice::WriteOnly);
+            if (img.save(&buf, "PNG") && !encoded.isEmpty()) {
+                m_session->pasteImage(encoded, QStringLiteral("png"));
+                clearSelection();
+                scrollToBottom();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void TerminalView::paste() {
+    if (const QClipboard *cb = QGuiApplication::clipboard())
+        pasteMimeData(cb->mimeData(), false);
+}
+
+void TerminalView::dragEnterEvent(QDragEnterEvent *event) {
+    const QMimeData *mime = event->mimeData();
+    if (m_session && m_session->running() && mime && (mime->hasUrls() || mime->hasImage()
+                                                      || mime->hasFormat(QStringLiteral("image/png"))
+                                                      || mime->hasFormat(QStringLiteral("image/jpeg"))
+                                                      || mime->hasFormat(QStringLiteral("image/webp")))) {
+        event->acceptProposedAction();
+    } else {
+        event->ignore();
+    }
+}
+
+void TerminalView::dropEvent(QDropEvent *event) {
+    if (!m_session || !m_session->running()) {
+        event->ignore();
+        return;
+    }
+    const QMimeData *mime = event->mimeData();
+    if (!mime) {
+        event->ignore();
+        return;
+    }
+    if (pasteMimeData(mime, true)) {
+        event->acceptProposedAction();
+        return;
+    }
+    if (mime->hasUrls()) {
+        QStringList paths;
+        for (const QUrl &url : mime->urls())
+            if (url.isLocalFile())
+                paths << quotePathIfNeeded(url.toLocalFile());
+        if (!paths.isEmpty()) {
+            m_session->paste(paths.join(QLatin1Char(' ')));
+            clearSelection();
+            scrollToBottom();
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    event->ignore();
 }
 
 int TerminalView::scrollOffset() const { return int(std::round(m_scrollPixels / m_cellHeight)); }

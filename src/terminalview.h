@@ -92,6 +92,8 @@ protected:
     void wheelEvent(QWheelEvent *event) override;
     void focusInEvent(QFocusEvent *event) override;
     void focusOutEvent(QFocusEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private:
     struct Cell {
@@ -106,6 +108,8 @@ private:
     bool selected(int line, int col) const;
     QColor colorOf(const VTermColor &color, bool foreground) const;
     void clearSelection();
+    bool pasteMimeData(const class QMimeData *mime, bool imagesOnly = false);
+    void pasteLocalPath(const QString &path);
     qreal maxScrollPixels() const;
     void setScrollPixels(qreal pixels);
     void animateScrollTo(qreal targetPixels);

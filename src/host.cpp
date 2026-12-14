@@ -4,11 +4,14 @@
 #include "wire.h"
 
 #include <QCborArray>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QRegularExpression>
 #include <QLocalSocket>
 #include <QProcess>
+#include <QUuid>
 
 namespace {
 
@@ -335,6 +338,89 @@ void Host::peek(const QString &id, int lines, std::function<void(const QStringLi
     });
 }
 
+void Host::pasteImage(const QString &sessionId, const QByteArray &data, const QString &ext) {
+    constexpr qsizetype kImageLimit = 32 * 1024 * 1024;
+    if (data.isEmpty() || data.size() > kImageLimit || !connected())
+        return;
+    QString safeExt = ext.trimmed().toLower();
+    if (safeExt == QLatin1String("jpeg"))
+        safeExt = QStringLiteral("jpg");
+    if (safeExt != QLatin1String("png") && safeExt != QLatin1String("jpg")
+        && safeExt != QLatin1String("webp") && safeExt != QLatin1String("gif"))
+        safeExt = QStringLiteral("png");
+
+    // Local computer: write straight to temp dir and bracketed-paste the path,
+    // so screenshot paste works immediately even with an older running crewd.
+    if (m_local) {
+        const QString tmpDir = QDir::tempPath();
+        const QDateTime cutoff = QDateTime::currentDateTimeUtc().addDays(-1);
+        for (const QFileInfo &info : QDir(tmpDir).entryInfoList({QStringLiteral("crew-paste-*")}, QDir::Files)) {
+            if (info.lastModified().toUTC() < cutoff)
+                QFile::remove(info.absoluteFilePath());
+        }
+        const QString name = QStringLiteral("crew-paste-%1.%2")
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces), safeExt);
+        const QString path = QDir(tmpDir).filePath(name);
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            return;
+        file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        if (file.write(data) != data.size()) {
+            file.close();
+            QFile::remove(path);
+            return;
+        }
+        file.close();
+        if (Session *s = session(sessionId); s && s->running())
+            s->paste(path);
+        return;
+    }
+
+    // Remote computer with crewd pasteImage support: send over the existing CBOR pipe.
+    if (m_supportsPasteImage) {
+        request({{"t", "pasteImage"}, {"id", sessionId}, {"data", data}, {"ext", safeExt}},
+                [](const QCborMap &) {});
+        return;
+    }
+
+    // Fallback for remote computers running an older crewd: upload via ssh.
+    if (m_installCommand.isEmpty())
+        return;
+    auto *proc = new QProcess(this);
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    timer->setInterval(30000);
+    connect(timer, &QTimer::timeout, proc, [proc] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+    });
+    const QString script = QStringLiteral(
+        "sh -c 'd=\"${TMPDIR:-/tmp}\"; d=\"${d%/}\"; "
+        "f=$(mktemp \"$d/crew-paste-XXXXXX\") || exit 1; "
+        "dst=\"$f.%1\"; mv \"$f\" \"$dst\" && chmod 600 \"$dst\" && cat > \"$dst\" && printf \"%s\" \"$dst\"'")
+        .arg(safeExt);
+    QStringList args = m_installCommand.mid(1);
+    args << script;
+    connect(proc, &QProcess::started, proc, [proc, data] {
+        proc->write(data);
+        proc->closeWriteChannel();
+    });
+    connect(proc, &QProcess::finished, this, [this, proc, sessionId](int code, QProcess::ExitStatus status) {
+        const QString remotePath = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+        proc->deleteLater();
+        if (status == QProcess::NormalExit && code == 0 && !remotePath.isEmpty()) {
+            if (Session *s = session(sessionId); s && s->running())
+                s->paste(remotePath);
+        }
+    });
+    connect(proc, &QProcess::errorOccurred, this, [proc](QProcess::ProcessError) {
+        if (proc->state() == QProcess::NotRunning)
+            proc->deleteLater();
+    });
+    timer->start();
+    proc->start(m_installCommand.first(), args);
+}
+
 void Host::request(QCborMap message, const std::function<void(const QCborMap &)> &reply) {
     if (!m_channel || !connected()) {
         reply({{"lost", true}});
@@ -396,6 +482,7 @@ void Host::received(const QCborMap &message) {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
         m_supportsPeek = message.value("peek").toBool();
+        m_supportsPasteImage = message.value("pasteImage").toBool();
         const QString crewdId = message.value("id").toString();
         m_retryDelay = 500;
         m_missing = false;

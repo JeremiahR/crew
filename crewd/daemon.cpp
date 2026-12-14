@@ -30,6 +30,73 @@ constexpr size_t backlogLimit = 1024 * 1024;
 // by one; past this it gets the whole screen again instead.
 constexpr size_t linesLimit = 1000;
 
+// Largest screenshot accepted over pasteImage (32 MiB).
+constexpr size_t imagePasteLimit = 32 * 1024 * 1024;
+
+std::string sanitizeImageExt(const std::string &raw) {
+    const std::string ext = lowercase(trimmed(raw));
+    if (ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif")
+        return ext == "jpeg" ? std::string("jpg") : ext;
+    return "png";
+}
+
+std::string savePastedImage(const std::string &data, const std::string &ext, std::string *error) {
+    if (data.empty() || data.size() > imagePasteLimit) {
+        if (error)
+            *error = "image size out of range";
+        return {};
+    }
+    std::string tmpDir = env("TMPDIR");
+    while (tmpDir.size() > 1 && tmpDir.back() == '/')
+        tmpDir.pop_back();
+    if (tmpDir.empty() || !isDirectory(tmpDir))
+        tmpDir = "/tmp";
+
+    // Best-effort cleanup of our own pasted images older than 24 hours.
+    const int64_t cutoff = nowMs() - int64_t(24) * 60 * 60 * 1000;
+    for (const std::string &name : listDirectory(tmpDir)) {
+        if (!startsWith(name, "crew-paste-"))
+            continue;
+        const std::string candidate = tmpDir + "/" + name;
+        const int64_t mtime = modifiedMs(candidate);
+        if (mtime > 0 && mtime < cutoff)
+            ::unlink(candidate.c_str());
+    }
+
+    const std::string safeExt = sanitizeImageExt(ext);
+    const std::string path = tmpDir + "/crew-paste-" + newUuid() + "." + safeExt;
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) {
+        if (error)
+            *error = std::strerror(errno);
+        return {};
+    }
+    const char *p = data.data();
+    size_t remaining = data.size();
+    while (remaining > 0) {
+        const ssize_t n = ::write(fd, p, remaining);
+        if (n > 0) {
+            p += n;
+            remaining -= size_t(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (error)
+            *error = std::strerror(errno);
+        ::close(fd);
+        ::unlink(path.c_str());
+        return {};
+    }
+    if (::close(fd) != 0) {
+        if (error)
+            *error = std::strerror(errno);
+        ::unlink(path.c_str());
+        return {};
+    }
+    return path;
+}
+
 // The most often updates go out while a terminal keeps changing: a frame.
 constexpr long long frameMs = 16;
 
@@ -365,6 +432,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"version", version},
                                  {"id", m_id},
                                  {"peek", true},
+                                 {"pasteImage", true},
                                  {"config", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
@@ -471,6 +539,19 @@ void Daemon::handle(Client *client, const Value &message) {
         }
     } else if (type == "input") {
         input(terminal, message);
+    } else if (type == "pasteImage") {
+        if (!terminal->running()) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "not running"}}));
+            return;
+        }
+        std::string err;
+        const std::string path = savePastedImage(message["data"].toString(), message["ext"].toString(), &err);
+        if (path.empty()) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", err}}));
+            return;
+        }
+        terminal->paste(path);
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"path", path}}));
     }
 }
 
