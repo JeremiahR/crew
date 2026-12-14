@@ -660,7 +660,11 @@ final class VoiceSessionTests: XCTestCase {
         clock.advance(0.6)
         session.tick()
         let sent = socket.sent("clientContent")
-        XCTAssertEqual(sent, [GeminiLive.text("[crew] auneme needs you: Allow Bash(rm -rf build)?\n[crew] crew is done")])
+        XCTAssertEqual(sent, [GeminiLive.text("""
+            [crew] auneme needs you: Allow Bash(rm -rf build)?
+            [crew] crew is done
+            [crew] Pending request for auneme: {"id":"pending-o/2"}
+            """)])
         XCTAssertEqual(session.state, .thinking)
         XCTAssertEqual(session.pendingAnnouncements, 0)
         // No reply ever comes: stop showing thinking.
