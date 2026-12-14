@@ -4,15 +4,17 @@
 #include <QElapsedTimer>
 #include <QFont>
 #include <QPointer>
-#include <QQuickPaintedItem>
+#include <QQuickItem>
 #include <QTimer>
 #include <QVariantList>
 
 #include "session.h"
 
+class QPainter;
+
 // Paints one session's screen and hands it the keyboard and mouse. Which
 // session it shows changes; the sessions themselves keep running.
-class TerminalView : public QQuickPaintedItem {
+class TerminalView : public QQuickItem {
     Q_OBJECT
     Q_PROPERTY(QObject *session READ session WRITE setSession NOTIFY sessionChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontChanged)
@@ -68,7 +70,19 @@ public:
     Q_INVOKABLE void scrollToBottom();
     Q_INVOKABLE QString selectedText() const;
 
-    void paint(QPainter *painter) override;
+    // Base multiplier for touchpad pixelDelta on each platform. On Linux/Wayland
+    // (Omarchy Hyprland sets input.touchpad.scroll_factor = 0.4 globally), 2.5x
+    // restores natural 1:1 touchpad responsiveness without needing compositor rules.
+    static constexpr qreal touchpadScrollMultiplier() {
+#ifdef Q_OS_MACOS
+        return 1.0;
+#else
+        return 2.5;
+#endif
+    }
+
+    // Offscreen / direct QPainter rendering (used by unit tests and row rasterization).
+    void paint(QPainter *painter);
 
 signals:
     void sessionChanged();
@@ -81,6 +95,7 @@ signals:
     void gridChanged();
 
 protected:
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
     void keyPressEvent(QKeyEvent *event) override;
     void inputMethodEvent(QInputMethodEvent *event) override;
@@ -103,6 +118,8 @@ private:
 
     void measure();
     void relayout();
+    void paintRow(QPainter *painter, int line, qreal y, int cols, bool checkSel) const;
+    void selectionSpan(int line, int cols, int *startCol, int *endCol) const;
     Cell cellAt(QPointF point) const;
     bool forwardsMouse(Qt::KeyboardModifiers modifiers) const;
     bool selected(int line, int col) const;
@@ -113,6 +130,8 @@ private:
     qreal maxScrollPixels() const;
     void setScrollPixels(qreal pixels);
     void animateScrollTo(qreal targetPixels);
+    void startKineticInertia(qreal velocityPxPerMs, bool forTui, QPointF tuiPos);
+    void forwardWheelLines(qreal deltaPx, QPointF pos, Qt::KeyboardModifiers mods);
     void stepSmoothScroll();
     void stopSmoothScroll();
 
@@ -123,6 +142,7 @@ private:
     QColor m_foreground = QColor("#ececee"), m_background = QColor("#0e0e10");
     QColor m_cursorColor = QColor("#FFD60A"), m_selectionColor = QColor("#3a3a40");
     QVector<QColor> m_palette;
+    quint64 m_renderStyleVersion = 1;
 
     // Distance scrolled up from the live bottom, in fractional pixels (0 = at bottom).
     qreal m_scrollPixels = 0.0;
@@ -131,11 +151,24 @@ private:
     // Wayland touchpad or high-res wheel deltas are never discarded.
     qreal m_wheelRemainder = 0.0;
 
-    // Short exponential ease-out for discrete notched mouse wheel clicks.
+    // Short exponential ease-out for discrete notched mouse wheel clicks, plus
+    // synthetic kinetic inertia on Linux/Wayland touchpad lift (Qt::ScrollEnd).
     QTimer m_smoothTimer;
     QElapsedTimer m_smoothClock;
     qreal m_targetScrollPixels = 0.0;
     bool m_smoothActive = false;
+
+    // Touchpad gesture velocity tracking (px/ms, signed) for velocity acceleration
+    // and kinetic fling deceleration on platforms without OS-level momentum.
+    QElapsedTimer m_lastWheelClock;
+    qreal m_gestureVelocity = 0.0;
+    qreal m_lastVisualVelocity = 0.0;
+    bool m_gestureActive = false;
+    bool m_sawOsMomentum = false;
+    bool m_inertiaActive = false;
+    qreal m_inertiaVelocity = 0.0;
+    bool m_inertiaForTui = false;
+    QPointF m_inertiaTuiPos;
 
     bool m_selecting = false, m_hasSelection = false;
     Cell m_anchor, m_head;

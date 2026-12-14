@@ -97,8 +97,8 @@ std::string savePastedImage(const std::string &data, const std::string &ext, std
     return path;
 }
 
-// The most often updates go out while a terminal keeps changing: a frame.
-constexpr long long frameMs = 16;
+// The most often updates go out while a terminal keeps changing (~120 Hz).
+constexpr long long frameMs = 8;
 
 #ifdef MSG_NOSIGNAL
 constexpr int sendFlags = MSG_NOSIGNAL;

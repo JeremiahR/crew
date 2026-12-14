@@ -17,10 +17,19 @@
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QPainter>
+#include <QQuickWindow>
+#include <QSGNode>
+#include <QSGSimpleRectNode>
+#include <QSGSimpleTextureNode>
+#include <QSGTexture>
 #include <QUrl>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <cmath>
+#include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -130,14 +139,148 @@ QStringList localImageFiles(const QMimeData *mime) {
     return paths;
 }
 
+struct RowKey {
+    quint64 h1 = 0;
+    quint64 h2 = 0;
+    bool operator==(const RowKey &o) const { return h1 == o.h1 && h2 == o.h2; }
+};
+
+struct RowKeyHash {
+    size_t operator()(const RowKey &k) const noexcept {
+        return size_t(k.h1 ^ (k.h2 * 0x9e3779b97f4a7c15ULL));
+    }
+};
+
+inline void mixHash(quint64 &h1, quint64 &h2, quint64 v) {
+    h1 ^= v;
+    h1 *= 1099511628211ULL;
+    h2 ^= v + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
+}
+
+struct CursorKey {
+    quint64 styleKey = 0;
+    uint32_t glyph = 0;
+    QRgb cursorRgba = 0;
+    QRgb bgRgba = 0;
+    bool focused = false;
+    bool operator==(const CursorKey &o) const {
+        return styleKey == o.styleKey && glyph == o.glyph && cursorRgba == o.cursorRgba
+            && bgRgba == o.bgRgba && focused == o.focused;
+    }
+};
+
+// GPU Scene Graph node for TerminalView: a solid background rect, a pool of
+// per-row QSGSimpleTextureNodes backed by an LRU texture cache (so scrolling
+// only moves quads on the GPU and rasterizes newly revealed rows), and a tiny
+// 1-cell cursor overlay node so cursor motion never dirties row textures.
+class TerminalSceneNode : public QSGNode {
+public:
+    static constexpr int maxCachedRows = 256;
+
+    struct CachedRow {
+        std::unique_ptr<QSGTexture> texture;
+        quint64 lastUsedFrame = 0;
+    };
+
+    TerminalSceneNode() {
+        background = new QSGSimpleRectNode();
+        appendChildNode(background);
+
+        rowsParent = new QSGNode();
+        appendChildNode(rowsParent);
+    }
+
+    ~TerminalSceneNode() override {
+        // Ensure child texture nodes are destroyed before the textures they
+        // reference in rowCache / cursorTexture.
+        removeAllChildNodes();
+        delete background;
+        delete rowsParent;
+        delete cursorNode;
+    }
+
+    void clearRowCache() {
+        // Detach active row nodes before destroying cached textures.
+        for (QSGSimpleTextureNode *node : rowNodes) {
+            rowsParent->removeChildNode(node);
+            delete node;
+        }
+        rowNodes.clear();
+        rowCache.clear();
+        clearCursor();
+    }
+
+    void clearCursor() {
+        if (cursorNode) {
+            if (cursorAttached) {
+                removeChildNode(cursorNode);
+                cursorAttached = false;
+            }
+            delete cursorNode;
+            cursorNode = nullptr;
+        }
+        cursorTexture.reset();
+        hasCursorKey = false;
+    }
+
+    void hideCursor() {
+        if (cursorNode && cursorAttached) {
+            removeChildNode(cursorNode);
+            cursorAttached = false;
+        }
+    }
+
+    void trimRowNodes(size_t usedCount) {
+        while (rowNodes.size() > usedCount) {
+            QSGSimpleTextureNode *node = rowNodes.back();
+            rowNodes.pop_back();
+            rowsParent->removeChildNode(node);
+            delete node;
+        }
+    }
+
+    void evictIfNeeded(quint64 currentFrame) {
+        if (int(rowCache.size()) <= maxCachedRows)
+            return;
+        std::vector<std::pair<quint64, RowKey>> candidates;
+        candidates.reserve(rowCache.size());
+        for (const auto &entry : rowCache) {
+            if (entry.second.lastUsedFrame != currentFrame)
+                candidates.emplace_back(entry.second.lastUsedFrame, entry.first);
+        }
+        if (candidates.empty())
+            return;
+        const size_t targetEvict = rowCache.size() - size_t(maxCachedRows);
+        const size_t count = qMin(targetEvict, candidates.size());
+        std::nth_element(candidates.begin(), candidates.begin() + ptrdiff_t(count), candidates.end(),
+                         [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (size_t i = 0; i < count; ++i)
+            rowCache.erase(candidates[i].second);
+    }
+
+    QSGSimpleRectNode *background = nullptr;
+    QSGNode *rowsParent = nullptr;
+    std::vector<QSGSimpleTextureNode *> rowNodes;
+    std::unordered_map<RowKey, CachedRow, RowKeyHash> rowCache;
+    quint64 cachedStyleKey = 0;
+    quint64 frameCounter = 0;
+
+    QSGSimpleTextureNode *cursorNode = nullptr;
+    std::unique_ptr<QSGTexture> cursorTexture;
+    CursorKey cursorKey;
+    bool hasCursorKey = false;
+    bool cursorAttached = false;
+};
+
 } // namespace
 
-TerminalView::TerminalView(QQuickItem *parent) : QQuickPaintedItem(parent) {
+TerminalView::TerminalView(QQuickItem *parent) : QQuickItem(parent) {
+    setFlag(ItemHasContents, true);
     setFlag(ItemAcceptsInputMethod, true);
     setFlag(ItemAcceptsDrops, true);
     setFlag(ItemIsFocusScope, false);
+    setClip(true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton | Qt::RightButton);
-    setOpaquePainting(true);
     setActiveFocusOnTab(false);
     // The system's fixed-width font until the theme names one: monospace's
     // on Linux, Menlo or SF Mono on macOS, which knows no "monospace".
@@ -147,7 +290,7 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickPaintedItem(parent) {
     m_font.setPixelSize(14);
     measure();
 
-    m_smoothTimer.setInterval(8); // ~120 Hz for silky easing on notched mice.
+    m_smoothTimer.setInterval(8); // ~120 Hz for silky easing and kinetic inertia.
     connect(&m_smoothTimer, &QTimer::timeout, this, &TerminalView::stepSmoothScroll);
 }
 
@@ -163,6 +306,10 @@ void TerminalView::setSession(QObject *object) {
     stopSmoothScroll();
     m_scrollPixels = 0.0;
     m_wheelRemainder = 0.0;
+    m_gestureActive = false;
+    m_gestureVelocity = 0.0;
+    m_lastVisualVelocity = 0.0;
+    m_lastWheelClock.invalidate();
     m_hasSelection = m_selecting = false;
     if (m_session) {
         m_session->setVisible(true);
@@ -174,7 +321,7 @@ void TerminalView::setSession(QObject *object) {
             if (delta == 0) {
                 stopSmoothScroll();
                 setScrollPixels(0.0);
-            } else if (m_scrollPixels > 0.0 || m_smoothActive) {
+            } else if (m_scrollPixels > 0.0 || m_smoothActive || (m_inertiaActive && !m_inertiaForTui)) {
                 const qreal shift = delta * m_cellHeight;
                 if (m_smoothActive)
                     m_targetScrollPixels = qBound(0.0, m_targetScrollPixels + shift, maxScrollPixels());
@@ -197,6 +344,7 @@ void TerminalView::setFontFamily(const QString &family) {
     const qreal oldCellHeight = m_cellHeight;
     m_font.setFamily(family);
     measure();
+    ++m_renderStyleVersion;
     if (oldCellHeight > 0.0 && m_scrollPixels > 0.0)
         m_scrollPixels = qBound(0.0, (m_scrollPixels / oldCellHeight) * m_cellHeight, maxScrollPixels());
     relayout();
@@ -212,6 +360,7 @@ void TerminalView::setFontSize(int size) {
     const qreal oldCellHeight = m_cellHeight;
     m_font.setPixelSize(size);
     measure();
+    ++m_renderStyleVersion;
     if (oldCellHeight > 0.0 && m_scrollPixels > 0.0)
         m_scrollPixels = qBound(0.0, (m_scrollPixels / oldCellHeight) * m_cellHeight, maxScrollPixels());
     relayout();
@@ -230,25 +379,28 @@ void TerminalView::setScrollSpeed(qreal speed) {
 
 void TerminalView::setForeground(const QColor &color) {
     m_foreground = color;
+    ++m_renderStyleVersion;
     emit colorsChanged();
     update();
 }
 
 void TerminalView::setBackground(const QColor &color) {
     m_background = color;
-    setFillColor(color);
+    ++m_renderStyleVersion;
     emit colorsChanged();
     update();
 }
 
 void TerminalView::setCursorColor(const QColor &color) {
     m_cursorColor = color;
+    ++m_renderStyleVersion;
     emit colorsChanged();
     update();
 }
 
 void TerminalView::setSelectionColor(const QColor &color) {
     m_selectionColor = color;
+    ++m_renderStyleVersion;
     emit colorsChanged();
     update();
 }
@@ -264,6 +416,7 @@ void TerminalView::setAnsiColors(const QVariantList &colors) {
     m_palette.clear();
     for (const QVariant &value : colors)
         m_palette << value.value<QColor>();
+    ++m_renderStyleVersion;
     emit colorsChanged();
     update();
 }
@@ -300,7 +453,7 @@ void TerminalView::relayout() {
 }
 
 void TerminalView::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
-    QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
+    QQuickItem::geometryChange(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size())
         relayout();
 }
@@ -332,6 +485,150 @@ bool TerminalView::selected(int line, int col) const {
     return true;
 }
 
+void TerminalView::selectionSpan(int line, int cols, int *startCol, int *endCol) const {
+    *startCol = -1;
+    *endCol = -1;
+    if (!m_selecting && !m_hasSelection)
+        return;
+    Cell from = m_anchor, to = m_head;
+    if (to.line < from.line || (to.line == from.line && to.col < from.col))
+        std::swap(from, to);
+    if (line < from.line || line > to.line)
+        return;
+    *startCol = line == from.line ? qBound(0, from.col, cols - 1) : 0;
+    *endCol = line == to.line ? qBound(0, to.col, cols - 1) : cols - 1;
+}
+
+void TerminalView::paintRow(QPainter *painter, int line, qreal y, int cols, bool checkSel) const {
+    static const VTermScreenCell blank = wire::blankCell();
+
+    const QVector<VTermScreenCell> *cells = m_session->rowCells(line);
+    const int rowSize = cells ? int(cells->size()) : 0;
+    const VTermScreenCell *rowData = cells ? cells->constData() : nullptr;
+
+    // Coalesce contiguous background runs so colored blocks paint in a few
+    // fillRect calls instead of one per cell.
+    int bgStart = -1;
+    QColor bgColor;
+    auto flushBg = [&](int endCol) {
+        if (bgStart >= 0) {
+            painter->fillRect(QRectF(bgStart * m_cellWidth, y, (endCol - bgStart) * m_cellWidth, m_cellHeight),
+                              bgColor);
+            bgStart = -1;
+        }
+    };
+
+    for (int col = 0; col < cols; ++col) {
+        const VTermScreenCell &cell = col < rowSize ? rowData[col] : blank;
+        if (continuation(cell))
+            continue;
+        const int span = qMax(1, int(cell.width));
+        QColor background = cell.attrs.reverse ? colorOf(cell.fg, true) : colorOf(cell.bg, false);
+        if (checkSel && selected(line, col))
+            background = m_selectionColor;
+        if (background == m_background) {
+            flushBg(col);
+            continue;
+        }
+        if (bgStart < 0) {
+            bgStart = col;
+            bgColor = background;
+        } else if (background != bgColor) {
+            flushBg(col);
+            bgStart = col;
+            bgColor = background;
+        }
+        if (span > 1) {
+            // Wide cell spans `span` columns; advance flush boundary past it.
+            col += span - 1;
+        }
+    }
+    flushBg(cols);
+
+    // Text in runs of plain ASCII characters sharing a style.
+    QString run;
+    int runStart = 0;
+    QColor runColor;
+    const QFont *runFont = &m_font;
+    int runUnderline = 0;
+    bool runStrike = false;
+    auto flush = [&] {
+        if (run.isEmpty())
+            return;
+        painter->setFont(*runFont);
+        painter->setPen(runColor);
+        const qreal x = runStart * m_cellWidth;
+        painter->drawText(QPointF(x, y + m_ascent), run);
+        const qreal w = run.size() * m_cellWidth;
+        if (runUnderline)
+            painter->fillRect(QRectF(x, y + m_ascent + 2, w, 1), runColor);
+        if (runStrike)
+            painter->fillRect(QRectF(x, y + m_cellHeight / 2, w, 1), runColor);
+        run.clear();
+    };
+
+    for (int col = 0; col < cols; ++col) {
+        const VTermScreenCell &cell = col < rowSize ? rowData[col] : blank;
+        if (continuation(cell) || cell.attrs.conceal) {
+            flush();
+            continue;
+        }
+        const uint32_t c = cell.chars[0];
+        if (c == 0) {
+            flush();
+            continue;
+        }
+        if (c == ' ' && !cell.attrs.underline && !cell.attrs.strike) {
+            if (!run.isEmpty() && !runUnderline && !runStrike)
+                run += QLatin1Char(' ');
+            else
+                flush();
+            continue;
+        }
+        const QColor color = cell.attrs.reverse ? colorOf(cell.bg, false) : colorOf(cell.fg, true);
+        const QFont *font = cell.attrs.bold && cell.attrs.italic ? &m_fontBoldItalic
+                          : cell.attrs.bold                     ? &m_fontBold
+                          : cell.attrs.italic                   ? &m_fontItalic
+                                                                : &m_font;
+        const bool simple = c >= 0x20 && c < 0x7f && cell.chars[1] == 0 && cell.width <= 1;
+        if (simple && (run.isEmpty() || (color == runColor && font == runFont
+                                         && int(cell.attrs.underline) == runUnderline
+                                         && bool(cell.attrs.strike) == runStrike))) {
+            if (run.isEmpty()) {
+                runStart = col;
+                runColor = color;
+                runFont = font;
+                runUnderline = cell.attrs.underline;
+                runStrike = cell.attrs.strike;
+            }
+            run += QChar(char16_t(c));
+            continue;
+        }
+        flush();
+        if (simple) {
+            runStart = col;
+            runColor = color;
+            runFont = font;
+            runUnderline = cell.attrs.underline;
+            runStrike = cell.attrs.strike;
+            run += QChar(char16_t(c));
+            continue;
+        }
+        // Non-ASCII (box drawing, symbols, emoji, combining marks) is
+        // placed in its own cell so fallback font advances stay aligned.
+        QString text;
+        for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i]; ++i)
+            text += QString::fromUcs4(reinterpret_cast<const char32_t *>(&cell.chars[i]), 1);
+        painter->setFont(*font);
+        painter->setPen(color);
+        painter->drawText(QPointF(col * m_cellWidth, y + m_ascent), text);
+        if (cell.attrs.underline)
+            painter->fillRect(QRectF(col * m_cellWidth, y + m_ascent + 2, qMax(1, int(cell.width)) * m_cellWidth, 1),
+                              color);
+    }
+    flush();
+}
+
 void TerminalView::paint(QPainter *painter) {
     const QRectF bounds(0, 0, width(), height());
     painter->fillRect(bounds, m_background);
@@ -353,8 +650,6 @@ void TerminalView::paint(QPainter *painter) {
     const int firstRow = subPixel > 0.0 ? -1 : 0;
     const int lastRow = m_rows;
 
-    static const VTermScreenCell blank = wire::blankCell();
-
     for (int row = firstRow; row <= lastRow; ++row) {
         const int line = top + row;
         if (line < 0)
@@ -364,132 +659,7 @@ void TerminalView::paint(QPainter *painter) {
         const qreal y = row * m_cellHeight + subPixel;
         if (y >= height() || y + m_cellHeight <= 0)
             continue;
-
-        const QVector<VTermScreenCell> *cells = m_session->rowCells(line);
-        const int rowSize = cells ? int(cells->size()) : 0;
-        const VTermScreenCell *rowData = cells ? cells->constData() : nullptr;
-
-        // Coalesce contiguous background runs so colored blocks paint in a few
-        // fillRect calls instead of one per cell.
-        int bgStart = -1;
-        QColor bgColor;
-        auto flushBg = [&](int endCol) {
-            if (bgStart >= 0) {
-                painter->fillRect(QRectF(bgStart * m_cellWidth, y, (endCol - bgStart) * m_cellWidth, m_cellHeight),
-                                  bgColor);
-                bgStart = -1;
-            }
-        };
-
-        for (int col = 0; col < cols; ++col) {
-            const VTermScreenCell &cell = col < rowSize ? rowData[col] : blank;
-            if (continuation(cell))
-                continue;
-            const int span = qMax(1, int(cell.width));
-            QColor background = cell.attrs.reverse ? colorOf(cell.fg, true) : colorOf(cell.bg, false);
-            if (checkSel && selected(line, col))
-                background = m_selectionColor;
-            if (background == m_background) {
-                flushBg(col);
-                continue;
-            }
-            if (bgStart < 0) {
-                bgStart = col;
-                bgColor = background;
-            } else if (background != bgColor) {
-                flushBg(col);
-                bgStart = col;
-                bgColor = background;
-            }
-            if (span > 1) {
-                // Wide cell spans `span` columns; advance flush boundary past it.
-                col += span - 1;
-            }
-        }
-        flushBg(cols);
-
-        // Text in runs of plain ASCII characters sharing a style.
-        QString run;
-        int runStart = 0;
-        QColor runColor;
-        const QFont *runFont = &m_font;
-        int runUnderline = 0;
-        bool runStrike = false;
-        auto flush = [&] {
-            if (run.isEmpty())
-                return;
-            painter->setFont(*runFont);
-            painter->setPen(runColor);
-            const qreal x = runStart * m_cellWidth;
-            painter->drawText(QPointF(x, y + m_ascent), run);
-            const qreal w = run.size() * m_cellWidth;
-            if (runUnderline)
-                painter->fillRect(QRectF(x, y + m_ascent + 2, w, 1), runColor);
-            if (runStrike)
-                painter->fillRect(QRectF(x, y + m_cellHeight / 2, w, 1), runColor);
-            run.clear();
-        };
-
-        for (int col = 0; col < cols; ++col) {
-            const VTermScreenCell &cell = col < rowSize ? rowData[col] : blank;
-            if (continuation(cell) || cell.attrs.conceal) {
-                flush();
-                continue;
-            }
-            const uint32_t c = cell.chars[0];
-            if (c == 0) {
-                flush();
-                continue;
-            }
-            if (c == ' ' && !cell.attrs.underline && !cell.attrs.strike) {
-                if (!run.isEmpty() && !runUnderline && !runStrike)
-                    run += QLatin1Char(' ');
-                else
-                    flush();
-                continue;
-            }
-            const QColor color = cell.attrs.reverse ? colorOf(cell.bg, false) : colorOf(cell.fg, true);
-            const QFont *font = cell.attrs.bold && cell.attrs.italic ? &m_fontBoldItalic
-                              : cell.attrs.bold                     ? &m_fontBold
-                              : cell.attrs.italic                   ? &m_fontItalic
-                                                                    : &m_font;
-            const bool simple = c >= 0x20 && c < 0x7f && cell.chars[1] == 0 && cell.width <= 1;
-            if (simple && (run.isEmpty() || (color == runColor && font == runFont
-                                             && int(cell.attrs.underline) == runUnderline
-                                             && bool(cell.attrs.strike) == runStrike))) {
-                if (run.isEmpty()) {
-                    runStart = col;
-                    runColor = color;
-                    runFont = font;
-                    runUnderline = cell.attrs.underline;
-                    runStrike = cell.attrs.strike;
-                }
-                run += QChar(char16_t(c));
-                continue;
-            }
-            flush();
-            if (simple) {
-                runStart = col;
-                runColor = color;
-                runFont = font;
-                runUnderline = cell.attrs.underline;
-                runStrike = cell.attrs.strike;
-                run += QChar(char16_t(c));
-                continue;
-            }
-            // Non-ASCII (box drawing, symbols, emoji, combining marks) is
-            // placed in its own cell so fallback font advances stay aligned.
-            QString text;
-            for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i]; ++i)
-                text += QString::fromUcs4(reinterpret_cast<const char32_t *>(&cell.chars[i]), 1);
-            painter->setFont(*font);
-            painter->setPen(color);
-            painter->drawText(QPointF(col * m_cellWidth, y + m_ascent), text);
-            if (cell.attrs.underline)
-                painter->fillRect(QRectF(col * m_cellWidth, y + m_ascent + 2, qMax(1, int(cell.width)) * m_cellWidth, 1),
-                                  color);
-        }
-        flush();
+        paintRow(painter, line, y, cols, checkSel);
     }
 
     // The cursor, where the agent left it, unless it hid it.
@@ -511,6 +681,237 @@ void TerminalView::paint(QPainter *painter) {
             painter->drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5));
         }
     }
+}
+
+QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
+    auto *root = static_cast<TerminalSceneNode *>(oldNode);
+    QQuickWindow *win = window();
+    if (!win || width() <= 0.0 || height() <= 0.0)
+        return root;
+
+    if (!root)
+        root = new TerminalSceneNode();
+
+    root->background->setRect(QRectF(0.0, 0.0, width(), height()));
+    root->background->setColor(m_background);
+
+    if (!m_session) {
+        root->trimRowNodes(0);
+        root->hideCursor();
+        return root;
+    }
+
+    const qreal dpr = qMax<qreal>(1.0, win->effectiveDevicePixelRatio());
+    const qreal logicalRowW = qMax<qreal>(1.0, std::ceil(width()));
+    const int texW = qMax(1, int(std::ceil(logicalRowW * dpr)));
+    const int texH = qMax(1, int(std::round(m_cellHeight * dpr)));
+
+    quint64 styleH1 = 14695981039346656037ULL;
+    quint64 styleH2 = 0x243f6a8885a308d3ULL;
+    mixHash(styleH1, styleH2, m_renderStyleVersion);
+    mixHash(styleH1, styleH2, quint64(texW));
+    mixHash(styleH1, styleH2, quint64(texH));
+    mixHash(styleH1, styleH2, quint64(std::round(dpr * 1000.0)));
+    const quint64 styleKey = styleH1 ^ (styleH2 >> 1);
+    if (root->cachedStyleKey != styleKey) {
+        root->clearRowCache();
+        root->cachedStyleKey = styleKey;
+    }
+
+    const quint64 frame = ++root->frameCounter;
+
+    const int scrollback = m_session->scrollbackLines();
+    const int wholeLines = int(std::floor(m_scrollPixels / m_cellHeight));
+    const qreal subPixel = m_scrollPixels - wholeLines * m_cellHeight;
+    const int top = scrollback - wholeLines;
+    const int lastLine = scrollback + m_session->rows();
+    const int cols = qMin(m_cols, m_session->cols());
+    const bool checkSel = m_selecting || m_hasSelection;
+    const QSGTexture::Filtering filtering = subPixel > 0.01 ? QSGTexture::Linear : QSGTexture::Nearest;
+
+    const int firstRow = subPixel > 0.0 ? -1 : 0;
+    const int lastRow = m_rows;
+
+    auto packColor = [&](const VTermColor &c) -> quint32 {
+        if (VTERM_COLOR_IS_RGB(&c))
+            return 0x10000000u | (quint32(c.rgb.red) << 16) | (quint32(c.rgb.green) << 8) | quint32(c.rgb.blue);
+        if (VTERM_COLOR_IS_INDEXED(&c)) {
+            if (c.indexed.idx < m_palette.size())
+                return 0x20000000u | quint32(c.indexed.idx);
+            const QColor rgb = m_session->toRgb(c);
+            return 0x30000000u | (rgb.rgb() & 0x00ffffffu);
+        }
+        return quint32(c.type) << 24;
+    };
+
+    size_t usedNodes = 0;
+
+    for (int row = firstRow; row <= lastRow; ++row) {
+        const int line = top + row;
+        if (line < 0)
+            continue;
+        if (line >= lastLine)
+            break;
+        const qreal y = row * m_cellHeight + subPixel;
+        if (y >= height() || y + m_cellHeight <= 0.0)
+            continue;
+
+        const QVector<VTermScreenCell> *cells = m_session->rowCells(line);
+        const int rowSize = cells ? int(cells->size()) : 0;
+        const VTermScreenCell *rowData = cells ? cells->constData() : nullptr;
+
+        int selStart = -1;
+        int selEnd = -1;
+        if (checkSel)
+            selectionSpan(line, cols, &selStart, &selEnd);
+
+        bool isBlank = (selStart < 0);
+        quint64 h1 = 14695981039346656037ULL;
+        quint64 h2 = 0x243f6a8885a308d3ULL;
+        mixHash(h1, h2, quint64(cols));
+        mixHash(h1, h2, quint64(selStart + 1));
+        mixHash(h1, h2, quint64(selEnd + 1));
+
+        const int limit = qMin(cols, rowSize);
+        for (int col = 0; col < limit; ++col) {
+            const VTermScreenCell &cell = rowData[col];
+            const quint32 attrs = quint32(cell.attrs.bold)
+                | (quint32(cell.attrs.underline) << 1)
+                | (quint32(cell.attrs.italic) << 3)
+                | (quint32(cell.attrs.blink) << 4)
+                | (quint32(cell.attrs.reverse) << 5)
+                | (quint32(cell.attrs.conceal) << 6)
+                | (quint32(cell.attrs.strike) << 7)
+                | (quint32(cell.attrs.font) << 8)
+                | (quint32(cell.width) << 12);
+
+            const bool defaultFg = VTERM_COLOR_IS_DEFAULT_FG(&cell.fg);
+            const bool defaultBg = VTERM_COLOR_IS_DEFAULT_BG(&cell.bg);
+
+            // Fast-skip untouched blank cells while keeping the hash exact.
+            if (cell.chars[0] == 0 && attrs == (1u << 12) && defaultFg && defaultBg)
+                continue;
+
+            if (isBlank) {
+                const bool visibleChar = cell.chars[0] != 0
+                    && !(cell.chars[0] == ' ' && !cell.attrs.underline && !cell.attrs.strike);
+                if (visibleChar || cell.attrs.reverse || !defaultBg)
+                    isBlank = false;
+            }
+
+            mixHash(h1, h2, (quint64(col) << 32) | quint64(attrs));
+            mixHash(h1, h2, (quint64(packColor(cell.fg)) << 32) | quint64(packColor(cell.bg)));
+            for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL; ++i) {
+                const uint32_t ch = cell.chars[i];
+                if (ch == 0)
+                    break;
+                mixHash(h1, h2, (quint64(i + 1) << 32) | quint64(ch));
+            }
+        }
+
+        if (isBlank)
+            continue;
+
+        const RowKey key{h1, h2};
+        auto it = root->rowCache.find(key);
+        if (it == root->rowCache.end()) {
+            QImage img(texW, texH, QImage::Format_ARGB32_Premultiplied);
+            img.setDevicePixelRatio(dpr);
+            img.fill(m_background);
+            QPainter p(&img);
+            paintRow(&p, line, 0.0, cols, checkSel);
+            p.end();
+
+            TerminalSceneNode::CachedRow cached;
+            cached.texture.reset(win->createTextureFromImage(img, QQuickWindow::TextureIsOpaque));
+            cached.lastUsedFrame = frame;
+            if (!cached.texture)
+                continue;
+            it = root->rowCache.emplace(key, std::move(cached)).first;
+        } else {
+            it->second.lastUsedFrame = frame;
+        }
+
+        QSGSimpleTextureNode *node = nullptr;
+        bool isNewNode = false;
+        if (usedNodes < root->rowNodes.size()) {
+            node = root->rowNodes[usedNodes];
+        } else {
+            node = new QSGSimpleTextureNode();
+            node->setOwnsTexture(false);
+            root->rowNodes.push_back(node);
+            isNewNode = true;
+        }
+        ++usedNodes;
+
+        node->setTexture(it->second.texture.get());
+        node->setFiltering(filtering);
+        node->setRect(QRectF(0.0, y, logicalRowW, m_cellHeight));
+        if (isNewNode)
+            root->rowsParent->appendChildNode(node);
+    }
+
+    root->trimRowNodes(usedNodes);
+    root->evictIfNeeded(frame);
+
+    // Lightweight 1-cell cursor overlay node so cursor movement never invalidates
+    // any cached row texture.
+    if (m_scrollPixels < 0.5 && m_session->running() && m_session->cursorVisible()) {
+        const VTermPos pos = m_session->cursor();
+        uint32_t glyph = 0;
+        if (m_focused) {
+            const VTermScreenCell cell = m_session->cell(scrollback + pos.row, pos.col);
+            if (cell.chars[0] > 0x20 && !continuation(cell))
+                glyph = cell.chars[0];
+        }
+        const CursorKey ck{styleKey, glyph, m_cursorColor.rgba(), m_background.rgba(), m_focused};
+        if (!root->hasCursorKey || !(root->cursorKey == ck) || !root->cursorTexture) {
+            const qreal cursorW = qMax<qreal>(1.0, m_cellWidth);
+            const int cw = qMax(1, int(std::ceil(cursorW * dpr)));
+            const int ch = texH;
+            QImage img(cw, ch, QImage::Format_ARGB32_Premultiplied);
+            img.setDevicePixelRatio(dpr);
+            img.fill(Qt::transparent);
+            QPainter p(&img);
+            const QRectF r(0.0, 0.0, cursorW, m_cellHeight);
+            if (m_focused) {
+                p.fillRect(r, m_cursorColor);
+                if (glyph > 0x20) {
+                    p.setFont(m_font);
+                    p.setPen(m_background);
+                    p.drawText(QPointF(0.0, m_ascent),
+                               QString::fromUcs4(reinterpret_cast<const char32_t *>(&glyph), 1));
+                }
+            } else {
+                p.setPen(m_cursorColor);
+                p.setBrush(Qt::NoBrush);
+                p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5));
+            }
+            p.end();
+            const auto opts = m_focused ? QQuickWindow::TextureIsOpaque : QQuickWindow::TextureHasAlphaChannel;
+            root->cursorTexture.reset(win->createTextureFromImage(img, opts));
+            root->cursorKey = ck;
+            root->hasCursorKey = true;
+        }
+        if (root->cursorTexture) {
+            if (!root->cursorNode) {
+                root->cursorNode = new QSGSimpleTextureNode();
+                root->cursorNode->setOwnsTexture(false);
+            }
+            root->cursorNode->setTexture(root->cursorTexture.get());
+            root->cursorNode->setFiltering(QSGTexture::Nearest);
+            root->cursorNode->setRect(QRectF(pos.col * m_cellWidth, pos.row * m_cellHeight + subPixel,
+                                             m_cellWidth, m_cellHeight));
+            if (!root->cursorAttached) {
+                root->appendChildNode(root->cursorNode);
+                root->cursorAttached = true;
+            }
+        }
+    } else {
+        root->hideCursor();
+    }
+
+    return root;
 }
 
 void TerminalView::keyPressEvent(QKeyEvent *event) {
@@ -630,7 +1031,7 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const {
     case Qt::ImFont:
         return m_font;
     default:
-        return QQuickPaintedItem::inputMethodQuery(query);
+        return QQuickItem::inputMethodQuery(query);
     }
 }
 
@@ -653,6 +1054,7 @@ bool TerminalView::forwardsMouse(Qt::KeyboardModifiers modifiers) const {
 
 void TerminalView::mousePressEvent(QMouseEvent *event) {
     forceActiveFocus(Qt::MouseFocusReason);
+    stopSmoothScroll();
     if (!m_session)
         return;
     const Cell cell = cellAt(event->position());
@@ -751,49 +1153,125 @@ void TerminalView::mouseDoubleClickEvent(QMouseEvent *event) {
     update();
 }
 
+void TerminalView::forwardWheelLines(qreal deltaPx, QPointF pos, Qt::KeyboardModifiers mods) {
+    if (!m_session || m_cellHeight <= 0.0)
+        return;
+    const bool forward = forwardsMouse(mods);
+    const bool altArrows = !forward && m_session->altScreen() && m_session->running();
+    if (!forward && !altArrows)
+        return;
+    const qreal deltaLines = deltaPx / m_cellHeight;
+    if ((deltaLines > 0 && m_wheelRemainder < 0) || (deltaLines < 0 && m_wheelRemainder > 0))
+        m_wheelRemainder = 0.0;
+    m_wheelRemainder += deltaLines;
+    const int steps = int(std::trunc(m_wheelRemainder));
+    if (steps == 0)
+        return;
+    m_wheelRemainder -= steps;
+    // Cap per-tick burst so fast flicks stay crisp without flooding remote SSH PTYs.
+    const int clamped = qBound(-12, steps, 12);
+    if (forward) {
+        const Cell cell = cellAt(pos);
+        m_session->mouseMove(cell.line - m_session->scrollbackLines(), cell.col, VTERM_MOD_NONE);
+        for (int i = 0; i < qAbs(clamped); ++i)
+            m_session->mouseButton(clamped > 0 ? 4 : 5, true, VTERM_MOD_NONE);
+    } else {
+        for (int i = 0; i < qAbs(clamped); ++i)
+            m_session->key(clamped > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
+    }
+}
+
 void TerminalView::wheelEvent(QWheelEvent *event) {
     if (!m_session)
         return;
-    if (event->phase() == Qt::ScrollBegin)
+
+    const Qt::ScrollPhase phase = event->phase();
+    const int pixelY = event->pixelDelta().y();
+    const int angleY = event->angleDelta().y();
+    const bool forward = forwardsMouse(event->modifiers());
+    const bool altArrows = !forward && m_session->altScreen() && m_session->running();
+    const bool tuiMode = forward || altArrows;
+
+    if (phase == Qt::ScrollMomentum) {
+        // OS (macOS) is supplying native momentum; disable synthetic inertia.
+        m_sawOsMomentum = true;
+        m_gestureActive = false;
+        stopSmoothScroll();
+    } else if (phase == Qt::ScrollBegin) {
+        stopSmoothScroll();
         m_wheelRemainder = 0.0;
+        m_gestureVelocity = 0.0;
+        m_lastVisualVelocity = 0.0;
+        m_gestureActive = true;
+        m_lastWheelClock.invalidate();
+    } else if (phase == Qt::ScrollEnd) {
+        const bool hadGesture = m_gestureActive;
+        m_gestureActive = false;
+#ifndef Q_OS_MACOS
+        if (hadGesture && !m_sawOsMomentum && m_lastWheelClock.isValid() && m_lastWheelClock.elapsed() < 80
+            && qAbs(m_lastVisualVelocity) > 0.18) {
+            startKineticInertia(m_lastVisualVelocity, tuiMode, event->position());
+        }
+#else
+        Q_UNUSED(hadGesture);
+#endif
+        m_gestureVelocity = 0.0;
+        m_lastVisualVelocity = 0.0;
+        m_lastWheelClock.invalidate();
+        if (pixelY == 0 && angleY == 0) {
+            event->accept();
+            return;
+        }
+    }
 
     // Prefer Wayland / trackpad pixelDelta when present; otherwise convert
     // angleDelta (120 units = 1 standard detent = 3 lines, scaled for high-res
     // wheels so small sub-detent deltas are preserved rather than truncated).
-    const int pixelY = event->pixelDelta().y();
-    const int angleY = event->angleDelta().y();
     qreal deltaPx = 0.0;
     bool discreteNotch = false;
     if (pixelY != 0) {
-        deltaPx = qreal(pixelY) * m_scrollSpeed;
+        const qreal basePx = qreal(pixelY) * touchpadScrollMultiplier() * m_scrollSpeed;
+        qreal accel = 1.0;
+        if (phase != Qt::ScrollMomentum && phase != Qt::ScrollEnd) {
+            if (m_lastWheelClock.isValid()) {
+                const qint64 elapsedMs = m_lastWheelClock.restart();
+                if (elapsedMs >= 1 && elapsedMs <= 100) {
+                    const qreal instVel = basePx / qreal(elapsedMs);
+                    if (qFuzzyIsNull(m_gestureVelocity)
+                        || (instVel > 0 && m_gestureVelocity < 0)
+                        || (instVel < 0 && m_gestureVelocity > 0))
+                        m_gestureVelocity = instVel;
+                    else
+                        m_gestureVelocity = m_gestureVelocity * 0.6 + instVel * 0.4;
+                    const qreal speed = qAbs(m_gestureVelocity);
+                    if (speed > 0.35)
+                        accel = 1.0 + qMin<qreal>(2.0, (speed - 0.35) * 0.9);
+                    m_lastVisualVelocity = m_gestureVelocity * accel;
+                } else if (elapsedMs > 100) {
+                    m_gestureVelocity = 0.0;
+                    m_lastVisualVelocity = 0.0;
+                }
+            } else {
+                m_lastWheelClock.start();
+                m_gestureActive = true;
+            }
+        }
+        deltaPx = basePx * accel;
     } else if (angleY != 0) {
         deltaPx = (qreal(angleY) / 120.0) * 3.0 * m_cellHeight * m_scrollSpeed;
         discreteNotch = qAbs(angleY) >= 120;
+        m_gestureActive = false;
+        m_gestureVelocity = 0.0;
+        m_lastVisualVelocity = 0.0;
+        m_lastWheelClock.invalidate();
     } else {
         event->accept();
         return;
     }
 
-    const bool forward = forwardsMouse(event->modifiers());
-    const bool altArrows = !forward && m_session->altScreen() && m_session->running();
-    if (forward || altArrows) {
-        const qreal deltaLines = deltaPx / m_cellHeight;
-        if ((deltaLines > 0 && m_wheelRemainder < 0) || (deltaLines < 0 && m_wheelRemainder > 0))
-            m_wheelRemainder = 0.0;
-        m_wheelRemainder += deltaLines;
-        const int steps = int(std::trunc(m_wheelRemainder));
-        if (steps != 0) {
-            m_wheelRemainder -= steps;
-            if (forward) {
-                const Cell cell = cellAt(event->position());
-                m_session->mouseMove(cell.line - m_session->scrollbackLines(), cell.col, VTERM_MOD_NONE);
-                for (int i = 0; i < qAbs(steps); ++i)
-                    m_session->mouseButton(steps > 0 ? 4 : 5, true, VTERM_MOD_NONE);
-            } else {
-                for (int i = 0; i < qAbs(steps); ++i)
-                    m_session->key(steps > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
-            }
-        }
+    if (tuiMode) {
+        stopSmoothScroll();
+        forwardWheelLines(deltaPx, event->position(), event->modifiers());
         event->accept();
         return;
     }
@@ -809,13 +1287,13 @@ void TerminalView::wheelEvent(QWheelEvent *event) {
 }
 
 void TerminalView::focusInEvent(QFocusEvent *event) {
-    QQuickPaintedItem::focusInEvent(event);
+    QQuickItem::focusInEvent(event);
     m_focused = true;
     update();
 }
 
 void TerminalView::focusOutEvent(QFocusEvent *event) {
-    QQuickPaintedItem::focusOutEvent(event);
+    QQuickItem::focusOutEvent(event);
     m_focused = false;
     update();
 }
@@ -1025,6 +1503,7 @@ void TerminalView::animateScrollTo(qreal targetPixels) {
         setScrollPixels(clamped);
         return;
     }
+    m_inertiaActive = false;
     m_targetScrollPixels = clamped;
     if (!m_smoothActive) {
         m_smoothActive = true;
@@ -1035,11 +1514,48 @@ void TerminalView::animateScrollTo(qreal targetPixels) {
     }
 }
 
+void TerminalView::startKineticInertia(qreal velocityPxPerMs, bool forTui, QPointF tuiPos) {
+    const qreal capped = qBound<qreal>(-6.0, velocityPxPerMs, 6.0);
+    if (qAbs(capped) < 0.18)
+        return;
+    m_smoothActive = false;
+    m_inertiaActive = true;
+    m_inertiaVelocity = capped;
+    m_inertiaForTui = forTui;
+    m_inertiaTuiPos = tuiPos;
+    m_smoothClock.start();
+    if (!m_smoothTimer.isActive())
+        m_smoothTimer.start();
+}
+
 void TerminalView::stepSmoothScroll() {
+    if (m_inertiaActive) {
+        const qreal dt = qBound<qreal>(4.0, qreal(m_smoothClock.restart()), 32.0);
+        const qreal deltaPx = m_inertiaVelocity * dt;
+        // Exponential friction (~260ms time constant: smooth, natural touchpad glide).
+        m_inertiaVelocity *= std::exp(-dt / 260.0);
+        if (m_inertiaForTui) {
+            if (!m_session || !m_session->running() || (!forwardsMouse(Qt::NoModifier) && !m_session->altScreen())) {
+                stopSmoothScroll();
+                return;
+            }
+            forwardWheelLines(deltaPx, m_inertiaTuiPos, Qt::NoModifier);
+            if (qAbs(m_inertiaVelocity) < 0.04)
+                stopSmoothScroll();
+            return;
+        }
+        const qreal before = m_scrollPixels;
+        setScrollPixels(before + deltaPx);
+        const bool hitEdge = qAbs(m_scrollPixels - before) < 0.005 && qAbs(deltaPx) >= 0.05;
+        if (hitEdge || qAbs(m_inertiaVelocity) < 0.03)
+            stopSmoothScroll();
+        return;
+    }
+
     if (!m_smoothActive)
         return;
     const qreal dt = qBound<qreal>(4.0, qreal(m_smoothClock.restart()), 32.0);
-    // Exponential ease-out (~30ms time constant: fast, crisp, settles in ~90ms).
+    // Exponential ease-out (~28ms time constant: fast, crisp, settles in ~90ms).
     const qreal factor = 1.0 - std::exp(-dt / 28.0);
     const qreal remaining = m_targetScrollPixels - m_scrollPixels;
     if (qAbs(remaining) < 0.5) {
@@ -1053,6 +1569,8 @@ void TerminalView::stepSmoothScroll() {
 
 void TerminalView::stopSmoothScroll() {
     m_smoothActive = false;
+    m_inertiaActive = false;
+    m_inertiaVelocity = 0.0;
     m_smoothTimer.stop();
 }
 

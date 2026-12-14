@@ -3660,9 +3660,11 @@ JSON
             QCoreApplication::sendEvent(&view, &ev);
         };
 
-        // Small Wayland touchpad pixel delta (sub-line) is preserved, never truncated to 0.
+        // Small Wayland touchpad pixel delta (sub-line) is preserved and scaled
+        // by the platform touchpad multiplier (2.5x on Linux/Wayland, 1.0x on macOS).
+        const qreal tpMult = TerminalView::touchpadScrollMultiplier();
         sendWheel(QPoint(0, 6), QPoint(0, 48), Qt::ScrollBegin);
-        QVERIFY2(qAbs(view.scrollPixels() - 6.0) < 0.1, qPrintable(QString::number(view.scrollPixels())));
+        QVERIFY2(qAbs(view.scrollPixels() - 6.0 * tpMult) < 0.1, qPrintable(QString::number(view.scrollPixels())));
         QVERIFY(view.scrollPosition() < 1.0);
 
         // Paint cleanly at a fractional sub-pixel scroll offset.
@@ -3682,9 +3684,40 @@ JSON
         view.setScrollSpeed(rig.backend->scrollSpeed());
         const qreal beforeFast = view.scrollPixels();
         sendWheel(QPoint(0, 10), QPoint(0, 0));
-        QVERIFY(qAbs((view.scrollPixels() - beforeFast) - 20.0) < 0.1);
+        QVERIFY2(qAbs((view.scrollPixels() - beforeFast) - 20.0 * tpMult) < 0.1,
+                 qPrintable(QString::number(view.scrollPixels() - beforeFast)));
+
+        // Fast touchpad gesture triggers velocity acceleration and (on Linux/Wayland)
+        // kinetic inertia glide when fingers lift (Qt::ScrollEnd with zero delta).
+        view.setScrollSpeed(1.0);
+        view.scrollToBottom();
+        sendWheel(QPoint(0, 0), QPoint(0, 0), Qt::ScrollBegin);
+        sendWheel(QPoint(0, 10), QPoint(0, 0), Qt::ScrollUpdate);
+        const qreal firstStep = view.scrollPixels();
+        QVERIFY(qAbs(firstStep - 10.0 * tpMult) < 0.1);
+        QTest::qWait(10);
+        sendWheel(QPoint(0, 10), QPoint(0, 0), Qt::ScrollUpdate);
+        const qreal secondStep = view.scrollPixels() - firstStep;
+        QVERIFY2(secondStep > 10.0 * tpMult * 1.05,
+                 qPrintable(QString("expected accelerated delta > %1, got %2")
+                                .arg(10.0 * tpMult * 1.05)
+                                .arg(secondStep)));
+        const qreal atLift = view.scrollPixels();
+        sendWheel(QPoint(0, 0), QPoint(0, 0), Qt::ScrollEnd);
+#ifndef Q_OS_MACOS
+        // Kinetic inertia glides further after finger lift, and cancels cleanly on ScrollBegin.
+        QTRY_VERIFY_WITH_TIMEOUT(view.scrollPixels() > atLift + 20.0, 500);
+        const qreal midGlide = view.scrollPixels();
+        sendWheel(QPoint(0, 0), QPoint(0, 0), Qt::ScrollBegin);
+        QTest::qWait(30);
+        QVERIFY2(qAbs(view.scrollPixels() - midGlide) < 0.1,
+                 qPrintable(QString("expected glide to stop at %1, got %2").arg(midGlide).arg(view.scrollPixels())));
+#else
+        Q_UNUSED(atLift);
+#endif
 
         // Discrete notched mouse wheel click smoothly eases to +6 lines (3 lines * 2.0x speed).
+        view.setScrollSpeed(2.0);
         view.scrollToBottom();
         sendWheel(QPoint(0, 0), QPoint(0, 120));
         QVERIFY(view.scrollPixels() > 0.0); // immediate frame-1 movement
@@ -3696,6 +3729,19 @@ JSON
         view.scrollToBottom();
         QCOMPARE(view.scrollOffset(), 0);
         QCOMPARE(view.scrollPosition(), 1.0);
+
+        // Scene Graph GPU row-cached renderer handles live scrolling inside a real QQuickWindow.
+        QQuickWindow win;
+        win.resize(600, 200);
+        view.setParentItem(win.contentItem());
+        view.setSize(QSizeF(600, 200));
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        view.scrollByPixels(12.5);
+        QTest::qWait(30);
+        view.scrollByPixels(25.0);
+        QTest::qWait(30);
+        view.setParentItem(nullptr);
     }
 
     void horizontalTabMode() {
