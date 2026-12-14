@@ -2713,6 +2713,7 @@ private slots:
         agents.list = {{"a1", "FullDNA Body Comp", "Antigravity", "~", "omarchy", "working", {}, false},
                        {"a2", "Crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true}};
         agents.screens["a1"] = QStringList{"Allow Bash(git status)?", "1. Yes", "2. No"};
+        agents.screens["a2"] = QStringList{"Committed 42123ff to master.", "100% tests passed."};
 
         const auto sseEvent = [](const QString &text) {
             return QJsonObject{
@@ -2721,6 +2722,7 @@ private slots:
             };
         };
         sse.queuedReplies.append({sseEvent(QStringLiteral("FullDNA Body Comp wants to run git status."))});
+        sse.queuedReplies.append({sseEvent(QStringLiteral("Crew pushed 42123ff to master — all tests pass."))});
 
         Voice::Options options;
         options.url = gemini.url();
@@ -2747,13 +2749,20 @@ private slots:
         QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
                  QString("FullDNA Body Comp wants to run git status."));
 
-        // Done transition while voice off posts an instant notice without spending an HTTP call.
+        // Done transition while voice off also runs fast terse summary with screen tail.
         agents.list[1].state = "done";
         emit agents.changed();
-        QTest::qWait(50);
-        QCOMPARE(sse.bodies.size(), 1);
-        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("note"));
-        QCOMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Crew is done"));
+        QTRY_COMPARE_WITH_TIMEOUT(sse.bodies.size(), 2, 3000);
+        QTRY_COMPARE(voice.state(), QString("off"));
+        QCOMPARE(gemini.connections, 0);
+        const QJsonArray contents2 = sse.bodies.at(1).value("contents").toArray();
+        const QString doneText = contents2.last().toObject().value("parts").toArray().at(0).toObject()
+                                     .value("text").toString();
+        QVERIFY(doneText.contains("[crew] Crew is done"));
+        QVERIFY(doneText.contains("Committed 42123ff to master."));
+        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("crew"));
+        QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
+                 QString("Crew pushed 42123ff to master — all tests pass."));
 
         // Turning voice on while an agent is ALREADY waiting seeds an announcement on connect
         // and warns Live that the startup roster is initial-only.

@@ -642,6 +642,10 @@ public final class VoiceSession {
             textBusy = false
             closeLines()
             updateState()
+            if !voiceOn, socket == nil, textClient != nil, !announcements.isEmpty,
+               (panelOpen || !chatHistory.isEmpty) {
+                deliverTyped()
+            }
             return
         }
         textDepth += 1
@@ -825,7 +829,9 @@ public final class VoiceSession {
                 _ = announcements.takeItems(stillTrue: { _ in false })
                 return
             }
-            deliverTyped()
+            if !textBusy && !readingAnnouncement {
+                deliverTyped()
+            }
             return
         }
         focusChanged()
@@ -833,10 +839,11 @@ public final class VoiceSession {
     }
 
     /// Delivers announcements in typed mode (voice off, no Live socket):
-    /// always posts instant transcript notices; for `needsYou`, also runs a
-    /// fast streaming text summary with a 150ms-bounded screen tail.
+    /// always posts instant transcript notices, then runs a fast streaming
+    /// text summary with a 150ms-bounded screen tail for every announced agent
+    /// so both `needsYou` and `done` updates say concisely what happened.
     private func deliverTyped() {
-        guard !announcements.isEmpty else { return }
+        guard !textBusy, !readingAnnouncement, !announcements.isEmpty else { return }
         let ordered = announcements.takeItems(stillTrue: tools.stillTrue)
         guard !ordered.isEmpty else { return }
         let baseText = ordered.map { "[crew] " + $0.text }.joined(separator: "\n")
@@ -844,31 +851,54 @@ public final class VoiceSession {
         for item in ordered where item.reason == .needsYou {
             noticedWaiting.insert(item.id)
         }
-        let hasNeedsYou = ordered.contains { $0.reason == .needsYou }
-        guard hasNeedsYou, textClient != nil, !textBusy, let source = tools.source else { return }
-        let primaryId = ordered[0].id
-        let primary = source.voiceAgents.first { $0.id == primaryId }
+        guard textClient != nil, let source = tools.source else { return }
+
+        var targets: [(id: String, agent: VoiceAgent?)] = []
+        var seen = Set<String>()
+        for item in ordered {
+            guard !seen.contains(item.id), targets.count < 4 else { continue }
+            seen.insert(item.id)
+            targets.append((item.id, source.voiceAgents.first { $0.id == item.id }))
+        }
+        guard !targets.isEmpty else { return }
+
+        readingAnnouncement = true
         let current = generation
+        var screens = Array<[String]?>(repeating: nil, count: targets.count)
+        var remaining = targets.count
         var fired = false
-        let finish: ([String]?) -> Void = { [weak self] lines in
+        let finish: () -> Void = { [weak self] in
             guard !fired else { return }
             fired = true
-            guard let self, self.isOn, !self.voiceOn, !self.textBusy, self.generation == current else { return }
+            guard let self else { return }
+            self.readingAnnouncement = false
+            guard self.isOn, !self.voiceOn, !self.textBusy, self.generation == current else { return }
             var payload = baseText
-            if let primary, !primary.observation["request"].isNull {
-                payload += "\n[crew] Pending request for \(primary.name): \(primary.observation["request"].text)"
-            }
-            let tail = VoiceTools.lastLines(lines ?? [], 25)
-            if !tail.isEmpty {
-                self.lastSentScreen[primaryId] = tail
-                let label = (primary?.name.isEmpty == false) ? primary!.name : primaryId
-                let wherePart = (primary?.computer.isEmpty == false) ? " (on \(primary!.computer))" : ""
-                payload += "\n\n[crew] Current screen of \(label)\(wherePart):\n\(tail)"
+            for (index, target) in targets.enumerated() {
+                if let agent = target.agent, agent.state == .needsYou, !agent.observation["request"].isNull {
+                    payload += "\n[crew] Pending request for \(agent.name): \(agent.observation["request"].text)"
+                }
+                let tail = VoiceTools.lastLines(screens[index] ?? [], 30)
+                if !tail.isEmpty {
+                    self.lastSentScreen[target.id] = tail
+                    let label = (target.agent?.name.isEmpty == false) ? target.agent!.name : target.id
+                    let wherePart = (target.agent?.computer.isEmpty == false) ? " (on \(target.agent!.computer))" : ""
+                    payload += "\n\n[crew] Current screen of \(label)\(wherePart):\n\(tail)"
+                }
             }
             self.sendTextHTTP(payload)
         }
-        after(Self.screenAttachTimeout) { finish(nil) }
-        source.readScreen(primaryId, completion: finish)
+        after(Self.screenAttachTimeout) { finish() }
+        for (index, target) in targets.enumerated() {
+            source.readScreen(target.id) { lines in
+                guard !fired else { return }
+                screens[index] = lines
+                remaining -= 1
+                if remaining == 0 {
+                    finish()
+                }
+            }
+        }
     }
 
     /// Rendered terminal output changed for agent `id`. Schedules a debounced
@@ -926,9 +956,20 @@ public final class VoiceSession {
         let baseText = ordered.map { "[crew] " + $0.text }.joined(separator: "\n")
         append(.notice, ordered.map(\.text).joined(separator: "\n"), open: false)
 
-        let primaryId = ordered[0].id
-        let primary = tools.source?.voiceAgents.first { $0.id == primaryId }
         guard let source = tools.source else {
+            send(GeminiLive.text(baseText))
+            awaitingReplySince = now()
+            updateState()
+            return
+        }
+        var targets: [(id: String, agent: VoiceAgent?)] = []
+        var seen = Set<String>()
+        for item in ordered {
+            guard !seen.contains(item.id), targets.count < 4 else { continue }
+            seen.insert(item.id)
+            targets.append((item.id, source.voiceAgents.first { $0.id == item.id }))
+        }
+        guard !targets.isEmpty else {
             send(GeminiLive.text(baseText))
             awaitingReplySince = now()
             updateState()
@@ -936,26 +977,35 @@ public final class VoiceSession {
         }
         readingAnnouncement = true
         let current = generation
-        source.readScreen(primaryId) { [weak self] lines in
-            guard let self else { return }
-            self.readingAnnouncement = false
-            guard self.ready, self.generation == current else { return }
-            var payload = baseText
-            if let primary, !primary.observation["request"].isNull {
-                let request = primary.observation["request"]
-                payload += "\n[crew] Pending request for \(primary.name): \(request.text)"
+        var screens = Array<[String]?>(repeating: nil, count: targets.count)
+        var remaining = targets.count
+        for (index, target) in targets.enumerated() {
+            source.readScreen(target.id) { [weak self] lines in
+                guard let self else { return }
+                screens[index] = lines
+                remaining -= 1
+                guard remaining == 0 else { return }
+                self.readingAnnouncement = false
+                guard self.ready, self.generation == current else { return }
+                var payload = baseText
+                for (i, t) in targets.enumerated() {
+                    if let agent = t.agent, agent.state == .needsYou, !agent.observation["request"].isNull {
+                        let request = agent.observation["request"]
+                        payload += "\n[crew] Pending request for \(agent.name): \(request.text)"
+                    }
+                    let tail = VoiceTools.lastLines(screens[i] ?? [], 30)
+                    if !tail.isEmpty {
+                        self.lastSentScreen[t.id] = tail
+                        self.dirtyScreens.removeValue(forKey: t.id)
+                        let label = (t.agent?.name.isEmpty == false) ? t.agent!.name : t.id
+                        let wherePart = (t.agent?.computer.isEmpty == false) ? " (on \(t.agent!.computer))" : ""
+                        payload += "\n\n[crew] Current screen of \(label)\(wherePart):\n\(tail)"
+                    }
+                }
+                self.send(GeminiLive.text(payload))
+                self.awaitingReplySince = self.now()
+                self.updateState()
             }
-            let tail = VoiceTools.lastLines(lines ?? [], 25)
-            if !tail.isEmpty {
-                self.lastSentScreen[primaryId] = tail
-                self.dirtyScreens.removeValue(forKey: primaryId)
-                let label = (primary?.name.isEmpty == false) ? primary!.name : primaryId
-                let wherePart = (primary?.computer.isEmpty == false) ? " (on \(primary!.computer))" : ""
-                payload += "\n\n[crew] Current screen of \(label)\(wherePart):\n\(tail)"
-            }
-            self.send(GeminiLive.text(payload))
-            self.awaitingReplySince = self.now()
-            self.updateState()
         }
     }
 

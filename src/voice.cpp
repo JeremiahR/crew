@@ -1156,7 +1156,7 @@ void Voice::announce() {
             for (int j = 0; j < targets.size(); ++j) {
                 const voice::Agent &agent = targets[j];
                 const auto request = agent.observation.value("request").toObject();
-                if (!request.isEmpty())
+                if (agent.state == QLatin1String("needs you") && !request.isEmpty())
                     payload += QStringLiteral("\n[crew] Pending request for %1: %2").arg(
                         agent.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
                 const QString tail = trimScreen((*screens)[j], 30);
@@ -1230,7 +1230,7 @@ void Voice::announceTyped() {
         for (int i = 0; i < targets.size(); ++i) {
             const voice::Agent &agent = targets[i];
             const auto request = agent.observation.value("request").toObject();
-            if (!request.isEmpty())
+            if (agent.state == QLatin1String("needs you") && !request.isEmpty())
                 payload += QStringLiteral("\n[crew] Pending request for %1: %2")
                                .arg(agent.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
             const QString tail = trimScreen((*screens)[i], 30);

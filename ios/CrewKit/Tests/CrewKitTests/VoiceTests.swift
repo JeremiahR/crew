@@ -939,6 +939,7 @@ final class VoiceSessionTests: XCTestCase {
         }
 
         let localAgents = FakeAgents.standard()
+        localAgents.screens["o/1"] = ["Committed 42123ff to master.", "100% tests passed."]
         localAgents.screens["o/2"] = ["Allow Bash(git status)?", "1. Yes", "2. No"]
         let textClient = FakeTextClient()
         let tools = VoiceTools(source: localAgents, now: { [unowned self] in self.clock.time })
@@ -969,16 +970,24 @@ final class VoiceSessionTests: XCTestCase {
         let reqUser = textClient.requests[0].body["contents"][0]["parts"][0]["text"].string ?? ""
         XCTAssertTrue(reqUser.contains("[crew] auneme needs you: permission to go on"))
         XCTAssertTrue(reqUser.contains("Allow Bash(git status)?"))
-        textClient.requests[0].onEvent(["candidates": [["content": ["parts": [["text": "auneme wants to run git status."]]]]]])
-        textClient.requests[0].onComplete(.success(()))
-        XCTAssertEqual(typed.transcript.last?.text, "auneme wants to run git status.")
-
-        // Transition to done while voice is off posts instant notice without another HTTP call.
+        // If another agent finishes while a typed reply is streaming, it queues until the stream ends.
         localAgents.set("o/1", .done)
         typed.agentsChanged()
         XCTAssertEqual(textClient.requests.count, 1)
-        XCTAssertEqual(typed.transcript.last?.role, .notice)
-        XCTAssertEqual(typed.transcript.last?.text, "crew is done")
+
+        textClient.requests[0].onEvent(["candidates": [["content": ["parts": [["text": "auneme wants to run git status."]]]]]])
+        textClient.requests[0].onComplete(.success(()))
+
+        // Queued done announcement now fires with its screen tail for a terse summary.
+        XCTAssertEqual(textClient.requests.count, 2)
+        let doneContents = textClient.requests[1].body["contents"].array
+        let doneUser = doneContents.last?["parts"][0]["text"].string ?? ""
+        XCTAssertTrue(doneUser.contains("[crew] crew is done"))
+        XCTAssertTrue(doneUser.contains("Committed 42123ff to master."))
+        textClient.requests[1].onEvent(["candidates": [["content": ["parts": [["text": "crew pushed 42123ff — all tests pass."]]]]]])
+        textClient.requests[1].onComplete(.success(()))
+        XCTAssertEqual(typed.transcript.last?.role, .supervisor)
+        XCTAssertEqual(typed.transcript.last?.text, "crew pushed 42123ff — all tests pass.")
 
         // Turning voice on while auneme is ALREADY needsYou warns about initial roster and announces it.
         let voiceTools = VoiceTools(source: localAgents, now: { [unowned self] in self.clock.time })
