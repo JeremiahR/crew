@@ -101,18 +101,24 @@ Column {
             onClicked: win.showHost(header.host)
         }
 
+        TextMetrics {
+            id: tipMetrics
+            font.pixelSize: 12
+            text: win.hostReason(header.host)
+        }
+
         ToolTip {
             objectName: header.host ? "hostTip:" + header.host.key : ""
             visible: area.containsMouse
             delay: 400
             x: 34
             y: row.height
-            width: Math.min(implicitWidth, row.width - 44)
+            width: Math.max(0, Math.min(Math.ceil(Math.max(tipMetrics.width, tipMetrics.advanceWidth)) + 16, row.width - 44))
             padding: 8
             contentItem: Text {
-                text: win.hostReason(header.host)
+                text: tipMetrics.text
                 color: win.ink
-                font.pixelSize: 12
+                font: tipMetrics.font
                 wrapMode: Text.Wrap
             }
             background: Rectangle {
