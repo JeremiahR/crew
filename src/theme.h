@@ -43,6 +43,7 @@ public:
         bool light = false;
     };
     static Palette readThemeColors(const QString &path);
+    static Palette macFallbackPalette(bool light, const QColor &systemAccent = {});
 
 signals:
     void changed();
@@ -55,6 +56,7 @@ private:
     QString m_directory;
     QHash<QString, QColor> m_colors;
     bool m_light = false;
+    bool m_followSystem = false;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QString m_hyprctl;

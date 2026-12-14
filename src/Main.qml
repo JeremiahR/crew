@@ -12,7 +12,23 @@ ApplicationWindow {
     minimumHeight: 320
     visible: true
     title: session ? qsTr("%1 · Crew").arg(session.name) : "Crew"
-    color: bg
+    color: macBridge.vibrancy ? "transparent" : bg
+
+    MacBridge { id: macBridge }
+
+    Connections {
+        target: theme
+        function onChanged() { macBridge.updateAppearance(win, theme.light, theme.background) }
+    }
+
+    readonly property int blockedCount: {
+        let count = 0
+        for (const s of backend.sessions)
+            if (s.phase === "blocked")
+                ++count
+        return count
+    }
+    onBlockedCountChanged: macBridge.setDockBadge(blockedCount)
 
     Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
@@ -22,14 +38,16 @@ ApplicationWindow {
     // The window's few colors, after Daybook's, made from the Omarchy theme
     // so they hold in light themes as well as dark.
     readonly property color bg: theme.background
-    readonly property color panel: Qt.tint(bg, theme.light ? "#0a000000" : "#59000000")
+    readonly property color panel: macBridge.vibrancy
+        ? (theme.light ? "#c2f5f5f7" : "#a81c1c1e")
+        : Qt.tint(bg, theme.light ? "#0a000000" : "#59000000")
     readonly property color raised: Qt.tint(bg, Qt.alpha(theme.foreground, 0.06))
     readonly property color line: Qt.tint(bg, Qt.alpha(theme.foreground, 0.13))
     readonly property color ink: theme.foreground
     readonly property color dim: Qt.tint(bg, Qt.alpha(theme.foreground, 0.7))
     readonly property color faint: Qt.tint(bg, Qt.alpha(theme.foreground, 0.45))
     readonly property color scrim: theme.light ? "#80000000" : "#c0000000"
-    readonly property int smallRadius: Math.min(4, theme.radius)
+    readonly property int smallRadius: win.mac ? Math.min(6, theme.radius) : Math.min(4, theme.radius)
     // For what went wrong: the theme's red, unless it's really pink or
     // magenta, as some terminal palettes' red is, which reads as decoration.
     readonly property color danger: {
@@ -222,7 +240,11 @@ ApplicationWindow {
     onActiveChanged: if (active) Qt.callLater(focusTerminal)
     Component.onCompleted: {
         voice.panelOpen = backend.supervisorOpen
-        Qt.callLater(focusTerminal)
+        Qt.callLater(() => {
+            macBridge.attachWindow(win, theme.light, theme.background)
+            macBridge.setDockBadge(win.blockedCount)
+            focusTerminal()
+        })
     }
 
     Connections {
@@ -235,7 +257,12 @@ ApplicationWindow {
         }
         // An agent waits for you: when you're elsewhere, ask the desktop to
         // mark the window.
-        function onBlocked() { if (!win.active) win.alert(0) }
+        function onBlocked() {
+            if (!win.active) {
+                win.alert(0)
+                macBridge.requestAttention()
+            }
+        }
     }
 
     // Reached again: back to the terminal.
@@ -287,14 +314,31 @@ ApplicationWindow {
     Shortcut { sequence: "F1"; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Ctrl+?"; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Escape"; enabled: win.overlayOpen; onActivated: win.dismiss() }
-    Shortcut { sequence: "Ctrl+Shift+N"; enabled: !win.overlayOpen; onActivated: win.newSession() }
-    Shortcut { sequence: "Ctrl+Shift+W"; enabled: !win.overlayOpen; onActivated: win.closeCurrent() }
     Shortcut {
-        sequence: "Ctrl+Shift+R"; enabled: !win.overlayOpen && !!win.session
+        sequences: win.mac ? ["Ctrl+Shift+N", "Ctrl+N"] : ["Ctrl+Shift+N"]
+        enabled: !win.overlayOpen
+        onActivated: win.newSession()
+    }
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+Shift+W", "Ctrl+W"] : ["Ctrl+Shift+W"]
+        enabled: !win.overlayOpen
+        onActivated: win.closeCurrent()
+    }
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+Shift+R", "Ctrl+R"] : ["Ctrl+Shift+R"]
+        enabled: !win.overlayOpen && !!win.session
         onActivated: backend.restart(backend.current)
     }
-    Shortcut { sequence: "Ctrl+PgDown"; enabled: !win.overlayOpen; onActivated: backend.next() }
-    Shortcut { sequence: "Ctrl+PgUp"; enabled: !win.overlayOpen; onActivated: backend.previous() }
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+PgDown", "Ctrl+Shift+]", "Ctrl+}"] : ["Ctrl+PgDown"]
+        enabled: !win.overlayOpen
+        onActivated: backend.next()
+    }
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+PgUp", "Ctrl+Shift+[", "Ctrl+{"] : ["Ctrl+PgUp"]
+        enabled: !win.overlayOpen
+        onActivated: backend.previous()
+    }
     Shortcut {
         sequence: "Ctrl+Shift+PgUp"; enabled: !win.overlayOpen
         onActivated: backend.move(backend.current, backend.current - 1)
@@ -303,7 +347,13 @@ ApplicationWindow {
         sequence: "Ctrl+Shift+PgDown"; enabled: !win.overlayOpen
         onActivated: backend.move(backend.current, backend.current + 1)
     }
-    Shortcut { sequence: "Ctrl+Shift+F"; enabled: !win.overlayOpen; onActivated: win.searchAgents() }
+    Shortcut {
+        sequences: win.mac ? ["Ctrl+Shift+F", "Ctrl+F"] : ["Ctrl+Shift+F"]
+        enabled: !win.overlayOpen
+        onActivated: win.searchAgents()
+    }
+    Shortcut { sequence: "Ctrl+M"; enabled: win.mac; onActivated: macBridge.minimizeWindow(win) }
+    Shortcut { sequence: "Ctrl+H"; enabled: win.mac; onActivated: macBridge.hideApp() }
     Shortcut { sequence: "F2"; enabled: !win.overlayOpen; onActivated: win.renameAgent(backend.current) }
     // Cmd+C and Cmd+V too on macOS, where Cmd never reaches the agent; on
     // Linux Ctrl+C and Ctrl+V are the agent's.
@@ -385,9 +435,10 @@ ApplicationWindow {
                     Layout.preferredHeight: 52
                 }
 
-                Item {
+                Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
+                    color: win.bg
 
                     TerminalView {
                         id: terminal

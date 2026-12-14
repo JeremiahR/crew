@@ -77,8 +77,23 @@ Rectangle {
         anchors.rightMargin: 1
         spacing: 0
 
+        // macOS unified titlebar space above the header for the traffic lights.
+        Item {
+            visible: macBridge.active
+            Layout.fillWidth: true
+            Layout.preferredHeight: macBridge.titleBarHeight
+            DragHandler {
+                grabPermissions: PointerHandler.CanTakeOverFromAnything
+                onActiveChanged: if (active) win.startSystemMove()
+            }
+            TapHandler {
+                onDoubleTapped: macBridge.zoomWindow(win)
+            }
+        }
+
         RowLayout {
             Layout.margins: 14
+            Layout.topMargin: macBridge.active ? 4 : 14
             Layout.bottomMargin: 10
             spacing: 10
             Rectangle {
@@ -527,6 +542,16 @@ Rectangle {
     }
 
     // What can be done to one agent, on a right click on its row.
+    Loader {
+        id: macRowMenu
+        active: macBridge.active
+        source: "qrc:/MacAgentMenu.qml"
+        onLoaded: {
+            item.renameRequested.connect(idx => sidebar.rename(idx))
+            item.closed.connect(() => sidebar.finished())
+        }
+    }
+
     Menu {
         id: rowMenu
         objectName: "rowMenu"
@@ -536,6 +561,10 @@ Rectangle {
 
         // At the pointer, which the desktop may not tell Qt about otherwise.
         function show(index, row, at) {
+            if (macRowMenu.item) {
+                macRowMenu.item.show(index, row)
+                return
+            }
             rowMenu.index = index
             popup(row, at.x, at.y)
         }

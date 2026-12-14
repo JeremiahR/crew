@@ -24,6 +24,12 @@ Platform.MenuBar {
             role: Platform.MenuItem.PreferencesRole
             onTriggered: win.openSettings()
         }
+        Platform.MenuSeparator {}
+        Platform.MenuItem {
+            text: qsTr("Hide Crew")
+            role: Platform.MenuItem.ApplicationSpecificRole
+            onTriggered: macBridge.hideApp()
+        }
         Platform.MenuItem {
             text: qsTr("Quit Crew")
             role: Platform.MenuItem.QuitRole
@@ -88,6 +94,29 @@ Platform.MenuBar {
         Platform.MenuItem {
             text: qsTr("Usual text size")
             onTriggered: backend.fontSize = 14
+        }
+    }
+
+    Platform.Menu {
+        title: qsTr("Window")
+        Platform.MenuItem {
+            text: qsTr("Minimize")
+            onTriggered: macBridge.minimizeWindow(win)
+        }
+        Platform.MenuItem {
+            text: qsTr("Zoom")
+            onTriggered: macBridge.zoomWindow(win)
+        }
+        Platform.MenuSeparator {}
+        Platform.MenuItem {
+            text: qsTr("Previous agent")
+            enabled: backend.sessions.length > 1
+            onTriggered: backend.previous()
+        }
+        Platform.MenuItem {
+            text: qsTr("Next agent")
+            enabled: backend.sessions.length > 1
+            onTriggered: backend.next()
         }
     }
 

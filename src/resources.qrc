@@ -2,6 +2,7 @@
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
         <file alias="MacMenuBar.qml">MacMenuBar.qml</file>
+        <file alias="MacAgentMenu.qml">MacAgentMenu.qml</file>
         <file alias="Sidebar.qml">Sidebar.qml</file>
         <file alias="AgentTabBar.qml">AgentTabBar.qml</file>
         <file alias="TopBar.qml">TopBar.qml</file>

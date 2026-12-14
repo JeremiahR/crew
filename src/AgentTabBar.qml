@@ -136,9 +136,22 @@ Rectangle {
         }
     }
 
+    // On macOS with the unified titlebar, empty space in the tab strip moves
+    // the window and double-clicking zooms it.
+    Item {
+        anchors.fill: parent
+        visible: macBridge.active
+        DragHandler {
+            onActiveChanged: if (active) win.startSystemMove()
+        }
+        TapHandler {
+            onDoubleTapped: macBridge.zoomWindow(win)
+        }
+    }
+
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 10
+        anchors.leftMargin: macBridge.active ? macBridge.trafficLightWidth + 6 : 10
         anchors.rightMargin: 10
         spacing: 8
 
@@ -681,6 +694,16 @@ Rectangle {
     }
 
     // Right-click menu on a tab (same actions as Sidebar's rowMenu).
+    Loader {
+        id: macTabMenu
+        active: macBridge.active
+        source: "qrc:/MacAgentMenu.qml"
+        onLoaded: {
+            item.renameRequested.connect(idx => tabBar.rename(idx))
+            item.closed.connect(() => tabBar.finished())
+        }
+    }
+
     Menu {
         id: tabMenu
         objectName: "tabMenu"
@@ -689,6 +712,10 @@ Rectangle {
         readonly property bool reachable: !!session && session.reachable
 
         function show(index, tabItem, at) {
+            if (macTabMenu.item) {
+                macTabMenu.item.show(index, tabItem)
+                return
+            }
             tabMenu.index = index
             popup(tabItem, at.x, at.y)
         }

@@ -12,9 +12,23 @@ Rectangle {
 
     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.line }
 
+    // On macOS with the unified titlebar, dragging empty space in the top bar
+    // moves the window and double-clicking zooms it.
+    Item {
+        anchors.fill: parent
+        visible: macBridge.active
+        DragHandler {
+            onActiveChanged: if (active) win.startSystemMove()
+        }
+        TapHandler {
+            onDoubleTapped: macBridge.zoomWindow(win)
+        }
+    }
+
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 12
+        anchors.leftMargin: macBridge.active && !win.showSidebar && !win.horizontalTabs
+            ? macBridge.trafficLightWidth + 8 : 12
         anchors.rightMargin: 12
         spacing: 8
 

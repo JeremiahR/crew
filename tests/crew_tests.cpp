@@ -35,6 +35,7 @@
 #include "backend.h"
 #include "config.h"
 #include "embeddedcrewd.h"
+#include "macbridge.h"
 #include "../crewd/config.h"
 #include "rows.h"
 #include "sync.h"
@@ -542,6 +543,7 @@ private slots:
     void initTestCase() {
         QQuickStyle::setStyle("Material");
         qmlRegisterType<TerminalView>("Crew", 1, 0, "TerminalView");
+        qmlRegisterType<MacBridge>("Crew", 1, 0, "MacBridge");
         // A crewd the tests start leaves no systemd scope behind.
         qputenv("CREW_SCOPE", "0");
         // The crewds the tests make in this process turn with Qt's loop, so
@@ -1883,6 +1885,33 @@ private slots:
         QCOMPARE(theme.accentForeground(), QColor("black"));
         QVERIFY(!theme.light());
         QCOMPARE(theme.radius(), 0);
+    }
+
+    void macFallbackThemeAndBridgeAreSafe() {
+        const Theme::Palette darkDefault = Theme::macFallbackPalette(false);
+        QVERIFY(!darkDefault.light);
+        QCOMPARE(darkDefault.colors.value("background"), QColor("#1c1c1e"));
+        QCOMPARE(darkDefault.colors.value("accent"), QColor("#0A84FF"));
+
+        const Theme::Palette lightCustom = Theme::macFallbackPalette(true, QColor("#AF52DE"));
+        QVERIFY(lightCustom.light);
+        QCOMPARE(lightCustom.colors.value("background"), QColor("#ffffff"));
+        QCOMPARE(lightCustom.colors.value("accent"), QColor("#AF52DE"));
+
+        // Under offscreen/Linux, MacBridge is inactive and all actions safely no-op.
+        MacBridge bridge;
+        QVERIFY(!bridge.active());
+        QVERIFY(!bridge.vibrancy());
+        QCOMPARE(bridge.trafficLightWidth(), 0);
+        QCOMPARE(bridge.titleBarHeight(), 0);
+        bridge.attachWindow(nullptr, false, QColor("#1c1c1e"));
+        bridge.updateAppearance(nullptr, true, QColor("#ffffff"));
+        bridge.setDockBadge(3);
+        bridge.setDockBadge(0);
+        bridge.requestAttention();
+        bridge.zoomWindow(nullptr);
+        bridge.minimizeWindow(nullptr);
+        bridge.hideApp();
     }
 
     void themeReadsThePalette() {

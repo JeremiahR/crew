@@ -19,6 +19,7 @@
 
 #include "backend.h"
 #include "embeddedcrewd.h"
+#include "macbridge.h"
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
@@ -39,7 +40,16 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName("crew");
     app.setWindowIcon(QIcon::fromTheme("crew", QIcon(":/crew.svg")));
 
+#ifdef Q_OS_MACOS
+    if (app.platformName() == QLatin1String("cocoa")) {
+        QQuickStyle::setStyle("macOS");
+        QQuickStyle::setFallbackStyle("Basic");
+    } else {
+        QQuickStyle::setStyle("Material");
+    }
+#else
     QQuickStyle::setStyle("Material");
+#endif
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
@@ -47,6 +57,7 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     qmlRegisterType<TerminalView>("Crew", 1, 0, "TerminalView");
+    qmlRegisterType<MacBridge>("Crew", 1, 0, "MacBridge");
 
     Theme theme;
 

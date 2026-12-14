@@ -76,11 +76,20 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 T
 # here.
 file(GLOB crew_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(REMOVE_ITEM crew_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
+if(APPLE)
+  enable_language(OBJCXX)
+  list(REMOVE_ITEM crew_sources ${CMAKE_SOURCE_DIR}/src/macbridge_stub.cpp)
+  list(APPEND crew_sources ${CMAKE_SOURCE_DIR}/src/macbridge.mm)
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/src/macbridge.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
 add_library(crew_core STATIC ${crew_sources})
 target_include_directories(crew_core PUBLIC src)
 target_link_libraries(crew_core PUBLIC
   crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
   Qt6::WebSockets Qt6::Multimedia)
+if(APPLE)
+  target_link_libraries(crew_core PUBLIC "-framework AppKit" "-framework Foundation")
+endif()
 target_compile_definitions(crew_core PUBLIC
   CREW_VERSION="${CMAKE_PROJECT_VERSION}"
   CREW_GIT_SHA="${CREW_GIT_SHA}"

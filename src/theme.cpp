@@ -6,10 +6,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPalette>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QStyleHints>
 #include <cmath>
 
 namespace {
@@ -56,7 +59,18 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
 
     // Corners follow Hyprland's effective rounding, which themes and personal
     // overrides can both set, so ask hyprctl rather than reading its config.
-    // Without Hyprland the corners stay sharp, like Omarchy's default.
+    // Without Hyprland the corners stay sharp on Linux, like Omarchy's default;
+    // on macOS Cocoa we follow system Light/Dark, accent, and rounded corners.
+#ifdef Q_OS_MACOS
+    if (directory.isEmpty() && QGuiApplication::platformName() == QLatin1String("cocoa")) {
+        m_followSystem = true;
+        m_radius = 10;
+        if (auto *hints = QGuiApplication::styleHints())
+            connect(hints, &QStyleHints::colorSchemeChanged, this, [this] { reload(); });
+        if (auto *gui = qobject_cast<QGuiApplication *>(QCoreApplication::instance()))
+            connect(gui, &QGuiApplication::paletteChanged, this, [this] { reload(); });
+    }
+#endif
     const bool hyprland = directory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
     m_hyprctl = !hyprctl.isEmpty() ? hyprctl : hyprland ? QStandardPaths::findExecutable("hyprctl") : QString();
     m_roundingTimeout.setSingleShot(true);
@@ -168,6 +182,29 @@ Theme::Palette Theme::readThemeColors(const QString &path) {
     return palette;
 }
 
+Theme::Palette Theme::macFallbackPalette(bool light, const QColor &systemAccent) {
+    Palette palette;
+    palette.light = light;
+    const QColor defaultAccent = light ? QColor("#007AFF") : QColor("#0A84FF");
+    const QColor accent = (systemAccent.isValid() && systemAccent.alpha() > 0) ? systemAccent : defaultAccent;
+    if (light) {
+        palette.colors = {
+            {"accent", accent},          {"background", QColor("#ffffff")}, {"foreground", QColor("#1d1d1f")},
+            {"selection", QColor("#d1e4ff")}, {"muted", QColor("#8e8e93")}, {"red", QColor("#ff3b30")},
+            {"green", QColor("#28cd41")}, {"yellow", QColor("#b58900")},    {"orange", QColor("#ff9500")},
+            {"blue", QColor("#007aff")},  {"magenta", QColor("#af52de")},   {"cyan", QColor("#00a2c7")},
+        };
+    } else {
+        palette.colors = {
+            {"accent", accent},          {"background", QColor("#1c1c1e")}, {"foreground", QColor("#f5f5f7")},
+            {"selection", QColor("#3a3a3c")}, {"muted", QColor("#636366")}, {"red", QColor("#ff453a")},
+            {"green", QColor("#30d158")}, {"yellow", QColor("#ffd60a")},    {"orange", QColor("#ff9f0a")},
+            {"blue", QColor("#0a84ff")},  {"magenta", QColor("#bf5af2")},   {"cyan", QColor("#64d2ff")},
+        };
+    }
+    return palette;
+}
+
 QColor Theme::color(const QString &key) const {
     if (const auto it = m_colors.constFind(key); it != m_colors.constEnd())
         return *it;
@@ -206,7 +243,18 @@ void Theme::reload() {
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
-    const Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
+    Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
+    if (palette.colors.isEmpty() && m_followSystem) {
+        bool sysLight = false;
+        if (auto *hints = QGuiApplication::styleHints())
+            sysLight = hints->colorScheme() == Qt::ColorScheme::Light;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+        const QColor sysAccent = QGuiApplication::palette().color(QPalette::Active, QPalette::Accent);
+#else
+        const QColor sysAccent = QGuiApplication::palette().color(QPalette::Active, QPalette::Highlight);
+#endif
+        palette = macFallbackPalette(sysLight, sysAccent);
+    }
     const bool light = palette.colors.isEmpty() ? false : palette.light;
     if (palette.colors != m_colors || light != m_light) {
         m_colors = palette.colors;

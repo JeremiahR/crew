@@ -64,25 +64,38 @@ Rectangle {
         anchors.leftMargin: 1
         spacing: 0
 
-        RowLayout {
+        Item {
             Layout.fillWidth: true
             Layout.preferredHeight: 52
-            Layout.leftMargin: 16
-            Layout.rightMargin: 12
-            spacing: 6
 
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Supervisor")
-                color: win.ink
-                font.pixelSize: 14
-                font.weight: Font.DemiBold
+            DragHandler {
+                enabled: macBridge.active
+                onActiveChanged: if (active) win.startSystemMove()
             }
-            FlatButton {
-                implicitWidth: 32
-                label: "×"
-                description: qsTr("Hide")
-                onClicked: panel.closed()
+            TapHandler {
+                enabled: macBridge.active
+                onDoubleTapped: macBridge.zoomWindow(win)
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 12
+                spacing: 6
+
+                Text {
+                    Layout.fillWidth: true
+                    text: qsTr("Supervisor")
+                    color: win.ink
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                }
+                FlatButton {
+                    implicitWidth: 32
+                    label: "×"
+                    description: qsTr("Hide")
+                    onClicked: panel.closed()
+                }
             }
         }
 
