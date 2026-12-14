@@ -638,6 +638,40 @@ Rectangle {
                 onClicked: tabBar.focusNextBlocked()
             }
         }
+
+        // The Supervisor: opens its panel beside the terminal. A dot while
+        // its voice is on.
+        FlatButton {
+            id: supervisorButton
+            objectName: "tabBarSupervisorButton"
+            Layout.alignment: Qt.AlignVCenter
+            implicitHeight: 28
+            label: qsTr("Supervisor")
+            checked: win.transcriptOpen
+            onClicked: win.transcriptOpen ? win.closeSupervisor() : win.openSupervisor()
+            Rectangle {
+                visible: voice.voiceOn
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 4
+                width: 6; height: 6; radius: 3
+                color: voice.state === "error" ? win.danger : theme.accent
+            }
+            HoverHandler { id: supervisorHover }
+            ToolTip.visible: supervisorHover.hovered
+            ToolTip.delay: 500
+            ToolTip.text: qsTr("Ask about or tell any agent, typed or by voice (%1)").arg(win.keyLabel("Ctrl+Shift+S"))
+        }
+
+        FlatButton {
+            objectName: "tabBarHelpButton"
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: 28
+            implicitHeight: 28
+            label: "?"
+            description: qsTr("Keyboard shortcuts")
+            onClicked: win.helpVisible = true
+        }
     }
 
     // Right-click menu on a tab (same actions as Sidebar's rowMenu).

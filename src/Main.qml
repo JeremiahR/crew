@@ -79,8 +79,9 @@ ApplicationWindow {
     readonly property bool showSidebar: !horizontalTabs && sidebarVisible && width >= 640
     property bool helpVisible: false
     property bool confirmClose: false
-    // The voice transcript beside the terminal: it opens when voice comes on.
-    property bool transcriptOpen: false
+    // The voice transcript beside the terminal: it opens when voice comes on,
+    // and its open/closed state is remembered in window.json across restarts.
+    readonly property bool transcriptOpen: backend.supervisorOpen
     readonly property bool showTranscript: transcriptOpen && width >= 900
     // Set once the decision to quit is made, so the close request that
     // quitting sends to the window is let through.
@@ -161,13 +162,13 @@ ApplicationWindow {
 
     // The Supervisor's panel, with the keyboard in its message box.
     function openSupervisor() {
-        transcriptOpen = true
+        backend.supervisorOpen = true
         voice.warmUp()
         Qt.callLater(supervisor.focusInput)
     }
     // Put away; keep an idle Live session warm briefly in case it's reopened.
     function closeSupervisor() {
-        transcriptOpen = false
+        backend.supervisorOpen = false
         if (voice.on && !voice.voiceOn)
             voice.cooldown()
         focusTerminal(true)
@@ -217,7 +218,11 @@ ApplicationWindow {
     }
     onOverlayOpenChanged: if (!overlayOpen) Qt.callLater(focusTerminal)
     onActiveChanged: if (active) Qt.callLater(focusTerminal)
-    Component.onCompleted: Qt.callLater(focusTerminal)
+    Component.onCompleted: {
+        if (backend.supervisorOpen)
+            voice.warmUp()
+        Qt.callLater(focusTerminal)
+    }
 
     Connections {
         target: backend
@@ -249,7 +254,7 @@ ApplicationWindow {
         property bool wasOn: false
         function onStateChanged() {
             if ((voice.on && !wasOn) || voice.state === "error")
-                win.transcriptOpen = true
+                backend.supervisorOpen = true
             wasOn = voice.on
         }
     }
@@ -305,7 +310,7 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+\\"; enabled: !win.horizontalTabs; onActivated: win.toggleSidebar() }
     // Cmd+Shift+Space on macOS, where Qt's Ctrl is Cmd.
-    Shortcut { sequence: "Ctrl+Shift+Space"; onActivated: { voice.toggle(); if (voice.voiceOn) win.transcriptOpen = true } }
+    Shortcut { sequence: "Ctrl+Shift+Space"; onActivated: { voice.toggle(); if (voice.voiceOn) backend.supervisorOpen = true } }
     Shortcut {
         sequence: "Ctrl+Shift+S"
         enabled: !win.overlayOpen

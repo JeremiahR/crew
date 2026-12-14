@@ -3926,12 +3926,23 @@ JSON
         auto *tabBar = item(window->contentItem(), "tabBar");
         auto *sessionList = item(window->contentItem(), "sessionList");
         auto *sidebarToggle = item(window->contentItem(), "sidebarToggleButton");
-        QVERIFY(tabBar && sessionList && sidebarToggle);
+        auto *topBarSupervisor = item(window->contentItem(), "supervisorButton");
+        auto *topBarHelp = item(window->contentItem(), "helpButton");
+        auto *tabBarSupervisor = item(window->contentItem(), "tabBarSupervisorButton");
+        auto *tabBarHelp = item(window->contentItem(), "tabBarHelpButton");
+        auto *transcript = item(window->contentItem(), "transcript");
+        auto *helpOverlay = item(window->contentItem(), "help");
+        QVERIFY(tabBar && sessionList && sidebarToggle && topBarSupervisor && topBarHelp
+                && tabBarSupervisor && tabBarHelp && transcript && helpOverlay);
 
-        // Vertical mode by default: sidebar shown, tab bar hidden.
+        // Vertical mode by default: sidebar shown, tab bar hidden; Supervisor and ? live in TopBar.
         QVERIFY(!tabBar->isVisible());
         QVERIFY(sessionList->isVisible());
         QVERIFY(sidebarToggle->isVisible());
+        QVERIFY(topBarSupervisor->isVisible());
+        QVERIFY(topBarHelp->isVisible());
+        QVERIFY(!tabBarSupervisor->isVisible());
+        QVERIFY(!tabBarHelp->isVisible());
 
         // Open Settings → Display tab: Tabs setting sits above Terminal text size.
         QMetaObject::invokeMethod(window, "openSettings");
@@ -3958,10 +3969,31 @@ JSON
         QTRY_VERIFY(tabBar->isVisible());
         QVERIFY(!sessionList->isVisible());
         QVERIFY(!sidebarToggle->isVisible());
+        QVERIFY(!topBarSupervisor->isVisible());
+        QVERIFY(!topBarHelp->isVisible());
+        QVERIFY(tabBarSupervisor->isVisible());
+        QVERIFY(tabBarHelp->isVisible());
+        QVERIFY(tabBarSupervisor->mapToScene(QPointF(0, 0)).y() < tabBar->height());
+        QVERIFY(tabBarHelp->mapToScene(QPointF(0, 0)).y() < tabBar->height());
 
         // Dismiss Settings and interact with horizontal tabs.
         QMetaObject::invokeMethod(window, "dismiss");
         QTRY_VERIFY(!settings->isVisible());
+
+        // Supervisor and ? buttons in the top tab bar open their panels.
+        QVERIFY(!transcript->isVisible());
+        QMetaObject::invokeMethod(tabBarSupervisor, "clicked");
+        QTRY_VERIFY(transcript->isVisible());
+        QVERIFY(backend.supervisorOpen());
+        QMetaObject::invokeMethod(tabBarSupervisor, "clicked");
+        QTRY_VERIFY(!transcript->isVisible());
+        QVERIFY(!backend.supervisorOpen());
+
+        QVERIFY(!helpOverlay->isVisible());
+        QMetaObject::invokeMethod(tabBarHelp, "clicked");
+        QTRY_VERIFY(helpOverlay->isVisible());
+        QMetaObject::invokeMethod(window, "dismiss");
+        QTRY_VERIFY(!helpOverlay->isVisible());
 
         QTRY_VERIFY(item(window->contentItem(), "tab:0") != nullptr
                     && item(window->contentItem(), "tab:1") != nullptr);
@@ -4020,6 +4052,10 @@ JSON
         QTRY_VERIFY(!tabBar->isVisible());
         QVERIFY(sessionList->isVisible());
         QVERIFY(sidebarToggle->isVisible());
+        QVERIFY(topBarSupervisor->isVisible());
+        QVERIFY(topBarHelp->isVisible());
+        QVERIFY(!tabBarSupervisor->isVisible());
+        QVERIFY(!tabBarHelp->isVisible());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
@@ -4210,6 +4246,107 @@ JSON
         QFile::remove(remotePath);
 
         cb->clear();
+    }
+
+    void supervisorStatePersistsAcrossReopen() {
+        QTemporaryDir dir;
+        EmbeddedCrewd daemon(dir.path() + "/crewd", dir.path() + "/crewd.sock",
+                             {{"claude", {"/bin/sh", "-c", "cat"}}});
+        const QString stateDir = dir.path() + "/window";
+        Theme theme(dir.path());
+        Translator translator(dir.path() + "/no-language");
+        QCoreApplication::installTranslator(&translator);
+        auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+
+        auto openWindow = [&](Backend &backend, Voice &voice, QQmlApplicationEngine &engine, QStringList &warnings) {
+            connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+                for (const auto &error : errors)
+                    warnings << error.toString();
+            });
+            engine.rootContext()->setContextProperty("translator", &translator);
+            engine.rootContext()->setContextProperty("theme", &theme);
+            engine.rootContext()->setContextProperty("backend", &backend);
+            engine.rootContext()->setContextProperty("sync", backend.sync());
+            engine.rootContext()->setContextProperty("voice", &voice);
+            engine.load(QUrl("qrc:/Main.qml"));
+            return engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        };
+
+        // First launch: Supervisor starts closed; opening it persists to window.json.
+        {
+            Backend backend(stateDir, daemon.socketPath());
+            QTRY_VERIFY(qobject_cast<Host *>(backend.host("local"))->connected());
+            BackendAgents voiceAgents(&backend);
+            Voice::Options voiceOptions;
+            voiceOptions.keyFile = dir.path() + "/gemini.env";
+            voiceOptions.audio = false;
+            Voice voice(&voiceAgents, voiceOptions);
+
+            QQmlApplicationEngine engine;
+            QStringList warnings;
+            QQuickWindow *window = openWindow(backend, voice, engine, warnings);
+            QVERIFY(window);
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+
+            auto *transcript = item(window->contentItem(), "transcript");
+            QVERIFY(transcript);
+            QVERIFY(!backend.supervisorOpen());
+            QVERIFY(!transcript->isVisible());
+
+            QMetaObject::invokeMethod(window, "openSupervisor");
+            QVERIFY(backend.supervisorOpen());
+            QTRY_VERIFY(transcript->isVisible());
+            QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        }
+
+        // Second launch: Supervisor reopens in its open state; closing it persists closed.
+        {
+            Backend backend(stateDir, daemon.socketPath());
+            QVERIFY(backend.supervisorOpen());
+            QTRY_VERIFY(qobject_cast<Host *>(backend.host("local"))->connected());
+            BackendAgents voiceAgents(&backend);
+            Voice::Options voiceOptions;
+            voiceOptions.keyFile = dir.path() + "/gemini.env";
+            voiceOptions.audio = false;
+            Voice voice(&voiceAgents, voiceOptions);
+
+            QQmlApplicationEngine engine;
+            QStringList warnings;
+            QQuickWindow *window = openWindow(backend, voice, engine, warnings);
+            QVERIFY(window);
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+
+            auto *transcript = item(window->contentItem(), "transcript");
+            QVERIFY(transcript);
+            QTRY_VERIFY(transcript->isVisible());
+
+            QMetaObject::invokeMethod(window, "closeSupervisor");
+            QVERIFY(!backend.supervisorOpen());
+            QTRY_VERIFY(!transcript->isVisible());
+            QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        }
+
+        // Third launch: Supervisor stays closed.
+        {
+            Backend backend(stateDir, daemon.socketPath());
+            QVERIFY(!backend.supervisorOpen());
+            BackendAgents voiceAgents(&backend);
+            Voice::Options voiceOptions;
+            voiceOptions.keyFile = dir.path() + "/gemini.env";
+            voiceOptions.audio = false;
+            Voice voice(&voiceAgents, voiceOptions);
+
+            QQmlApplicationEngine engine;
+            QStringList warnings;
+            QQuickWindow *window = openWindow(backend, voice, engine, warnings);
+            QVERIFY(window);
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+
+            auto *transcript = item(window->contentItem(), "transcript");
+            QVERIFY(transcript);
+            QVERIFY(!transcript->isVisible());
+            QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        }
     }
 };
 

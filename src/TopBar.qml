@@ -108,10 +108,11 @@ Rectangle {
             onClicked: win.closeCurrent()
         }
         // The Supervisor: opens its panel beside the terminal. A dot while
-        // its voice is on.
+        // its voice is on. In horizontal tab mode these live in AgentTabBar.
         FlatButton {
             id: supervisorButton
             objectName: "supervisorButton"
+            visible: !win.horizontalTabs
             label: qsTr("Supervisor")
             checked: win.transcriptOpen
             onClicked: win.transcriptOpen ? win.closeSupervisor() : win.openSupervisor()
@@ -129,8 +130,11 @@ Rectangle {
             ToolTip.text: qsTr("Ask about or tell any agent, typed or by voice (%1)").arg(win.keyLabel("Ctrl+Shift+S"))
         }
         FlatButton {
+            objectName: "helpButton"
+            visible: !win.horizontalTabs
             implicitWidth: 34
             label: "?"
+            description: qsTr("Keyboard shortcuts")
             onClicked: win.helpVisible = true
         }
     }

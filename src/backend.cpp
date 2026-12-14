@@ -456,6 +456,14 @@ void Backend::setTabLayout(const QString &layout) {
     rebuild();
 }
 
+void Backend::setSupervisorOpen(bool open) {
+    if (open == m_supervisorOpen)
+        return;
+    m_supervisorOpen = open;
+    emit supervisorOpenChanged();
+    m_saveLater.start();
+}
+
 void Backend::create(const QString &hostKey, const QString &agent, const QString &directory, const QString &name,
                      bool skipPermissions) {
     createAgent(hostKey, agent, directory, name, skipPermissions,
@@ -989,6 +997,7 @@ void Backend::load() {
     for (const QJsonValue &val : state.value("tabOrder").toArray())
         if (const QString k = val.toString(); !k.isEmpty())
             m_tabOrder << k;
+    m_supervisorOpen = state.value("supervisorOpen").toBool(false);
 }
 
 void Backend::save() {
@@ -1019,7 +1028,7 @@ void Backend::save() {
         }
     }
     QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
-                      {"hosts", remotes}, {"seen", seen}};
+                      {"hosts", remotes}, {"seen", seen}, {"supervisorOpen", m_supervisorOpen}};
     if (!m_tabOrder.isEmpty())
         state.insert("tabOrder", QJsonArray::fromStringList(m_tabOrder));
     if (Session *shown = m_sessions.value(m_current); shown && shown->host())

@@ -29,6 +29,7 @@ class Backend : public QObject {
     Q_PROPERTY(int fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged)
     Q_PROPERTY(qreal scrollSpeed READ scrollSpeed WRITE setScrollSpeed NOTIFY scrollSpeedChanged)
     Q_PROPERTY(QString tabLayout READ tabLayout WRITE setTabLayout NOTIFY tabLayoutChanged)
+    Q_PROPERTY(bool supervisorOpen READ supervisorOpen WRITE setSupervisorOpen NOTIFY supervisorOpenChanged)
     Q_PROPERTY(QString lastAgent READ lastAgent NOTIFY lastAgentChanged)
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
     // The computer the last agent was started on.
@@ -60,6 +61,8 @@ public:
     void setScrollSpeed(qreal speed);
     QString tabLayout() const { return m_tabLayout; }
     void setTabLayout(const QString &layout);
+    bool supervisorOpen() const { return m_supervisorOpen; }
+    void setSupervisorOpen(bool open);
     QString lastAgent() const { return m_lastAgent; }
     QList<QObject *> hosts() const;
     QString lastHost() const { return m_lastHost; }
@@ -118,6 +121,7 @@ signals:
     void fontSizeChanged();
     void scrollSpeedChanged();
     void tabLayoutChanged();
+    void supervisorOpenChanged();
     void lastAgentChanged();
     void hostsChanged();
     void lastHostChanged();
@@ -165,6 +169,7 @@ private:
     int m_fontSize = 14;
     qreal m_scrollSpeed = 1.0;
     QString m_tabLayout = QStringLiteral("vertical");
+    bool m_supervisorOpen = false;
     QString m_lastAgent = QStringLiteral("claude");
     QString m_lastHost = QStringLiteral("local");
     // Other computers' agents as last seen, by computer: from window.json.

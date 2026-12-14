@@ -165,7 +165,7 @@ Rectangle {
               run: () => win.openSupervisor() },
             { title: voice.voiceOn ? qsTr("Supervisor voice off") : qsTr("Supervisor voice on"),
               words: "supervisor voice talk speak microphone listen", keys: "Ctrl+Shift+Space",
-              run: () => { voice.toggle(); if (voice.voiceOn) win.transcriptOpen = true } },
+              run: () => { voice.toggle(); if (voice.voiceOn) backend.supervisorOpen = true } },
             { title: win.showSidebar ? qsTr("Hide the sidebar") : qsTr("Show the sidebar"),
               words: "sidebar list panel toggle", keys: "Ctrl+\\",
               enabled: !win.horizontalTabs,
