@@ -246,8 +246,10 @@ void Theme::reload() {
     Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
     if (palette.colors.isEmpty() && m_followSystem) {
         bool sysLight = false;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
         if (auto *hints = QGuiApplication::styleHints())
             sysLight = hints->colorScheme() == Qt::ColorScheme::Light;
+#endif
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
         const QColor sysAccent = QGuiApplication::palette().color(QPalette::Active, QPalette::Accent);
 #else

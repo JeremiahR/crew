@@ -161,9 +161,12 @@ Rectangle {
     Menu {
         id: tailscaleMenu
         objectName: "tailscaleMenu"
-        popupType: Popup.Item
         padding: 4
         implicitWidth: 260
+        Component.onCompleted: {
+            if ("popupType" in tailscaleMenu && Popup.Item !== undefined)
+                tailscaleMenu.popupType = Popup.Item
+        }
         onClosed: if (dialog.addingHost) hostField.forceActiveFocus()
         background: Rectangle {
             implicitWidth: 260
