@@ -34,6 +34,8 @@ struct Agent {
     QString question;
     bool focused = false;
     QJsonObject observation;
+    // Short tail of the already-attached terminal screen (sync, zero RPC).
+    QString screenTail;
 };
 
 // A spoken name, made comparable: lower case, without a leading "the" or a
@@ -48,8 +50,9 @@ QList<int> match(const QString &spoken, const QList<Agent> &agents);
 // drops data or publishes: the supervisor reads those back first.
 bool destructive(const QString &text);
 
-// The five tools' declarations, as SPEC.md gives them.
+// The tools' declarations, as SPEC.md gives them (Live API and standard text API).
 QJsonArray declarations();
+QJsonArray textDeclarations();
 // prompt.md, followed by who's there.
 QString instruction(const QList<Agent> &agents);
 // Names, folders and computers, for speech recognition.

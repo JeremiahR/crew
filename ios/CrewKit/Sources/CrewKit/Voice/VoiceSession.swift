@@ -10,6 +10,14 @@ public protocol VoiceSocket: AnyObject {
     func close()
 }
 
+/// A fast streaming text client (Gemini `streamGenerateContent?alt=sse`) used
+/// for typed Supervisor turns when voice is off. Returns a cancel closure.
+public protocol VoiceTextClient: AnyObject {
+    func stream(apiKey: String, body: JSON,
+                onEvent: @escaping (JSON) -> Void,
+                onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void
+}
+
 /// What the mic button shows.
 public enum VoiceState: Equatable, Sendable {
     case off
@@ -84,6 +92,7 @@ public final class VoiceSession {
     public var onInterrupted: (() -> Void)?
 
     private let makeSocket: (_ apiKey: String) -> VoiceSocket
+    private let textClient: VoiceTextClient?
     private let after: (TimeInterval, @escaping () -> Void) -> Void
     private let now: () -> Date
     /// Where the socket's callbacks are brought back to.
@@ -96,6 +105,12 @@ public final class VoiceSession {
     private var handle: String?
     private var usedHandle = false
     private var failures = 0
+    private var cancelText: (() -> Void)?
+    private var textBusy = false
+    private var textGen = 0
+    private var textDepth = 0
+    private var chatHistory: [JSON] = []
+    private var turnModelParts: [JSON] = []
 
     private var pendingCalls: [String: String] = [:]  // id → name
     /// For the diagnostics line: audio chunks sent, messages from Gemini,
@@ -117,6 +132,8 @@ public final class VoiceSession {
     private var dirtyScreens: [String: Date] = [:]
     /// Last screen tail sent to Gemini for each agent id (for deduplication).
     private var lastSentScreen: [String: String] = [:]
+    private var lastSilentAt: [String: Date] = [:]
+    private var silentSinceTurn = 0
     private var lastFocusedAgent: String?
     private var readingAnnouncement = false
     private var readingScreenUpdate = false
@@ -127,6 +144,10 @@ public final class VoiceSession {
     public static let quietAfterSupervisor: TimeInterval = 0.5
     /// How long terminal output must settle before pushing a silent screen update.
     public static let screenSettleDelay: TimeInterval = 2.5
+    /// Longest to wait for a screen read before dispatching a typed turn.
+    public static let screenAttachTimeout: TimeInterval = 0.15
+    /// Minimum cooldown between silent screen pushes for the same agent.
+    public static let silentScreenCooldown: TimeInterval = 10
     /// Longest to show "thinking" for a reply that doesn't come.
     public static let replyTimeout: TimeInterval = 12
 
@@ -138,11 +159,13 @@ public final class VoiceSession {
                 after: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, block in
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: block)
                 },
+                textClient: VoiceTextClient? = nil,
                 makeSocket: @escaping (_ apiKey: String) -> VoiceSocket) {
         self.tools = tools
         self.queue = queue
         self.now = now
         self.after = after
+        self.textClient = textClient
         self.makeSocket = makeSocket
         tools.onAction = { [weak self] text in self?.append(.action, text, open: false) }
         tools.onActed = { [weak self] id in self?.scheduleScreenUpdate(id, delay: Self.screenSettleDelay) }
@@ -165,15 +188,23 @@ public final class VoiceSession {
         handle = nil
         dirtyScreens.removeAll()
         lastSentScreen.removeAll()
+        lastSilentAt.removeAll()
+        silentSinceTurn = 0
         lastFocusedAgent = tools.source?.focusedAgent
         readingAnnouncement = false
         readingScreenUpdate = false
         _ = tools.update()
-        connect()
+        if voiceOn || textClient == nil {
+            connect()
+        } else {
+            updateState()
+        }
     }
 
     public func stop() {
         configuration = nil
+        abortTextRequest()
+        chatHistory.removeAll()
         dropSocket()
         handle = nil
         pendingCalls.removeAll()
@@ -181,6 +212,8 @@ public final class VoiceSession {
         outbox.removeAll()
         dirtyScreens.removeAll()
         lastSentScreen.removeAll()
+        lastSilentAt.removeAll()
+        silentSinceTurn = 0
         lastFocusedAgent = nil
         readingAnnouncement = false
         readingScreenUpdate = false
@@ -212,8 +245,14 @@ public final class VoiceSession {
             onClose: { [weak self] code, reason in self?.onQueue { $0.closed(code: code, reason: reason, generation: current) } })
         usedHandle = handle != nil
         let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
-        let instruction = configuration.prompt + "\n\n" + tools.roster()
+        var instruction = configuration.prompt + "\n\n" + tools.roster()
             + "\n\nAlways speak \(language.name) (\(language.code)), and expect the person to speak it too."
+        if handle == nil {
+            let recent = recentTranscriptContext()
+            if !recent.isEmpty {
+                instruction += "\n\nRecent conversation context:\n\(recent)"
+            }
+        }
         send(GeminiLive.setup(instruction: instruction, voice: configuration.voice,
                               vocabulary: tools.vocabulary(), handle: handle,
                               declarations: configuration.declarations ?? GeminiLive.toolDeclarations,
@@ -327,6 +366,7 @@ public final class VoiceSession {
             updateState()
         case .inputTranscription(let text):
             lastSpeech = now()
+            silentSinceTurn = 0
             heardPieces += 1
             append(.you, text)
         case .interrupted:
@@ -383,20 +423,28 @@ public final class VoiceSession {
     public func setVoiceOn(_ on: Bool) {
         guard on != voiceOn else { return }
         voiceOn = on
-        if !on {
+        if on {
+            abortTextRequest()
+            if socket == nil, configuration != nil {
+                connect()
+            }
+        } else {
             if playing || state == .speaking { onInterrupted?() }
             playing = false
             if ready { send(GeminiLive.audioStreamEnd) }
+            syncChatHistoryFromTranscript()
         }
         updateState()
     }
 
     /// Sends a typed message to the supervisor, expanding `@mentions` to name
     /// the exact agent(s) and attaching the current screen tail when changed.
-    /// Queues until setup finishes if still connecting.
+    /// Uses the fast streaming text client when voice is off (if configured),
+    /// otherwise sends over the active Live session.
     public func sendText(_ typed: String) {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        silentSinceTurn = 0
         append(.you, text, open: false)
         let agents = tools.source?.voiceAgents ?? []
         let resolved = VoiceSession.resolveMentions(text, agents: agents)
@@ -410,8 +458,13 @@ public final class VoiceSession {
             target = nil
         }
 
+        let useFastText = !voiceOn && textClient != nil
         let dispatch: (String) -> Void = { [weak self] message in
             guard let self, self.isOn else { return }
+            if useFastText {
+                self.sendTextHTTP(message)
+                return
+            }
             if self.ready {
                 self.send(GeminiLive.text(message))
                 self.awaitingReplySince = self.now()
@@ -426,16 +479,178 @@ public final class VoiceSession {
             return
         }
         let current = generation
-        source.readScreen(target.id) { [weak self] lines in
+        var fired = false
+        let finish: ([String]?) -> Void = { [weak self] lines in
+            guard !fired else { return }
+            fired = true
             guard let self, self.isOn, self.generation == current else { return }
             var message = baseMessage
             let tail = VoiceTools.lastLines(lines ?? [], 30)
             if !tail.isEmpty, tail != self.lastSentScreen[target.id] {
                 self.lastSentScreen[target.id] = tail
                 self.dirtyScreens.removeValue(forKey: target.id)
+                self.lastSilentAt.removeValue(forKey: target.id)
                 message += "\n\n[crew] Current screen of \(target.name) (on \(target.computer)):\n\(tail)"
             }
             dispatch(message)
+        }
+        after(Self.screenAttachTimeout) { finish(nil) }
+        source.readScreen(target.id, completion: finish)
+    }
+
+    private func abortTextRequest() {
+        textGen += 1
+        textBusy = false
+        turnModelParts.removeAll()
+        let cancel = cancelText
+        cancelText = nil
+        cancel?()
+    }
+
+    private func syncChatHistoryFromTranscript() {
+        var seeded: [JSON] = []
+        for line in transcript.suffix(12) {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let role: String
+            switch line.role {
+            case .you: role = "user"
+            case .supervisor: role = "model"
+            case .action, .notice: continue
+            }
+            if seeded.isEmpty && role != "user" { continue }
+            seeded.append(["role": .string(role), "parts": [["text": .string(text)]]])
+        }
+        if !seeded.isEmpty { chatHistory = seeded }
+    }
+
+    private func recentTranscriptContext() -> String {
+        transcript.suffix(8).compactMap { line -> String? in
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            switch line.role {
+            case .you: return "User: \(text)"
+            case .supervisor: return "Supervisor: \(text)"
+            case .action, .notice: return nil
+            }
+        }.joined(separator: "\n")
+    }
+
+    private func sendTextHTTP(_ message: String) {
+        guard let configuration, textClient != nil else { return }
+        abortTextRequest()
+        if socket != nil && !voiceOn {
+            dropSocket()
+            handle = nil
+        }
+        chatHistory.append(["role": "user", "parts": [["text": .string(message)]]])
+        if chatHistory.count > 24 { chatHistory.removeFirst(chatHistory.count - 24) }
+        while let first = chatHistory.first {
+            let isFuncResp = !first["parts"][0]["functionResponse"].isNull
+            if first["role"].string == "user" && !isFuncResp { break }
+            chatHistory.removeFirst()
+        }
+        textBusy = true
+        textDepth = 0
+        updateState()
+        startTextRequest(gen: textGen, configuration: configuration)
+    }
+
+    private func startTextRequest(gen: Int, configuration: Configuration) {
+        guard gen == textGen, let textClient else { return }
+        let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
+        let instruction = configuration.prompt + "\n\n" + tools.roster()
+            + "\n\nAlways reply in \(language.name) (\(language.code))."
+        let decls = GeminiLive.textDeclarations(from: configuration.declarations ?? GeminiLive.toolDeclarations)
+        let body: JSON = [
+            "systemInstruction": ["parts": [["text": .string(instruction)]]],
+            "tools": [["functionDeclarations": decls]],
+            "contents": .array(chatHistory),
+            "generationConfig": ["thinkingConfig": ["thinkingLevel": "MINIMAL"]],
+        ]
+        turnModelParts.removeAll()
+        cancelText = textClient.stream(
+            apiKey: configuration.apiKey,
+            body: body,
+            onEvent: { [weak self] event in
+                self?.onQueue { session in
+                    guard session.textGen == gen else { return }
+                    session.handleTextEvent(event)
+                }
+            },
+            onComplete: { [weak self] result in
+                self?.onQueue { session in
+                    guard session.textGen == gen else { return }
+                    session.cancelText = nil
+                    session.handleTextComplete(result, gen: gen, configuration: configuration)
+                }
+            }
+        )
+    }
+
+    private func handleTextEvent(_ event: JSON) {
+        let parts = event["candidates"][0]["content"]["parts"].array
+        for part in parts {
+            let isThought = part["thought"].bool == true
+            if let text = part["text"].string, !isThought {
+                if !text.isEmpty { append(.supervisor, text) }
+                if part["thoughtSignature"].isNull,
+                   let lastIdx = turnModelParts.indices.last,
+                   let prevText = turnModelParts[lastIdx]["text"].string,
+                   turnModelParts[lastIdx]["thought"].bool != true,
+                   turnModelParts[lastIdx]["thoughtSignature"].isNull {
+                    turnModelParts[lastIdx] = ["text": .string(prevText + text)]
+                    continue
+                }
+            }
+            turnModelParts.append(part)
+        }
+    }
+
+    private func handleTextComplete(_ result: Result<Void, Error>, gen: Int, configuration: Configuration) {
+        switch result {
+        case .failure(let error):
+            textBusy = false
+            closeLines()
+            setState(.error(error.localizedDescription))
+            return
+        case .success:
+            break
+        }
+        if !turnModelParts.isEmpty {
+            chatHistory.append(["role": "model", "parts": .array(turnModelParts)])
+        }
+        let calls: [JSON] = turnModelParts.compactMap { part -> JSON? in
+            let fc = part["functionCall"]
+            guard !fc.isNull else { return nil }
+            return fc
+        }
+        guard !calls.isEmpty, textDepth < 6 else {
+            textBusy = false
+            closeLines()
+            updateState()
+            return
+        }
+        textDepth += 1
+        var responses = Array<JSON>(repeating: .null, count: calls.count)
+        var remaining = calls.count
+        for (index, fc) in calls.enumerated() {
+            let name = fc["name"].string ?? ""
+            let args = fc["args"].isNull ? JSON.object([:]) : fc["args"]
+            let callId = fc["id"].string
+            tools.run(name, args) { [weak self] response in
+                self?.onQueue { session in
+                    guard session.textGen == gen else { return }
+                    var fr: [String: JSON] = ["name": .string(name), "response": response]
+                    if let callId, !callId.isEmpty { fr["id"] = .string(callId) }
+                    responses[index] = ["functionResponse": .object(fr)]
+                    remaining -= 1
+                    if remaining == 0 {
+                        session.chatHistory.append(["role": "user", "parts": .array(responses)])
+                        session.startTextRequest(gen: gen, configuration: configuration)
+                    }
+                }
+            }
         }
     }
 
@@ -578,6 +793,8 @@ public final class VoiceSession {
         guard focused != lastFocusedAgent else { return }
         lastFocusedAgent = focused
         if let focused, !focused.isEmpty {
+            lastSilentAt.removeValue(forKey: focused)
+            silentSinceTurn = 0
             scheduleScreenUpdate(focused, delay: 0.3)
         }
     }
@@ -650,8 +867,15 @@ public final class VoiceSession {
     private func flushScreenUpdates() {
         guard ready, !paused, !playing, !modelTurn, pendingCalls.isEmpty, awaitingReplySince == nil,
               !readingAnnouncement, !readingScreenUpdate, !dirtyScreens.isEmpty else { return }
+        guard silentSinceTurn < 3 else { return }
         let currentTime = now()
-        guard let readyId = dirtyScreens.first(where: { $0.value <= currentTime })?.key else { return }
+        guard let readyId = dirtyScreens.first(where: { id, due in
+            guard due <= currentTime else { return false }
+            if let last = lastSilentAt[id], currentTime.timeIntervalSince(last) < Self.silentScreenCooldown {
+                return false
+            }
+            return true
+        })?.key else { return }
         dirtyScreens.removeValue(forKey: readyId)
         guard let source = tools.source,
               let target = source.voiceAgents.first(where: { $0.id == readyId }) else { return }
@@ -661,9 +885,12 @@ public final class VoiceSession {
             guard let self else { return }
             self.readingScreenUpdate = false
             guard self.ready, self.generation == current else { return }
-            let tail = VoiceTools.lastLines(lines ?? [], 25)
+            var tail = VoiceTools.lastLines(lines ?? [], 15)
+            if tail.count > 1200 { tail = String(tail.suffix(1200)) }
             guard !tail.isEmpty, tail != self.lastSentScreen[target.id] else { return }
             self.lastSentScreen[target.id] = tail
+            self.lastSilentAt[target.id] = self.now()
+            self.silentSinceTurn += 1
             self.send(GeminiLive.context("[crew] Screen update for \(target.name) (on \(target.computer)):\n\(tail)"))
         }
     }
@@ -674,7 +901,14 @@ public final class VoiceSession {
 
     private func updateState() {
         guard configuration != nil else { return }
-        if socket == nil { return }
+        if textBusy {
+            setState(.thinking)
+            return
+        }
+        guard socket != nil else {
+            setState(.off)
+            return
+        }
         if !ready {
             setState(.connecting)
         } else if playing {

@@ -34,7 +34,13 @@ activity/kind/msg) and already send (input bytes).
 {"setup": {
   "model": "models/gemini-4-live",
   "generationConfig": {"responseModalities": ["AUDIO"],
+    "thinkingConfig": {"thinkingLevel": "MINIMAL"},
     "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}}}},
+  "realtimeInputConfig": {"automaticActivityDetection": {
+    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+    "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+    "silenceDurationMs": 350
+  }},
   "systemInstruction": {"parts": [{"text": "<prompt.md>\n\n<agent roster, see below>"}]},
   "tools": [{"functionDeclarations": [ …the eight tools below, each with "behavior": "NON_BLOCKING"… ]}],
   "inputAudioTranscription": {"customVocabulary": ["crew", "auneme", …]},
@@ -100,10 +106,12 @@ All take agent references as spoken: resolve them with the matching rules
 below. On no match return `{"error": "no agent called X", "agents": [names]}`;
 on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "monorepo on devbox"]}`.
 
-1. `list_agents()` → `{"agents": [{"name", "agent" ("Claude Code"|"Codex"|"agy"), "folder", "computer", "state", "question"?, "focused": bool}], "computers": [{"name", "connected": bool, "recent": [paths]}]}`.
+1. `list_agents()` → `{"agents": [{"name", "agent" ("Claude Code"|"Codex"|"agy"), "folder", "computer", "state", "question"?, "focused": bool, "screen_tail"?: "<last ~8 non-blank lines when already cached locally>"}], "computers": [{"name", "connected": bool, "recent": [paths]}]}`.
    `state` is one of `needs you`, `working`, `done`, `idle`, `not started`,
    `exited`, `unreachable`, from the session's phase/activity. `question` is
-   the activity message when it needs you.
+   the activity message when it needs you. `screen_tail` is populated
+   synchronously from already-attached screens (zero RPC overhead) so status
+   briefings rarely need a follow-up `read`.
 2. `read(agent, lines?)` → `{"name", "state", "question"?, "screen": "<last N non-blank lines of the visible screen, default 40, max 120, right-trimmed>"}`.
 3. `say(agent, text)` → types `text` into the agent as a bracketed paste
    (`ESC[200~ … ESC[201~` when the terminal has bracketed paste on, else
@@ -175,8 +183,17 @@ read-back); false negatives aren't.
 ## Typed messages
 
 The person can type to the supervisor as well as talk, in the same session;
-voice is a mode of it, not the whole of it. A typed message goes as a turn of
-its own, exactly as typed:
+voice is a mode of it, not the whole of it.
+
+- **When voice is off:** typed turns stream over HTTPS SSE against a fast text
+  model (`models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse`,
+  `thinkingConfig.thinkingLevel: "MINIMAL"`, same eight tool declarations
+  without Live-only `"behavior": "NON_BLOCKING"`), refreshing the agent roster
+  in `systemInstruction` on every turn so replies complete in ~1 s instead of
+  being paced at 1× spoken audio speed. Recent transcript turns carry over
+  when switching between typed and voice modes.
+- **When voice is on (or Live fallback):** a typed message goes as a Live turn
+  of its own:
 
 ```json
 {"clientContent": {"turns": [{"role": "user", "parts": [{"text": "Close @hetzner"}]}], "turnComplete": true}}
@@ -186,9 +203,8 @@ its own, exactly as typed:
 each one found, so a name with spaces or a near-miss can't be misread:
 `[crew] @hetzner is the agent Hetzner (Claude Code, ~, on hetzner).` A mention
 is the longest agent name right after the `@` (case ignored), else the word
-after it matched as a spoken name is. With voice off the session is the same,
-with no audio sent and the audio that comes not played: what it says is read
-from `outputTranscription`.
+after it matched as a spoken name is. Screen attachment on typed sends uses a
+150 ms timeout so slow remote reads never block dispatch.
 
 ## Announcements and screen awareness
 
@@ -209,12 +225,14 @@ Watch every session's state and rendered output:
   own instruction just caused within 3 s (they know).
 - **User turn context:** When the person types a message, attach the last ~30
   non-blank lines of the `@mentioned` (or focused) agent's screen if it changed
-  since last sent.
-- **Silent debounced screen updates:** While the session is active, watch the
-  focused agent and any agent recently acted on. After rendered output settles
-  for ~2.5 s (or ~0.3 s after switching focus), send the changed screen tail
-  with `"turnComplete": false` so the supervisor stays current without speaking
-  unprompted.
+  since last sent (bounded by a 150 ms screen-read timeout).
+- **Silent debounced screen updates:** While the Live session is active, watch
+  the focused agent and any agent recently acted on. After rendered output
+  settles for ~2.5 s (or ~0.3 s after switching focus), send a bounded screen
+  tail (up to 15 lines / ~1,200 chars) with `"turnComplete": false` so the
+  supervisor stays current without speaking unprompted. Throttle repeated
+  silent pushes for the same agent (10 s cooldown, max 3 pushes between user
+  turns) so long builds don't bloat the Live context window.
 
 ## States the UI shows
 

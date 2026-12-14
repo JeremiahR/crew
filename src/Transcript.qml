@@ -98,13 +98,13 @@ Rectangle {
             Text {
                 objectName: "voiceStatus"
                 Layout.fillWidth: true
-                text: !voice.voiceOn ? qsTr("Voice off")
+                text: !voice.voiceOn ? (voice.state === "thinking" ? qsTr("Thinking") : qsTr("Voice off"))
                     : voice.muted ? qsTr("Muted")
                     : voice.state === "connecting" ? qsTr("Connecting…")
                     : voice.state === "speaking" ? qsTr("Speaking")
                     : voice.state === "thinking" ? qsTr("Thinking")
                     : qsTr("Listening")
-                color: voice.voiceOn ? win.ink : win.dim
+                color: (voice.voiceOn || voice.state === "thinking") ? win.ink : win.dim
                 font.pixelSize: 13
                 elide: Text.ElideRight
             }

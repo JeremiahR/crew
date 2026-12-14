@@ -151,7 +151,10 @@ struct TranscriptView: View {
                 }
                 .listStyle(.plain)
                 .scrollDismissesKeyboard(.interactively)
-                .onAppear { scrollToBottom(reader, animated: false) }
+                .onAppear {
+                    voice.warmUp()
+                    scrollToBottom(reader, animated: false)
+                }
                 .onChange(of: voice.transcript.last?.id) { _, _ in scrollToBottom(reader, animated: true) }
                 .onChange(of: voice.transcript.last?.text) { _, _ in scrollToBottom(reader, animated: false) }
                 .onChange(of: showThinking) { _, _ in scrollToBottom(reader, animated: true) }

@@ -12,6 +12,8 @@
 #include "voicetools.h"
 
 class ConfigStore;
+class QNetworkAccessManager;
+class QNetworkReply;
 class QWebSocket;
 class Speaker;
 class VoiceInput;
@@ -56,6 +58,9 @@ class Voice : public QObject {
 public:
     struct Options {
         QUrl url;
+        // Fast streaming text endpoint (SSE) used for typed messages while
+        // voice is off. Empty falls back to the Live WebSocket.
+        QUrl textUrl;
         // Empty: GEMINI_API_KEY, else the key file.
         QString key;
         QString keyFile;
@@ -127,6 +132,10 @@ public:
     Q_INVOKABLE void start();
     // Ends the conversation, voice and all.
     Q_INVOKABLE void stop();
+    // Pre-warms TLS to Gemini when the Supervisor panel opens.
+    Q_INVOKABLE void warmUp();
+    // Keeps an idle Live connection warm briefly after closing the panel.
+    Q_INVOKABLE void cooldown();
     // Voice on or off; the conversation starts with it if need be, and goes
     // on typed when it's turned off.
     Q_INVOKABLE void toggle() { setVoiceOn(!m_voiceOn); }
@@ -184,6 +193,12 @@ private:
     void scheduleScreenUpdate(const QString &id, qint64 delayMs);
     void tell(const QString &text);
     void tellSilent(const QString &text);
+    void sendTextHttp(const QString &text);
+    void startTextRequest(int gen);
+    void consumeTextSse(int gen, bool finalChunk);
+    void abortTextRequest();
+    void syncChatHistoryFromTranscript();
+    QString recentTranscriptContext() const;
     void note(const QString &who, const QString &text, bool append = false);
     void endTurn();
 
@@ -195,6 +210,15 @@ private:
     QPointer<QWebSocket> m_socket;
     QPointer<VoiceInput> m_input;
     Speaker *m_speaker = nullptr;
+    QNetworkAccessManager *m_nam = nullptr;
+    QPointer<QNetworkReply> m_textReply;
+    QByteArray m_textBuf;
+    QJsonArray m_chatHistory;
+    QJsonArray m_turnModelParts;
+    bool m_textBusy = false;
+    int m_textGen = 0;
+    int m_textDepth = 0;
+    QTimer m_cooldown;
 
     QString m_state = QStringLiteral("off"), m_error;
     bool m_on = false, m_ready = false, m_failed = false;
@@ -224,6 +248,8 @@ private:
     // Screen awareness: debounced dirty terminals and last text sent per agent.
     QHash<QString, qint64> m_dirtyScreens;
     QHash<QString, QString> m_lastSentScreen;
+    QHash<QString, qint64> m_lastSilentAt;
+    int m_silentSinceTurn = 0;
     QString m_lastFocusedId;
 
     QVariantList m_transcript;

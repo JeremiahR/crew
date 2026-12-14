@@ -357,7 +357,7 @@ Speaker::Speaker(QObject *parent) : QObject(parent) {
         if (QMediaDevices::defaultAudioOutput() != m_current)
             open();
     });
-    m_timer.setInterval(20);
+    m_timer.setInterval(15);
     connect(&m_timer, &QTimer::timeout, this, &Speaker::feed);
 }
 
@@ -383,7 +383,7 @@ bool Speaker::open() {
         m_resampler = std::make_unique<voiceaudio::Resampler>(voiceaudio::outputRate, m_format.sampleRate());
     m_sink = new QAudioSink(device, m_format, this);
     // Enough to ride out a busy moment, little enough to stop quickly.
-    m_sink->setBufferSize(m_format.bytesForDuration(200000));
+    m_sink->setBufferSize(m_format.bytesForDuration(80000));
     if (!m_queue.isEmpty()) {
         m_device = m_sink->start();
         feed();
@@ -456,7 +456,7 @@ void Speaker::feed() {
     // Done once everything handed over has been heard.
     if (m_queue.isEmpty() && m_ready.isEmpty()
         && (m_sink->state() == QAudio::IdleState || m_sink->bytesFree() >= m_sink->bufferSize())) {
-        if (++m_idleTicks >= 2) {
+        if (++m_idleTicks >= 1) {
             m_timer.stop();
             setPlaying(false);
         }

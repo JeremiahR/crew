@@ -109,3 +109,70 @@ final class GeminiSocket: NSObject, VoiceSocket, URLSessionWebSocketDelegate, @u
         }
     }
 }
+
+/// Fast streaming SSE client for Gemini `streamGenerateContent` (typed mode).
+/// Reuses a single URLSession so HTTP/2 + TLS connections stay warm across turns.
+final class GeminiTextClient: VoiceTextClient, @unchecked Sendable {
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 25
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config)
+    }()
+
+    struct ClientError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    func stream(apiKey: String, body: JSON,
+                onEvent: @escaping (JSON) -> Void,
+                onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
+        var request = URLRequest(url: GeminiLive.textURL)
+        request.httpMethod = "POST"
+        request.setValue(apiKey, forHTTPHeaderField: GeminiLive.keyHeader)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.text.utf8)
+
+        let task = Task {
+            do {
+                let (bytes, response) = try await session.bytes(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                    var bodyData = Data()
+                    for try await byte in bytes {
+                        bodyData.append(byte)
+                        if bodyData.count >= 8192 { break }
+                    }
+                    if http.statusCode == 401 || http.statusCode == 403 {
+                        onComplete(.failure(ClientError(message: "Gemini didn't accept the API key. Check it in Settings.")))
+                    } else if let err = try? JSON.parse(bodyData), let msg = err["error"]["message"].string, !msg.isEmpty {
+                        onComplete(.failure(ClientError(message: "Gemini request failed: \(msg)")))
+                    } else {
+                        onComplete(.failure(ClientError(message: "Gemini request failed (HTTP \(http.statusCode)).")))
+                    }
+                    return
+                }
+                for try await line in bytes.lines {
+                    if Task.isCancelled { return }
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("data:") else { continue }
+                    let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    guard !payload.isEmpty, payload != "[DONE]" else { continue }
+                    if let event = try? JSON.parse(Data(payload.utf8)) {
+                        onEvent(event)
+                    }
+                }
+                if !Task.isCancelled {
+                    onComplete(.success(()))
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled {
+                    onComplete(.failure(ClientError(message: "Gemini request failed: \(error.localizedDescription)")))
+                }
+            }
+        }
+        return { task.cancel() }
+    }
+}

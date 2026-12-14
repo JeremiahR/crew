@@ -136,6 +136,17 @@ QJsonArray declarations() {
     return QJsonDocument::fromJson(found.captured(1).toUtf8()).array();
 }
 
+QJsonArray textDeclarations() {
+    QJsonArray out;
+    for (const QJsonValue &v : declarations()) {
+        QJsonObject obj = v.toObject();
+        // NON_BLOCKING is a Gemini Live-only field; generateContent rejects it.
+        obj.remove(QStringLiteral("behavior"));
+        out.append(obj);
+    }
+    return out;
+}
+
 QString instruction(const QList<Agent> &agents) {
     QFile file(QStringLiteral(":/voice/prompt.md"));
     QString prompt = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).trimmed() : QString();
@@ -232,6 +243,25 @@ QList<voice::Agent> BackendAgents::agents() const {
         }
         agent.observation = session->observation().toJsonObject();
         agent.focused = i == m_backend->current();
+        if (session->hasScreen() && session->cols() > 0) {
+            const int total = session->scrollbackLines() + session->rows();
+            const int stop = qMax(0, total - 120);
+            QStringList tail;
+            for (int line = total - 1; line >= stop && tail.size() < 8; --line) {
+                QString text = session->text(line, 0, line, session->cols() - 1);
+                while (!text.isEmpty() && text.back().isSpace())
+                    text.chop(1);
+                if (!text.trimmed().isEmpty())
+                    tail << text;
+            }
+            if (!tail.isEmpty()) {
+                std::reverse(tail.begin(), tail.end());
+                QString joined = tail.join('\n');
+                if (joined.size() > 600)
+                    joined = joined.right(600);
+                agent.screenTail = joined;
+            }
+        }
         list << agent;
     }
     return list;
@@ -270,7 +300,8 @@ void BackendAgents::screen(const QString &id, std::function<void(const QStringLi
         const int cols = guard->cols();
         if (cols <= 0 || total <= 0)
             return lines;
-        for (int line = total - 1; line >= 0 && lines.size() < 200; --line) {
+        const int stop = qMax(0, total - 600);
+        for (int line = total - 1; line >= stop && lines.size() < 200; --line) {
             QString text = guard->text(line, 0, line, cols - 1);
             while (!text.isEmpty() && text.back().isSpace())
                 text.chop(1);
@@ -307,7 +338,7 @@ void BackendAgents::screen(const QString &id, std::function<void(const QStringLi
         }
     };
     connect(session, &Session::damaged, waiting, once);
-    QTimer::singleShot(2000, waiting, once);
+    QTimer::singleShot(800, waiting, once);
 }
 
 void BackendAgents::say(const QString &id, const QString &text) {
@@ -403,6 +434,8 @@ void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &
                 entry.insert("question", agent.question);
             if (!agent.observation.isEmpty())
                 entry.insert("observation", agent.observation);
+            if (!agent.screenTail.isEmpty())
+                entry.insert("screen_tail", agent.screenTail);
             list.append(entry);
         }
         QJsonArray computers;

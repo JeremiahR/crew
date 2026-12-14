@@ -188,13 +188,13 @@ final class HostModel {
         if !viewAttached.contains(id) && voiceReading[id] == 1 {
             connection.attach(id, rows: Self.readingSize.rows, columns: Self.readingSize.columns)
         }
-        // The snapshot, then a moment for the agent to redraw at this size.
-        for _ in 0..<40 {
+        // The snapshot, then a brief moment for the agent to redraw at this size.
+        for _ in 0..<15 {
             if connection.screens[id]?.hasContent == true { break }
-            try? await Task.sleep(for: .milliseconds(100))
+            try? await Task.sleep(for: .milliseconds(50))
         }
         guard let screen = connection.screens[id], screen.hasContent else { return nil }
-        try? await Task.sleep(for: .milliseconds(400))
+        try? await Task.sleep(for: .milliseconds(150))
         return connection.screens[id].map { Self.extractLines(from: $0, limit: 200) }
     }
 

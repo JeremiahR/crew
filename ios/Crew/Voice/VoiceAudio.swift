@@ -52,8 +52,8 @@ final class VoiceAudio: @unchecked Sendable {
     /// The microphone format the tap was installed with.
     private var tapFormat: AVAudioFormat?
 
-    /// Bytes in a 100 ms chunk at 16 kHz Int16.
-    static let chunkBytes = 3_200
+    /// Bytes in a 40 ms chunk at 16 kHz Int16 (matches desktop and SPEC.md).
+    static let chunkBytes = 1_280
 
     /// A debug build's launch argument, `-CrewVoiceWAV name.wav`: streams
     /// that file (bundled, in Documents, or a full path) in place of the
@@ -355,7 +355,7 @@ private final class Capture: @unchecked Sendable {
     }
 }
 
-/// Streams a WAV file as if it were the microphone: 100 ms every 100 ms,
+/// Streams a WAV file as if it were the microphone: 40 ms every 40 ms,
 /// then silence, so the model hears the person stop.
 private final class FilePump: @unchecked Sendable {
     private let pcm: Data
@@ -398,7 +398,7 @@ private final class FilePump: @unchecked Sendable {
 
     func start() {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "crew.voice.wav"))
-        timer.schedule(deadline: .now() + 0.5, repeating: 0.1)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.04)
         timer.setEventHandler { [weak self] in
             guard let self, !self.hold else { return }
             let size = VoiceAudio.chunkBytes

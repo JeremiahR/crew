@@ -266,10 +266,14 @@ struct FakeAgents : VoiceAgents {
     QString createError;
     // Screens that come a moment later, as an agent not yet shown has.
     bool later = false;
+    // Simulates an unresponsive remote screen read to verify timeout guards.
+    bool hangScreen = false;
 
     QList<voice::Agent> agents() const override { return list; }
     QList<voice::Computer> computers() const override { return hosts; }
     void screen(const QString &id, std::function<void(const QStringList &)> done) override {
+        if (hangScreen)
+            return;
         if (later)
             QTimer::singleShot(20, this, [this, id, done] { done(screens.value(id)); });
         else
@@ -336,6 +340,61 @@ struct FakeGemini : QObject {
     }
     void drop() { socket->abort(); }
     void refuse(const QString &reason) { socket->close(QWebSocketProtocol::CloseCodePolicyViolated, reason); }
+};
+
+// Minimal HTTP/1.1 SSE mock for Gemini streamGenerateContent typed mode.
+struct FakeTextSse : QObject {
+    QTcpServer server;
+    QList<QJsonObject> bodies;
+    QByteArray lastKey;
+    QList<QList<QJsonObject>> queuedReplies;
+
+    FakeTextSse() {
+        server.listen(QHostAddress::LocalHost);
+        connect(&server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                auto handled = std::make_shared<bool>(false);
+                connect(sock, &QTcpSocket::readyRead, this, [this, sock, buf, handled] {
+                    if (*handled)
+                        return;
+                    buf->append(sock->readAll());
+                    const qsizetype sep = buf->indexOf("\r\n\r\n");
+                    if (sep < 0)
+                        return;
+                    const QByteArray head = buf->left(sep);
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &line : head.split('\n')) {
+                        if (line.toLower().startsWith("content-length:"))
+                            contentLen = line.mid(15).trimmed().toLongLong();
+                        else if (line.toLower().startsWith("x-goog-api-key:"))
+                            lastKey = line.mid(15).trimmed();
+                    }
+                    if (buf->size() < sep + 4 + contentLen)
+                        return;
+                    *handled = true;
+                    const QByteArray bodyBytes = buf->mid(sep + 4, contentLen);
+                    bodies << QJsonDocument::fromJson(bodyBytes).object();
+                    QByteArray sse;
+                    if (!queuedReplies.isEmpty()) {
+                        for (const QJsonObject &ev : queuedReplies.takeFirst())
+                            sse += "data: " + QJsonDocument(ev).toJson(QJsonDocument::Compact) + "\n\n";
+                    }
+                    const QByteArray resp =
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
+                        "Content-Length: " + QByteArray::number(sse.size()) + "\r\n\r\n" + sse;
+                    sock->write(resp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+    }
+    QUrl url() const {
+        return QUrl(QStringLiteral("http://127.0.0.1:%1/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse")
+                        .arg(server.serverPort()));
+    }
 };
 
 // Minimal HTTP/1.1 mock Crew hub for SyncClient and Backend tests.
@@ -2086,6 +2145,11 @@ private slots:
         QVERIFY(setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray().contains("auneme"));
         QCOMPARE(setup.value("sessionResumption").toObject(), QJsonObject());
         QCOMPARE(setup.value("generationConfig").toObject().value("responseModalities").toArray(), QJsonArray({"AUDIO"}));
+        QCOMPARE(setup.value("generationConfig").toObject().value("thinkingConfig").toObject().value("thinkingLevel").toString(),
+                 QString("MINIMAL"));
+        QCOMPARE(setup.value("realtimeInputConfig").toObject().value("automaticActivityDetection").toObject()
+                     .value("silenceDurationMs").toInt(),
+                 350);
 
         // No sound before it's ready.
         voice.hear(QByteArray(voiceaudio::chunkBytes, '\0'));
@@ -2373,6 +2437,69 @@ private slots:
         emit agents.screenChanged("a1");
         QTest::qWait(2800);
         QVERIFY(gemini.received.isEmpty());
+    }
+
+    void supervisorStreamsFastTypedRepliesAndTools() {
+        FakeGemini gemini;
+        FakeTextSse sse;
+        FakeAgents agents;
+        voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true, {}, "tests: 63 passed"};
+        voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "idle", {}, false};
+        agents.list = {crew, auneme};
+        agents.hangScreen = true;
+
+        // First SSE turn returns a functionCall with thoughtSignature; second streams text.
+        const auto sseEvent = [](const QJsonArray &parts) {
+            return QJsonObject{
+                {"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", parts}}}}}},
+            };
+        };
+        sse.queuedReplies.append({sseEvent(QJsonArray{QJsonObject{
+            {"functionCall", QJsonObject{{"id", "fc1"}, {"name", "list_agents"}, {"args", QJsonObject{}}}},
+            {"thoughtSignature", QStringLiteral("sig-123")},
+        }})});
+        sse.queuedReplies.append({
+            sseEvent(QJsonArray{QJsonObject{{"text", QStringLiteral("Crew is ")}}}),
+            sseEvent(QJsonArray{QJsonObject{{"text", QStringLiteral("passing tests.")}}}),
+        });
+
+        Voice::Options options;
+        options.url = gemini.url();
+        options.textUrl = sse.url();
+        options.key = "test-key";
+        options.audio = false;
+        Voice voice(&agents, options);
+
+        // Typed message with voice off streams via HTTP SSE, never opens Live WS,
+        // and does not hang even when the screen read never returns.
+        voice.send("What's everyone doing?");
+        QTRY_COMPARE_WITH_TIMEOUT(sse.bodies.size(), 2, 3000);
+        QTRY_COMPARE(voice.state(), QString("off"));
+        QCOMPARE(gemini.connections, 0);
+        QCOMPARE(sse.lastKey, QByteArray("test-key"));
+
+        const QJsonObject firstReq = sse.bodies.at(0);
+        QCOMPARE(firstReq.value("generationConfig").toObject().value("thinkingConfig").toObject()
+                     .value("thinkingLevel").toString(),
+                 QString("MINIMAL"));
+        for (const QJsonValue &v : firstReq.value("tools").toArray().at(0).toObject()
+                                       .value("functionDeclarations").toArray())
+            QVERIFY(!v.toObject().contains("behavior"));
+
+        const QJsonArray secondContents = sse.bodies.at(1).value("contents").toArray();
+        QCOMPARE(secondContents.size(), 3);
+        QCOMPARE(secondContents.at(1).toObject().value("parts").toArray().at(0).toObject()
+                     .value("thoughtSignature").toString(),
+                 QString("sig-123"));
+        const QJsonObject toolResp = secondContents.at(2).toObject().value("parts").toArray().at(0).toObject()
+                                         .value("functionResponse").toObject();
+        QCOMPARE(toolResp.value("name").toString(), QString("list_agents"));
+        QCOMPARE(toolResp.value("response").toObject().value("agents").toArray().at(0).toObject()
+                     .value("screen_tail").toString(),
+                 QString("tests: 63 passed"));
+
+        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("crew"));
+        QCOMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Crew is passing tests."));
     }
 
     void voicePlaysASampleOfAVoice() {

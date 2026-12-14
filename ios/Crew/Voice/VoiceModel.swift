@@ -31,7 +31,9 @@ final class VoiceModel {
         self.app = app
         self.config = config
         source = AppAgents(app: app, config: config)
-        session = VoiceSession(tools: VoiceTools(source: source)) { key in GeminiSocket(apiKey: key) }
+        session = VoiceSession(tools: VoiceTools(source: source), textClient: GeminiTextClient()) { key in
+            GeminiSocket(apiKey: key)
+        }
 
         session.onState = { [weak self] state in
             MainActor.assumeIsolated { self?.stateChanged(state) }
@@ -74,7 +76,12 @@ final class VoiceModel {
         }
     }
 
-    var isOn: Bool { state != .off && !isStoppedError }
+    var isOn: Bool { session.isOn }
+
+    /// Keeps computer connections ready when the Supervisor sheet opens.
+    func warmUp() {
+        app.connectAll()
+    }
 
     /// Current agents across all computers, for `@mention` suggestions.
     var agents: [VoiceAgent] { source.voiceAgents }
@@ -292,11 +299,20 @@ final class AppAgents: VoiceAgentSource {
                 let reachable = host.state == .connected
                 let tellsWaiting = Self.tellsWaiting(host.connection.welcome?.crewdVersion ?? "")
                 return host.agents.map { agent in
-                    VoiceAgent(id: "\(host.computer.id)/\(agent.id)", name: agent.name,
-                               agent: agent.agentName, folder: host.displayPath(agent.directory), computer: host.name,
-                               state: VoiceAgent.state(of: agent, reachable: reachable),
-                               question: agent.message, kind: agent.kind, failed: agent.failed,
-                               tellsWaiting: tellsWaiting, observation: agent.observation)
+                    let screenTail: String
+                    if let screen = host.connection.screens[agent.id], screen.hasContent {
+                        let tail = VoiceTools.lastLines(
+                            (screen.scrollback + screen.screen).suffix(120).map(Rows.text), 8
+                        )
+                        screenTail = tail.count > 600 ? String(tail.suffix(600)) : tail
+                    } else {
+                        screenTail = ""
+                    }
+                    return VoiceAgent(id: "\(host.computer.id)/\(agent.id)", name: agent.name,
+                                      agent: agent.agentName, folder: host.displayPath(agent.directory), computer: host.name,
+                                      state: VoiceAgent.state(of: agent, reachable: reachable),
+                                      question: agent.message, kind: agent.kind, failed: agent.failed,
+                                      tellsWaiting: tellsWaiting, observation: agent.observation, screenTail: screenTail)
                 }
             }
         }

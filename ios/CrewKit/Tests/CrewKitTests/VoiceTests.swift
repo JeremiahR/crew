@@ -90,9 +90,15 @@ final class GeminiLiveTests: XCTestCase {
                                      vocabulary: ["crew", "auneme"], handle: nil)["setup"]
         XCTAssertEqual(setup["model"], "models/gemini-4-live")
         XCTAssertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
+        XCTAssertEqual(setup["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MINIMAL")
         XCTAssertEqual(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore")
+        XCTAssertEqual(setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 350)
+        XCTAssertEqual(setup["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"], "END_SENSITIVITY_HIGH")
         XCTAssertEqual(setup["systemInstruction"]["parts"][0]["text"], "prompt\n\nAgents right now: none.")
         XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 8)
+        for decl in GeminiLive.textDeclarations().array {
+            XCTAssertTrue(decl["behavior"].isNull)
+        }
         XCTAssertEqual(setup["inputAudioTranscription"]["customVocabulary"], ["crew", "auneme"])
         XCTAssertEqual(setup["outputAudioTranscription"], [:])
         XCTAssertEqual(setup["sessionResumption"], [:])
@@ -802,5 +808,117 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertTrue(announcedText.contains("[crew] Current screen of auneme (on omarchy):\nAllow Bash(git push)?\n1. Allow  2. Deny"))
         XCTAssertEqual(session.transcript.last?.role, .notice)
         XCTAssertEqual(session.transcript.last?.text, "auneme needs you: Allow Bash(git push)?")
+    }
+
+    func testFastTypedStreamWithToolsAndScreenTimeout() {
+        final class FakeTextClient: VoiceTextClient {
+            struct Req {
+                let apiKey: String
+                let body: JSON
+                let onEvent: (JSON) -> Void
+                let onComplete: (Result<Void, Error>) -> Void
+            }
+            var requests: [Req] = []
+            var cancelled = 0
+
+            func stream(apiKey: String, body: JSON,
+                        onEvent: @escaping (JSON) -> Void,
+                        onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
+                requests.append(Req(apiKey: apiKey, body: body, onEvent: onEvent, onComplete: onComplete))
+                return { [weak self] in self?.cancelled += 1 }
+            }
+        }
+        final class SlowScreenAgents: FakeAgents {
+            var hangScreen = false
+            override func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) {
+                if hangScreen { return }
+                super.readScreen(id, completion: completion)
+            }
+        }
+
+        let slowAgents = SlowScreenAgents()
+        slowAgents.voiceAgents = FakeAgents.standard().voiceAgents
+        slowAgents.voiceAgents[0].screenTail = "tests: 63 passed"
+        slowAgents.focusedAgent = "o/1"
+        let textClient = FakeTextClient()
+        let tools = VoiceTools(source: slowAgents, now: { [unowned self] in self.clock.time })
+        var fastSockets: [FakeSocket] = []
+        let fastSession = VoiceSession(
+            tools: tools,
+            queue: nil,
+            now: { [unowned self] in self.clock.time },
+            after: { [unowned self] delay, block in self.clock.scheduled.append((self.clock.time + delay, block)) },
+            textClient: textClient,
+            makeSocket: { _ in
+                let s = FakeSocket()
+                fastSockets.append(s)
+                return s
+            }
+        )
+
+        fastSession.start(configuration, voiceOn: false)
+        XCTAssertTrue(fastSockets.isEmpty, "typed mode should not open a Live WebSocket")
+        XCTAssertEqual(fastSession.state, .off)
+
+        // Slow screen read times out at 150ms and dispatches without hanging.
+        slowAgents.hangScreen = true
+        fastSession.sendText("What's everyone doing?")
+        XCTAssertTrue(textClient.requests.isEmpty)
+        clock.advance(0.2)
+        XCTAssertEqual(textClient.requests.count, 1)
+        XCTAssertEqual(fastSession.state, .thinking)
+        let firstReq = textClient.requests[0]
+        XCTAssertEqual(firstReq.apiKey, "k")
+        XCTAssertEqual(firstReq.body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MINIMAL")
+        for decl in firstReq.body["tools"][0]["functionDeclarations"].array {
+            XCTAssertTrue(decl["behavior"].isNull)
+        }
+
+        // Model returns a functionCall with thoughtSignature -> tool runs and next request preserves it.
+        firstReq.onEvent(["candidates": [["content": ["parts": [[
+            "functionCall": ["id": "fc1", "name": "list_agents", "args": [:]],
+            "thoughtSignature": "sig-abc",
+        ]]]]]])
+        firstReq.onComplete(.success(()))
+
+        XCTAssertEqual(textClient.requests.count, 2)
+        let secondContents = textClient.requests[1].body["contents"].array
+        XCTAssertEqual(secondContents.count, 3)
+        XCTAssertEqual(secondContents[1]["parts"][0]["thoughtSignature"], "sig-abc")
+        let toolResp = secondContents[2]["parts"][0]["functionResponse"]
+        XCTAssertEqual(toolResp["name"], "list_agents")
+        XCTAssertEqual(toolResp["response"]["agents"][0]["screen_tail"], "tests: 63 passed")
+
+        // Model streams text chunks -> transcript updates incrementally and returns to .off.
+        textClient.requests[1].onEvent(["candidates": [["content": ["parts": [["text": "Crew is "]]]]]])
+        textClient.requests[1].onEvent(["candidates": [["content": ["parts": [["text": "passing tests."]]]]]])
+        textClient.requests[1].onComplete(.success(()))
+        XCTAssertEqual(fastSession.state, .off)
+        XCTAssertEqual(fastSession.transcript.last?.role, .supervisor)
+        XCTAssertEqual(fastSession.transcript.last?.text, "Crew is passing tests.")
+        XCTAssertTrue(fastSockets.isEmpty)
+    }
+
+    func testSilentScreenUpdateRespectsCooldown() {
+        agents.screens["o/1"] = ["line 1"]
+        agents.focusedAgent = "o/1"
+        session.start(configuration, voiceOn: false)
+        socket.server(#"{"setupComplete": {}}"#)
+        clock.advance(0.4)
+        session.tick()
+        let countAfterFirst = socket.sent("clientContent").count
+        XCTAssertEqual(countAfterFirst, 1)
+
+        // Another screen change 3s later is held by the 10s same-agent cooldown.
+        agents.screens["o/1"] = ["line 2"]
+        session.screenChanged("o/1")
+        clock.advance(3.0)
+        session.tick()
+        XCTAssertEqual(socket.sent("clientContent").count, countAfterFirst)
+
+        // After cooldown elapses, the next update can go through.
+        clock.advance(8.0)
+        session.tick()
+        XCTAssertEqual(socket.sent("clientContent").count, countAfterFirst + 1)
     }
 }

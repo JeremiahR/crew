@@ -12,11 +12,14 @@
 #include <QLocale>
 #include <QJsonDocument>
 #include <QLoggingCategory>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QWebSocket>
+#include <memory>
 
 #if QT_CONFIG(permissions)
 #include <QPermissions>
@@ -56,6 +59,10 @@ Voice::Options Voice::fromEnvironment() {
         "CREW_VOICE_URL",
         QStringLiteral("wss://generativelanguage.googleapis.com/ws/"
                        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")));
+    options.textUrl = QUrl(qEnvironmentVariable(
+        "CREW_TEXT_URL",
+        QStringLiteral("https://generativelanguage.googleapis.com/v1beta/models/"
+                       "gemini-3.5-flash-lite:streamGenerateContent?alt=sse")));
     const QString folder = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/crew";
     options.keyFile = folder + "/gemini.env";
     options.settingsFile = folder + "/voice.json";
@@ -97,6 +104,8 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
         for (const voice::Agent &agent : list) {
             if (agent.focused && agent.id != m_lastFocusedId) {
                 m_lastFocusedId = agent.id;
+                m_lastSilentAt.remove(agent.id);
+                m_silentSinceTurn = 0;
                 scheduleScreenUpdate(agent.id, 300);
                 break;
             }
@@ -121,6 +130,12 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
 
     m_retry.setSingleShot(true);
     connect(&m_retry, &QTimer::timeout, this, &Voice::connectNow);
+    m_cooldown.setSingleShot(true);
+    m_cooldown.setInterval(60000);
+    connect(&m_cooldown, &QTimer::timeout, this, [this] {
+        if (m_on && !m_voiceOn && !m_textBusy && m_calls.isEmpty())
+            stop();
+    });
     m_tick.setInterval(250);
     connect(&m_tick, &QTimer::timeout, this, [this] {
         // A reply that never came shouldn't leave it thinking for good.
@@ -135,6 +150,7 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
 
 Voice::~Voice() {
     m_on = false;
+    abortTextRequest();
     dropSocket();
 }
 
@@ -486,12 +502,30 @@ void Voice::start() {
     setVoiceOn(true);
 }
 
+void Voice::warmUp() {
+    m_cooldown.stop();
+    if (key().isEmpty())
+        return;
+    if (!m_options.textUrl.isEmpty() && m_options.textUrl.scheme() == QLatin1String("https")) {
+        if (!m_nam)
+            m_nam = new QNetworkAccessManager(this);
+        m_nam->connectToHostEncrypted(m_options.textUrl.host(), quint16(m_options.textUrl.port(443)));
+    }
+}
+
+void Voice::cooldown() {
+    if (m_on && !m_voiceOn)
+        m_cooldown.start();
+}
+
 void Voice::setVoiceOn(bool on) {
     if (on == m_voiceOn && (!on || m_on))
         return;
+    m_cooldown.stop();
     m_voiceOn = on;
     emit voiceOnChanged();
     if (on) {
+        abortTextRequest();
         if (!m_on)
             startSession();
         if (m_speaker)
@@ -503,6 +537,7 @@ void Voice::setVoiceOn(bool on) {
             m_speaker->flush();
         if (m_ready)
             send({{"realtimeInput", QJsonObject{{"audioStreamEnd", true}}}});
+        syncChatHistoryFromTranscript();
     }
     updateState();
 }
@@ -523,12 +558,15 @@ void Voice::send(const QString &typed) {
     const QString text = typed.trimmed();
     if (text.isEmpty())
         return;
+    m_cooldown.stop();
+    m_silentSinceTurn = 0;
     note("you", text);
     m_openWho.clear();
     const QList<voice::Agent> agents = m_agents->agents();
     QStringList mentionedIds;
     const QString baseMessage = withMentions(text, agents, &mentionedIds);
-    if (!m_on || m_failed)
+    const bool useFastText = !m_voiceOn && !m_options.textUrl.isEmpty();
+    if (!useFastText && (!m_on || m_failed))
         startSession();
 
     // Attach current screen tail of the first @mentioned agent (or focused
@@ -548,7 +586,11 @@ void Voice::send(const QString &typed) {
             }
     }
 
-    auto dispatch = [this](const QString &msg) {
+    auto dispatch = [this, useFastText](const QString &msg) {
+        if (useFastText) {
+            sendTextHttp(msg);
+            return;
+        }
         if (!m_on)
             return;
         if (m_ready)
@@ -562,20 +604,26 @@ void Voice::send(const QString &typed) {
         return;
     }
 
+    // Bound screen attachment at 150 ms so slow remote reads never stall sending.
+    auto fired = std::make_shared<bool>(false);
     QPointer<Voice> guard(this);
-    m_agents->screen(target.id, [this, guard, target, baseMessage, dispatch](const QStringList &rows) {
-        if (!guard)
+    auto finish = [this, guard, fired, target, baseMessage, dispatch](const QStringList &rows) {
+        if (!guard || *fired)
             return;
+        *fired = true;
         QString message = baseMessage;
         const QString tail = trimScreen(rows, 30);
         if (!tail.isEmpty() && tail != m_lastSentScreen.value(target.id)) {
             m_lastSentScreen.insert(target.id, tail);
             m_dirtyScreens.remove(target.id);
+            m_lastSilentAt.remove(target.id);
             message += QStringLiteral("\n\n[crew] Current screen of %1 (on %2):\n%3")
                            .arg(target.name, target.computer, tail);
         }
         dispatch(message);
-    });
+    };
+    QTimer::singleShot(150, this, [finish] { finish({}); });
+    m_agents->screen(target.id, finish);
 }
 
 QString Voice::withMentions(const QString &text, const QList<voice::Agent> &agents, QStringList *mentionedIds) {
@@ -634,6 +682,8 @@ void Voice::startSession() {
     m_announcer.clear();
     m_dirtyScreens.clear();
     m_lastSentScreen.clear();
+    m_lastSilentAt.clear();
+    m_silentSinceTurn = 0;
     m_lastFocusedId.clear();
     m_announcing = false;
     m_sendingScreenUpdate = false;
@@ -705,8 +755,15 @@ void Voice::startInput() {
 }
 
 void Voice::stop() {
-    if (!m_on)
+    m_cooldown.stop();
+    abortTextRequest();
+    m_chatHistory = QJsonArray();
+    if (!m_on) {
+        m_failed = false;
+        m_error.clear();
+        updateState();
         return;
+    }
     m_on = false;
     m_failed = false;
     m_error.clear();
@@ -726,6 +783,8 @@ void Voice::stop() {
     m_announcing = m_sendingScreenUpdate = false;
     m_dirtyScreens.clear();
     m_lastSentScreen.clear();
+    m_lastSilentAt.clear();
+    m_silentSinceTurn = 0;
     m_lastFocusedId.clear();
     m_handle.clear();
     endTurn();
@@ -733,6 +792,8 @@ void Voice::stop() {
 }
 
 void Voice::fail(const QString &reason) {
+    m_cooldown.stop();
+    abortTextRequest();
     m_failed = true;
     m_error = reason;
     m_retry.stop();
@@ -749,6 +810,8 @@ void Voice::fail(const QString &reason) {
     m_announcing = m_sendingScreenUpdate = false;
     m_dirtyScreens.clear();
     m_lastSentScreen.clear();
+    m_lastSilentAt.clear();
+    m_silentSinceTurn = 0;
     m_lastFocusedId.clear();
     if (m_voiceOn) {
         m_voiceOn = false;
@@ -842,17 +905,27 @@ void Voice::sendSetup() {
     // Say the language outright: left to guess from a quiet microphone,
     // Gemini has answered in Korean.
     const QString language = speaks();
-    const QString speak = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
-                              .arg(QLocale::languageToString(QLocale(language).language()), language);
+    QString speak = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
+                        .arg(QLocale::languageToString(QLocale(language).language()), language);
+    if (m_handle.isEmpty()) {
+        if (const QString recent = recentTranscriptContext(); !recent.isEmpty())
+            speak += QStringLiteral("\n\nRecent conversation context:\n") + recent;
+    }
     const QJsonObject setup{
         {"model", m_options.model},
         {"generationConfig",
          QJsonObject{{"responseModalities", QJsonArray{"AUDIO"}},
+                     {"thinkingConfig", QJsonObject{{"thinkingLevel", QStringLiteral("MINIMAL")}}},
                      {"speechConfig",
                       QJsonObject{{"languageCode", language},
                                   {"voiceConfig",
                                    QJsonObject{{"prebuiltVoiceConfig",
                                                 QJsonObject{{"voiceName", m_options.voiceName}}}}}}}}},
+        {"realtimeInputConfig",
+         QJsonObject{{"automaticActivityDetection",
+                      QJsonObject{{"startOfSpeechSensitivity", QStringLiteral("START_SENSITIVITY_HIGH")},
+                                  {"endOfSpeechSensitivity", QStringLiteral("END_SENSITIVITY_HIGH")},
+                                  {"silenceDurationMs", 350}}}}},
         {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents) + speak}}}}}},
         {"tools", QJsonArray{QJsonObject{{"functionDeclarations", declarations}}}},
         {"inputAudioTranscription",
@@ -911,6 +984,7 @@ void Voice::received(const QByteArray &data) {
     if (const QString heard = content.value("inputTranscription").toObject().value("text").toString(); !heard.isEmpty()) {
         note("you", heard, true);
         m_lastHeard = now();
+        m_silentSinceTurn = 0;
         if (!m_modelTalking) {
             m_expectingReply = true;
             m_waitingSince = now();
@@ -1049,10 +1123,15 @@ void Voice::flushScreenUpdates() {
     if (!m_ready || m_state != "listening" || !m_calls.isEmpty() || m_awaitingReply || m_expectingReply
         || m_modelTalking || m_announcing || m_sendingScreenUpdate || m_dirtyScreens.isEmpty())
         return;
+    if (m_silentSinceTurn >= 3)
+        return;
     const qint64 t = now();
     QString readyId;
     for (auto it = m_dirtyScreens.constBegin(); it != m_dirtyScreens.constEnd(); ++it) {
         if (it.value() <= t) {
+            const qint64 lastSent = m_lastSilentAt.value(it.key(), 0);
+            if (lastSent > 0 && t - lastSent < 10000)
+                continue;
             readyId = it.key();
             break;
         }
@@ -1079,10 +1158,14 @@ void Voice::flushScreenUpdates() {
         m_sendingScreenUpdate = false;
         if (!m_ready || socket != m_socket)
             return;
-        const QString tail = trimScreen(rows, 25);
+        QString tail = trimScreen(rows, 15);
+        if (tail.size() > 1200)
+            tail = tail.right(1200);
         if (tail.isEmpty() || tail == m_lastSentScreen.value(target.id))
             return;
         m_lastSentScreen.insert(target.id, tail);
+        m_lastSilentAt.insert(target.id, now());
+        ++m_silentSinceTurn;
         tellSilent(QStringLiteral("[crew] Screen update for %1 (on %2):\n%3").arg(target.name, target.computer, tail));
     });
 }
@@ -1105,6 +1188,254 @@ void Voice::tellSilent(const QString &text) {
                        {"turnComplete", false}}}});
 }
 
+void Voice::abortTextRequest() {
+    ++m_textGen;
+    m_textBusy = false;
+    m_textBuf.clear();
+    m_turnModelParts = QJsonArray();
+    if (m_textReply) {
+        QNetworkReply *reply = m_textReply;
+        m_textReply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+}
+
+void Voice::syncChatHistoryFromTranscript() {
+    QJsonArray seeded;
+    const qsizetype start = qMax<qsizetype>(0, m_transcript.size() - 12);
+    for (qsizetype i = start; i < m_transcript.size(); ++i) {
+        const QVariantMap item = m_transcript.at(i).toMap();
+        const QString who = item.value(QStringLiteral("who")).toString();
+        const QString text = item.value(QStringLiteral("text")).toString().trimmed();
+        if (text.isEmpty() || (who != QLatin1String("you") && who != QLatin1String("crew")))
+            continue;
+        const QString role = who == QLatin1String("you") ? QStringLiteral("user") : QStringLiteral("model");
+        if (seeded.isEmpty() && role != QLatin1String("user"))
+            continue;
+        seeded.append(QJsonObject{{"role", role}, {"parts", QJsonArray{QJsonObject{{"text", text}}}}});
+    }
+    if (!seeded.isEmpty())
+        m_chatHistory = seeded;
+}
+
+QString Voice::recentTranscriptContext() const {
+    QStringList lines;
+    const qsizetype start = qMax<qsizetype>(0, m_transcript.size() - 8);
+    for (qsizetype i = start; i < m_transcript.size(); ++i) {
+        const QVariantMap item = m_transcript.at(i).toMap();
+        const QString who = item.value(QStringLiteral("who")).toString();
+        const QString text = item.value(QStringLiteral("text")).toString().trimmed();
+        if (text.isEmpty() || (who != QLatin1String("you") && who != QLatin1String("crew")))
+            continue;
+        lines << (who == QLatin1String("you") ? QStringLiteral("User: ") : QStringLiteral("Supervisor: ")) + text;
+    }
+    return lines.join('\n');
+}
+
+void Voice::sendTextHttp(const QString &text) {
+    if (key().isEmpty()) {
+        fail(tr("The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.")
+                 .arg(QDir::toNativeSeparators(m_options.keyFile)));
+        return;
+    }
+    abortTextRequest();
+    if (m_on && !m_voiceOn) {
+        m_retry.stop();
+        m_tick.stop();
+        dropSocket();
+        m_on = false;
+        m_handle.clear();
+    }
+    m_failed = false;
+    m_error.clear();
+    if (!m_nam)
+        m_nam = new QNetworkAccessManager(this);
+    m_chatHistory.append(QJsonObject{
+        {"role", QStringLiteral("user")},
+        {"parts", QJsonArray{QJsonObject{{"text", text}}}},
+    });
+    while (m_chatHistory.size() > 24)
+        m_chatHistory.removeFirst();
+    while (!m_chatHistory.isEmpty()) {
+        const QJsonObject first = m_chatHistory.first().toObject();
+        const QJsonArray parts = first.value(QStringLiteral("parts")).toArray();
+        const bool isFuncResp = !parts.isEmpty() && parts.first().toObject().contains(QStringLiteral("functionResponse"));
+        if (first.value(QStringLiteral("role")).toString() == QLatin1String("user") && !isFuncResp)
+            break;
+        m_chatHistory.removeFirst();
+    }
+    m_textBusy = true;
+    m_textDepth = 0;
+    m_waitingSince = now();
+    updateState();
+    startTextRequest(m_textGen);
+}
+
+void Voice::startTextRequest(int gen) {
+    if (gen != m_textGen)
+        return;
+    const QList<voice::Agent> agents = m_agents->agents();
+    const QString language = speaks();
+    const QString speak = QStringLiteral("\n\nAlways reply in %1 (%2).")
+                              .arg(QLocale::languageToString(QLocale(language).language()), language);
+    const QJsonObject body{
+        {"systemInstruction",
+         QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents) + speak}}}}}},
+        {"tools", QJsonArray{QJsonObject{{"functionDeclarations", voice::textDeclarations()}}}},
+        {"contents", m_chatHistory},
+        {"generationConfig",
+         QJsonObject{{"thinkingConfig", QJsonObject{{"thinkingLevel", QStringLiteral("MINIMAL")}}}}},
+    };
+    QNetworkRequest request(m_options.textUrl);
+    request.setRawHeader("x-goog-api-key", key().toUtf8());
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
+    request.setTransferTimeout(25000);
+    m_textBuf.clear();
+    m_turnModelParts = QJsonArray();
+    QNetworkReply *reply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_textReply = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, [this, gen, reply] {
+        if (gen != m_textGen || reply != m_textReply)
+            return;
+        m_textBuf.append(reply->readAll());
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status < 400)
+            consumeTextSse(gen, false);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, gen, reply] {
+        reply->deleteLater();
+        if (gen != m_textGen || reply != m_textReply)
+            return;
+        m_textReply = nullptr;
+        m_textBuf.append(reply->readAll());
+
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError || (status >= 400)) {
+            QString detail = reply->errorString();
+            const QJsonObject errObj = QJsonDocument::fromJson(m_textBuf).object();
+            if (const QString msg = errObj.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
+                !msg.isEmpty())
+                detail = msg;
+            m_textBuf.clear();
+            m_textBusy = false;
+            m_failed = true;
+            m_error = (status == 401 || status == 403)
+                          ? tr("Gemini didn't accept the API key. Check it in Settings.")
+                          : tr("Gemini request failed: %1").arg(detail);
+            endTurn();
+            updateState();
+            return;
+        }
+        consumeTextSse(gen, true);
+
+        if (!m_turnModelParts.isEmpty())
+            m_chatHistory.append(QJsonObject{{"role", QStringLiteral("model")}, {"parts", m_turnModelParts}});
+
+        QList<QJsonObject> calls;
+        for (const QJsonValue &v : std::as_const(m_turnModelParts)) {
+            const QJsonObject obj = v.toObject();
+            if (obj.contains(QStringLiteral("functionCall")))
+                calls << obj.value(QStringLiteral("functionCall")).toObject();
+        }
+        if (calls.isEmpty() || m_textDepth >= 6) {
+            endTurn();
+            m_textBusy = false;
+            updateState();
+            return;
+        }
+
+        ++m_textDepth;
+        auto responses = std::make_shared<QVector<QJsonObject>>(calls.size());
+        auto remaining = std::make_shared<int>(calls.size());
+        QPointer<Voice> guard(this);
+        for (int i = 0; i < calls.size(); ++i) {
+            const QString name = calls[i].value(QStringLiteral("name")).toString();
+            const QJsonObject args = calls[i].value(QStringLiteral("args")).toObject();
+            const QString callId = calls[i].value(QStringLiteral("id")).toString();
+            qCDebug(voiceLog).noquote() << "text tool" << name << QJsonDocument(args).toJson(QJsonDocument::Compact);
+            m_tools.call(name, args,
+                         [this, guard, gen, i, name, callId, responses, remaining](const QJsonObject &response,
+                                                                                   const QString &action) {
+                             if (!guard || gen != m_textGen)
+                                 return;
+                             if (!action.isEmpty())
+                                 note("action", action);
+                             QJsonObject fr{{"name", name}, {"response", response}};
+                             if (!callId.isEmpty())
+                                 fr.insert(QStringLiteral("id"), callId);
+                             (*responses)[i] = QJsonObject{{"functionResponse", fr}};
+                             if (--(*remaining) == 0) {
+                                 QJsonArray parts;
+                                 for (const QJsonObject &part : *responses)
+                                     parts.append(part);
+                                 m_chatHistory.append(
+                                     QJsonObject{{"role", QStringLiteral("user")}, {"parts", parts}});
+                                 startTextRequest(gen);
+                             }
+                         });
+        }
+    });
+}
+
+void Voice::consumeTextSse(int gen, bool finalChunk) {
+    if (gen != m_textGen)
+        return;
+    while (!m_textBuf.isEmpty()) {
+        const qsizetype nl = m_textBuf.indexOf('\n');
+        if (nl < 0 && !finalChunk)
+            break;
+        QByteArray line = (nl >= 0 ? m_textBuf.left(nl) : m_textBuf).trimmed();
+        if (nl >= 0)
+            m_textBuf.remove(0, nl + 1);
+        else
+            m_textBuf.clear();
+        if (!line.startsWith("data:"))
+            continue;
+        const QByteArray payload = line.mid(5).trimmed();
+        if (payload.isEmpty() || payload == "[DONE]")
+            continue;
+        const QJsonObject ev = QJsonDocument::fromJson(payload).object();
+        const QJsonArray candidates = ev.value(QStringLiteral("candidates")).toArray();
+        if (candidates.isEmpty())
+            continue;
+        const QJsonArray parts =
+            candidates.first().toObject().value(QStringLiteral("content")).toObject().value(QStringLiteral("parts")).toArray();
+        for (const QJsonValue &v : parts) {
+            const QJsonObject part = v.toObject();
+            // Merge plain text chunks without signatures so history stays compact;
+            // preserve functionCall and thoughtSignature parts verbatim.
+            if (part.contains(QStringLiteral("text")) && !part.value(QStringLiteral("thought")).toBool()
+                && !part.contains(QStringLiteral("thoughtSignature"))) {
+                const QString text = part.value(QStringLiteral("text")).toString();
+                if (!text.isEmpty())
+                    note("crew", text, true);
+                if (!m_turnModelParts.isEmpty()) {
+                    QJsonObject last = m_turnModelParts.last().toObject();
+                    if (last.contains(QStringLiteral("text")) && !last.value(QStringLiteral("thought")).toBool()
+                        && !last.contains(QStringLiteral("thoughtSignature"))) {
+                        last[QStringLiteral("text")] = last.value(QStringLiteral("text")).toString() + text;
+                        m_turnModelParts.last() = last;
+                        continue;
+                    }
+                }
+                m_turnModelParts.append(part);
+            } else {
+                if (part.contains(QStringLiteral("text")) && !part.value(QStringLiteral("thought")).toBool()) {
+                    const QString text = part.value(QStringLiteral("text")).toString();
+                    if (!text.isEmpty())
+                        note("crew", text, true);
+                }
+                m_turnModelParts.append(part);
+            }
+        }
+        if (nl < 0)
+            break;
+    }
+}
+
 void Voice::note(const QString &who, const QString &text, bool append) {
     if (append && m_openWho == who && !m_transcript.isEmpty()) {
         QVariantMap last = m_transcript.last().toMap();
@@ -1114,7 +1445,14 @@ void Voice::note(const QString &who, const QString &text, bool append) {
         return;
     }
     endTurn();
-    const QString trimmed = append ? text.trimmed() : text;
+    QString trimmed = text;
+    if (append) {
+        int i = 0;
+        while (i < trimmed.size() && trimmed[i].isSpace())
+            ++i;
+        if (i > 0)
+            trimmed.remove(0, i);
+    }
     if (trimmed.isEmpty())
         return;
     m_transcript.append(QVariantMap{{"who", who}, {"text", trimmed}});
@@ -1137,6 +1475,7 @@ void Voice::endTurn() {
 void Voice::updateState() {
     const bool speakerPlaying = m_speaker && m_speaker->playing();
     const QString state = m_failed                                                     ? QStringLiteral("error")
+        : m_textBusy                                                                   ? QStringLiteral("thinking")
         : !m_on                                                                        ? QStringLiteral("off")
         : !m_ready                                                                     ? QStringLiteral("connecting")
         : speakerPlaying || m_modelTalking                                             ? QStringLiteral("speaking")

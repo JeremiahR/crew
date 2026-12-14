@@ -4,9 +4,12 @@ import Foundation
 /// supervisor sends, and what comes back.
 public enum GeminiLive {
     public static let model = "models/gemini-4-live"
+    public static let textModel = "models/gemini-3.5-flash-lite"
     public static let defaultVoice = "Puck"
     public static let url = URL(string:
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
+    public static let textURL = URL(string:
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse")!
     /// The header the key goes in (never in a URL, where it could be logged).
     public static let keyHeader = "x-goog-api-key"
 
@@ -30,6 +33,15 @@ public enum GeminiLive {
 
     public static let toolDeclarations: JSON = (try? JSON.parse(toolDeclarationsText)) ?? []
 
+    /// Declarations formatted for standard generateContent (strips Live-only `behavior`).
+    public static func textDeclarations(from declarations: JSON = toolDeclarations) -> JSON {
+        .array(declarations.array.map { decl in
+            guard case .object(var dict) = decl else { return decl }
+            dict.removeValue(forKey: "behavior")
+            return .object(dict)
+        })
+    }
+
     /// The declarations from SPEC.md's text, as the apps read them at run
     /// time from the bundled copy; nil if it has no such block.
     public static func declarations(fromSpec spec: String) -> JSON? {
@@ -51,7 +63,15 @@ public enum GeminiLive {
             "model": .string(model),
             "generationConfig": [
                 "responseModalities": ["AUDIO"],
+                "thinkingConfig": ["thinkingLevel": "MINIMAL"],
                 "speechConfig": ["languageCode": .string(language), "voiceConfig": ["prebuiltVoiceConfig": ["voiceName": .string(voice.isEmpty ? defaultVoice : voice)]]],
+            ],
+            "realtimeInputConfig": [
+                "automaticActivityDetection": [
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                    "silenceDurationMs": 350,
+                ],
             ],
             "systemInstruction": ["parts": [["text": .string(instruction)]]],
             "tools": [["functionDeclarations": declarations]],

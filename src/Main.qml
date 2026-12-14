@@ -162,13 +162,14 @@ ApplicationWindow {
     // The Supervisor's panel, with the keyboard in its message box.
     function openSupervisor() {
         transcriptOpen = true
+        voice.warmUp()
         Qt.callLater(supervisor.focusInput)
     }
-    // Put away; a typed conversation ends with it, a spoken one goes on.
+    // Put away; keep an idle Live session warm briefly in case it's reopened.
     function closeSupervisor() {
         transcriptOpen = false
         if (voice.on && !voice.voiceOn)
-            voice.stop()
+            voice.cooldown()
         focusTerminal(true)
     }
 

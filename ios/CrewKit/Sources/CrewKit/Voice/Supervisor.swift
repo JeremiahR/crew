@@ -48,10 +48,12 @@ public struct VoiceAgent: Equatable, Sendable {
     /// Its crewd says when an agent is waiting (crewd 0.4 and later). With
     /// an older one, prompt replies require manual review.
     public var tellsWaiting: Bool
+    /// Short tail of an already-attached terminal screen (sync, zero RPC).
+    public var screenTail: String
 
     public init(id: String, name: String, agent: String, folder: String, computer: String, state: State,
                 question: String = "", kind: String = "", failed: Bool = false, tellsWaiting: Bool = true,
-                observation: JSON = .null) {
+                observation: JSON = .null, screenTail: String = "") {
         self.id = id
         self.name = name
         self.agent = agent
@@ -63,6 +65,7 @@ public struct VoiceAgent: Equatable, Sendable {
         self.kind = kind
         self.failed = failed
         self.tellsWaiting = tellsWaiting
+        self.screenTail = screenTail
     }
 
     /// The state of a crewd agent, from its phase (as the window works it
@@ -296,6 +299,7 @@ public final class VoiceTools {
             ]
             if agent.observation != .null { entry["observation"] = agent.observation }
             if agent.state == .needsYou, !agent.questionText.isEmpty { entry["question"] = .string(agent.questionText) }
+            if !agent.screenTail.isEmpty { entry["screen_tail"] = .string(agent.screenTail) }
             return .object(entry)
         })]
         let computers = source?.voiceComputers ?? []
