@@ -1,6 +1,7 @@
 [
   {"name":"Claude reordered", "kind":"permission", "lines":["Run tests?", "❯ 1. No", "2. Yes", "3. Yes, always", "Esc to cancel"], "labels":["No","Yes","Yes, always"], "yes":"2", "no":"1"},
   {"name":"Codex menu", "kind":"permission", "lines":["Continue?", "› 1. Yes", "2. No", "Enter to confirm · Esc to cancel"], "labels":["Yes","No"], "yes":"1","no":"2"},
+  {"name":"Antigravity menu", "kind":"permission", "lines":["Run this command?", "> 1. Yes, run command", "2. Yes, and always allow in this conversation", "3. Yes, and always allow (Persist to settings.json)", "4. No, cancel", "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", "esc to cancel   auto · Gemini 4 Neon · high"], "labels":["Yes, run command","Yes, and always allow in this conversation","Yes, and always allow (Persist to settings.json)","No, cancel"]},
   {"name":"Direct yes or no", "kind":"question", "lines":["Save draft? [Y/n]"], "labels":["Yes","No"], "yes":"y","no":"n"},
   {"name":"Named options only", "kind":"question", "lines":["Which theme?", "1. Light", "❯ 2. Dark"], "labels":["Light","Dark"]},
   {"name":"Permanent consent is distinct", "kind":"permission", "lines":["Apply?", "❯ 1. Yes, always", "2. No"], "labels":["Yes, always","No"], "no":"2"},

@@ -65,6 +65,9 @@ Value Observer::fixture(const std::vector<std::string> &visible) const {
         if (startsWith(line, "❯ ") || startsWith(line, "› ")) {
             prefix = line.substr(0, 4);
             line = trimmed(line.substr(4));
+        } else if (startsWith(line, "> ")) {
+            prefix = line.substr(0, 2);
+            line = trimmed(line.substr(2));
         }
         if (line.size() >= 3 && line.front() >= '1' && line.front() <= '9' && line.substr(1, 2) == ". ") {
             prefix += line.substr(0, 3);
@@ -72,8 +75,9 @@ Value Observer::fixture(const std::vector<std::string> &visible) const {
         }
         const auto lower = lowercase(line);
         if (lower == "yes" || lower == "no" || lower == "esc to cancel" ||
-            lower == "enter to confirm · esc to cancel" || lower == "esc to cancel · tab to amend")
-            rows.append(prefix + lower);
+            lower == "enter to confirm · esc to cancel" || lower == "esc to cancel · tab to amend" ||
+            startsWith(lower, "esc to cancel ") || startsWith(lower, "↑/↓ navigate"))
+            rows.append(prefix + (startsWith(lower, "esc to cancel ") ? "esc to cancel" : lower));
         else if (endsWith(lower, "? (y/n)") || endsWith(lower, "? [y/n]"))
             rows.append(prefix + "Prompt" + lower.substr(lower.size() - 7));
         else
@@ -96,15 +100,25 @@ bool Observer::parse(std::vector<std::string> lines) {
         m_binary = true;
         return true;
     }
-    if (last == "esc to cancel" || last == "esc to cancel · tab to amend" ||
-        last == "enter to confirm · esc to cancel")
+    const auto isFooter = [](const std::string &line) {
+        const auto lower = lowercase(line);
+        return lower == "esc to cancel" || startsWith(lower, "esc to cancel ") ||
+               startsWith(lower, "esc to cancel ·") || lower == "enter to confirm · esc to cancel" ||
+               startsWith(lower, "↑/↓ navigate");
+    };
+    for (int popped = 0; popped < 2 && !lines.empty() && isFooter(lines.back()); ++popped)
         lines.pop_back();
     int markers = 0;
     while (!lines.empty()) {
         auto row = lines.back();
-        bool selected = startsWith(row, "❯ ") || startsWith(row, "› ");
+        size_t markerLen = 0;
+        if (startsWith(row, "❯ ") || startsWith(row, "› "))
+            markerLen = 4;
+        else if (startsWith(row, "> "))
+            markerLen = 2;
+        const bool selected = markerLen > 0;
         if (selected)
-            row = trimmed(row.substr(3));
+            row = trimmed(row.substr(markerLen));
         if (row.size() < 4 || row[0] < '1' || row[0] > '9' || row.substr(1, 2) != ". ")
             break;
         if (selected)
