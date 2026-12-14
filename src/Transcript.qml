@@ -85,13 +85,13 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    text: qsTr("Supervisor")
+                    text: qsTr("Gemini chat")
                     color: win.ink
                     font.pixelSize: 14
                     font.weight: Font.DemiBold
                 }
                 FlatButton {
-                    label: qsTr("Codex…")
+                    label: qsTr("Open Codex…")
                     description: qsTr("Open a persistent Codex Supervisor on this computer")
                     onClicked: {
                         panel.closed()
@@ -163,6 +163,34 @@ Rectangle {
             Item { Layout.fillWidth: true }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: win.line }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 16
+            Layout.rightMargin: 16
+            Layout.topMargin: 10
+            Layout.bottomMargin: 10
+            visible: !!win.session
+            Text {
+                Layout.fillWidth: true
+                text: win.session ? win.session.name : ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: win.ink
+                font.pixelSize: 13
+                font.weight: Font.DemiBold
+            }
+            Text {
+                readonly property string phase: win.session ? win.session.phase : ""
+                text: phase === "working" ? qsTr("Working")
+                    : phase === "blocked" ? qsTr("Waiting for you")
+                    : phase === "idle" || phase === "unread" ? qsTr("Idle")
+                    : phase === "offline" ? qsTr("Offline") : qsTr("Stopped")
+                color: phase === "working" || phase === "blocked" ? theme.accent : win.dim
+                font.pixelSize: 13
+            }
+        }
+        Rectangle { Layout.fillWidth: true; height: 1; color: win.line; visible: !!win.session }
 
         // No key yet, or something else in the way.
         ColumnLayout {

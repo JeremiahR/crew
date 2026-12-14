@@ -200,7 +200,7 @@ private:
     void scheduleScreenUpdate(const QString &id, qint64 delayMs);
     void tell(const QString &text);
     void tellSilent(const QString &text);
-    void sendTextHttp(const QString &text);
+    void sendTextHttp(const QString &text, const QString &context = {});
     void startTextRequest(int gen);
     void consumeTextSse(int gen, bool finalChunk);
     void abortTextRequest();
@@ -221,6 +221,8 @@ private:
     QPointer<QNetworkReply> m_textReply;
     QByteArray m_textBuf;
     QJsonArray m_chatHistory;
+    QString m_turnScreen;
+    int m_turnIndex = -1;
     QJsonArray m_turnModelParts;
     bool m_textBusy = false;
     int m_textGen = 0;

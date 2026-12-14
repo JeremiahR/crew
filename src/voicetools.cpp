@@ -186,7 +186,7 @@ QString stateOf(const Session *session) {
         return QStringLiteral("needs you");
     if (phase == "working" || activity == "working")
         return QStringLiteral("working");
-    if (phase == "unread" || activity == "done")
+    if (activity == "done")
         return QStringLiteral("done");
     return QStringLiteral("idle");
 }
@@ -792,9 +792,9 @@ void VoiceAnnouncer::update(const QList<voice::Agent> &agents, qint64 now) {
     for (const voice::Agent &agent : agents) {
         const QString was = m_states.value(agent.id);
         m_states.insert(agent.id, agent.state);
-        // Answered on screen before the supervisor got to say it.
-        if (agent.state != "needs you")
-            m_queue.removeIf([&](const Line &line) { return line.id == agent.id && line.needsYou; });
+        // A new turn supersedes both pending questions and completion notices.
+        if (was != agent.state)
+            m_queue.removeIf([&](const Line &line) { return line.id == agent.id; });
         if (!m_seen || was == agent.state)
             continue;
         const bool needsYou = agent.state == "needs you";

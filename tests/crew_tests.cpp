@@ -1036,6 +1036,7 @@ private slots:
         QCOMPARE(session.phase(), QString("working"));
         session.apply(with({{"attention", true}}));
         QCOMPARE(session.phase(), QString("unread"));
+        QCOMPARE(voice::stateOf(&session), QString("idle"));
         session.apply(running);
         QCOMPARE(session.phase(), QString("idle"));
         // What the agent says wins over busy.
@@ -2789,9 +2790,22 @@ private slots:
                                      .value("text").toString();
         QVERIFY(doneText.contains("[crew] Crew is done"));
         QVERIFY(doneText.contains("Committed 42123ff to master."));
+        QVERIFY(!QJsonDocument(contents2).toJson().contains("Allow Bash(git status)?"));
         QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("crew"));
         QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
                  QString("Crew pushed 42123ff to master — all tests pass."));
+
+        agents.screens["a2"] = QStringList{"Shipped to production", "> Improve labels",
+                                             "Running new-worktree", "0/6 steps", "> "};
+        for (int i = 0; i < 2; ++i) {
+            sse.queuedReplies.append({sseEvent(QStringLiteral("Creating the worktree."))});
+            voice.send("What is it doing?");
+            QTRY_COMPARE(sse.bodies.size(), 3 + i);
+            QTRY_COMPARE(voice.state(), QString("off"));
+            const auto body = QJsonDocument(sse.bodies.last().value("contents").toArray()).toJson();
+            QVERIFY(!body.contains("Shipped to production"));
+            QCOMPARE(body.count("Running new-worktree"), 1);
+        }
 
         // Turning voice on while an agent is ALREADY waiting seeds an announcement on connect
         // and warns Live that the startup roster is initial-only.

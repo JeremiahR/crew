@@ -158,23 +158,6 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
         return keys;
     }();
 
-    // Keep the preview's Supervisor on its own daemon. Connect directly to
-    // the existing desktop socket without starting or upgrading that daemon.
-    const auto liveSocket = qEnvironmentVariable("CREW_PREVIEW_LIVE_SOCKET");
-    if (!liveSocket.isEmpty()) {
-        m_localHost->setDisplayName(QStringLiteral("Supervisor preview"));
-        auto *live = addHostObject(Host::overSocket("crew-live", liveSocket, this));
-        live->setDisplayName(QStringLiteral("This computer (live)"));
-        QFile window(QDir::homePath() + "/.config/crew/window.json");
-        if (window.open(QIODevice::ReadOnly)) {
-            const auto hosts = QJsonDocument::fromJson(window.readAll()).object().value("hosts").toArray();
-            for (const auto &entry : hosts) {
-                const auto key = entry.toString();
-                if (!key.isEmpty() && !m_localConfigHosts.contains(key))
-                    m_localConfigHosts.append(key);
-            }
-        }
-    }
     const bool hasSyncedDirectory = m_sync->isSignedIn() && (m_sync->version() > 0 || !m_sync->computers().isEmpty());
     if (!hasSyncedDirectory) {
         for (const QString &key : std::as_const(m_localConfigHosts))
@@ -274,9 +257,6 @@ void Backend::connectHostSignals(Host *host) {
         if (m_fleetWatchers.isEmpty())
             m_fleetTracked.clear();
     });
-    // Leave configuration and agent CLI requests with the regular window.
-    if (!host->isLocal() && !qEnvironmentVariableIsEmpty("CREW_PREVIEW_LIVE_SOCKET"))
-        return;
     host->setConfigHandler([this](const QCborMap &req) {
         const QJsonObject res = m_config->handleRequest(
             req.value(QStringLiteral("action")).toString(),

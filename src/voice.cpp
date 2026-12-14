@@ -585,7 +585,17 @@ QString Voice::trimScreen(const QStringList &rows, int maxLines) {
         if (!line.trimmed().isEmpty())
             kept << line;
     }
-    return kept.mid(qMax(0, int(kept.size()) - maxLines)).join('\n');
+    // In a tall terminal the previous answer can sit above a newer task.
+    // An empty input prompt at the bottom is not a new task.
+    static const QRegularExpression prompt(QStringLiteral("^[>❯›]\\s+\\S"));
+    int first = qMax(0, int(kept.size()) - maxLines);
+    for (int i = int(kept.size()) - 1; i > first; --i) {
+        if (prompt.match(kept[i]).hasMatch()) {
+            first = i;
+            break;
+        }
+    }
+    return kept.mid(first).join('\n');
 }
 
 void Voice::send(const QString &typed) {
@@ -620,9 +630,9 @@ void Voice::send(const QString &typed) {
             }
     }
 
-    auto dispatch = [this, useFastText](const QString &msg) {
+    auto dispatch = [this, useFastText, baseMessage](const QString &msg) {
         if (useFastText) {
-            sendTextHttp(msg);
+            sendTextHttp(baseMessage, msg.mid(baseMessage.size()));
             return;
         }
         if (!m_on)
@@ -641,13 +651,13 @@ void Voice::send(const QString &typed) {
     // Bound screen attachment at 150 ms so slow remote reads never stall sending.
     auto fired = std::make_shared<bool>(false);
     QPointer<Voice> guard(this);
-    auto finish = [this, guard, fired, target, baseMessage, dispatch](const QStringList &rows) {
+    auto finish = [this, guard, fired, target, baseMessage, dispatch, useFastText](const QStringList &rows) {
         if (!guard || *fired)
             return;
         *fired = true;
         QString message = baseMessage;
         const QString tail = trimScreen(rows, 30);
-        if (!tail.isEmpty() && tail != m_lastSentScreen.value(target.id)) {
+        if (!tail.isEmpty() && (useFastText || tail != m_lastSentScreen.value(target.id))) {
             m_lastSentScreen.insert(target.id, tail);
             m_dirtyScreens.remove(target.id);
             m_lastSilentAt.remove(target.id);
@@ -1226,9 +1236,17 @@ void Voice::announceTyped() {
         m_announcing = false;
         if (m_on || m_textBusy)
             return;
+        const auto live = m_agents->agents();
         QString payload = text;
         for (int i = 0; i < targets.size(); ++i) {
             const voice::Agent &agent = targets[i];
+            const auto current = std::find_if(live.begin(), live.end(), [&](const auto &a) { return a.id == agent.id; });
+            if (current == live.end() || current->state != agent.state || current->question != agent.question ||
+                current->observation.value("request") != agent.observation.value("request")) {
+                if (m_announcer.pending())
+                    QTimer::singleShot(0, this, &Voice::announceTyped);
+                return;
+            }
             const auto request = agent.observation.value("request").toObject();
             if (agent.state == QLatin1String("needs you") && !request.isEmpty())
                 payload += QStringLiteral("\n[crew] Pending request for %1: %2")
@@ -1241,7 +1259,7 @@ void Voice::announceTyped() {
                 payload += QStringLiteral("\n\n[crew] Current screen of %1%2:\n%3").arg(label, where, tail);
             }
         }
-        sendTextHttp(payload);
+        sendTextHttp(text, payload.mid(text.size()));
     };
     QTimer::singleShot(150, this, finish);
     for (int i = 0; i < targets.size(); ++i) {
@@ -1377,7 +1395,7 @@ QString Voice::recentTranscriptContext() const {
     return lines.join('\n');
 }
 
-void Voice::sendTextHttp(const QString &text) {
+void Voice::sendTextHttp(const QString &text, const QString &context) {
     if (key().isEmpty()) {
         fail(tr("The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.")
                  .arg(QDir::toNativeSeparators(m_options.keyFile)));
@@ -1409,6 +1427,8 @@ void Voice::sendTextHttp(const QString &text) {
             break;
         m_chatHistory.removeFirst();
     }
+    m_turnScreen = context;
+    m_turnIndex = int(m_chatHistory.size()) - 1;
     m_textBusy = true;
     m_textDepth = 0;
     m_waitingSince = now();
@@ -1432,11 +1452,23 @@ void Voice::startTextRequest(int gen) {
                                          "now for this turn (superseding earlier turns in this chat).%1\n\nAlways reply "
                                          "in %2 (%3).")
                               .arg(pendingBlock, QLocale::languageToString(QLocale(language).language()), language);
+    // Keep the screen through tool calls within this turn only. Replaying
+    // old screenshots makes a resolved prompt look current on a follow-up.
+    QJsonArray contents = m_chatHistory;
+    if (!m_turnScreen.isEmpty() && m_turnIndex >= 0 && m_turnIndex < contents.size()) {
+        auto turn = contents.at(m_turnIndex).toObject();
+        auto parts = turn.value("parts").toArray();
+        auto message = parts.first().toObject();
+        message.insert("text", message.value("text").toString() + m_turnScreen);
+        parts[0] = message;
+        turn.insert("parts", parts);
+        contents[m_turnIndex] = turn;
+    }
     const QJsonObject body{
         {"systemInstruction",
          QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents) + speak}}}}}},
         {"tools", QJsonArray{QJsonObject{{"functionDeclarations", voice::textDeclarations()}}}},
-        {"contents", m_chatHistory},
+        {"contents", contents},
         {"generationConfig",
          QJsonObject{{"thinkingConfig", QJsonObject{{"thinkingLevel", QStringLiteral("MINIMAL")}}}}},
     };

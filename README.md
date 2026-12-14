@@ -58,9 +58,9 @@ The desktop app reads `GEMINI_API_KEY` from its environment or `~/.config/crew/g
 
 </details>
 
-### Codex Supervisor preview
+### Codex Supervisor
 
-Choose **Codex…** in the desktop Supervisor panel for this computer. To use another connected computer, open the command palette with **Ctrl+Shift+K** or **⌘K** and choose **Open Codex Supervisor on …**. Pick a computer you trust that already has a signed-in Codex CLI and the updated `crewd`. Your Codex account covers inference. No Gemini key, separate server or additional machine is required.
+Choose **Open Codex…** in the desktop Supervisor panel for this computer. To use another connected computer, open the command palette with **Ctrl+Shift+K** or **⌘K** and choose **Open Codex Supervisor on …**. Pick a computer you trust that already has a signed-in Codex CLI and the updated `crewd`. Your Codex account covers inference. No Gemini key, separate server or additional machine is required.
 
 Try asking *“What changed since we last spoke? Check the failing build and draft a handoff to the website agent.”*
 
