@@ -1,15 +1,38 @@
 ---
 name: crew
-description: Inspect and edit Crew configuration (desktop and iOS) via flat JSON dotfiles or the crewd --config CLI. Use whenever the user asks to view or change Crew settings such as terminal font size, supervisor voice, spoken language, or barge-in on desktop or iOS.
+description: Inspect Crew agents across local and remote computers, subscribe to live agent state-change events (`crewd --agents`, `crewd --events`), and edit Crew configuration (`crewd --config` or flat JSON dotfiles). Use whenever the user asks about other Crew agents, wants to wait for or react to agent state changes, or wants to view or change Crew settings such as terminal font size, supervisor voice, spoken language, or barge-in on desktop or iOS.
 ---
 
-# Crew Configuration
+# Crew CLI & Configuration
 
-Crew stores its non-secret settings in flat JSON files and syncs both desktop and iOS configuration through the Crew Sync Hub so changes made by any agent take effect live on every device.
+Every agent running inside Crew has `CREW_SESSION`, `CREW_SOCKET`, `CREW_CONFIG_DIR`, and `CREW_CONFIG` set in its environment (`crewd` is also on `PATH`). Both agent-fleet commands and configuration commands work transparently on local desktops and on headless remote servers — `crewd` relays through any connected Crew desktop or iOS client, and falls back to local state when none is connected.
 
-## Preferred Method: `crewd --config` CLI (works on local & remote machines)
+## Fleet Visibility & Live Events (`crewd --agents`, `crewd --events`)
 
-Every agent running inside Crew has `CREW_CONFIG_DIR` and `CREW_CONFIG` set in its environment (`crewd --config` is also on `PATH`). Using the CLI works everywhere — locally on desktop/macOS and on headless remote servers (where `crewd` relays the change through any connected Crew desktop or iOS client, which saves the flat file and syncs with the Hub):
+Any agent can inspect or subscribe to live state-change events across **every** agent in Crew (local and remote) without knowing about SSH or remote hosts:
+
+```sh
+# Snapshot of all agents across every connected computer (JSON)
+crewd --agents
+crewd --agents --exclude-self
+crewd --agents --state "needs you,done"
+crewd --agents --computer hetzner --agent dev
+
+# Stream live NDJSON state-change events across the entire fleet
+crewd --events --exclude-self
+
+# Wait for the next matching state transition and exit 0 (great for background wakeups!)
+crewd --events --once --exclude-self --state "needs you,done,exited"
+crewd --events --once --agent "FullDNA" --state done --timeout 300
+```
+
+- **Events emitted:** `snapshot` (initial fleet list on connect; skipped by default with `--once` unless `--snapshot` is passed), `added`, `state` (includes `prev_state` and `prev_phase`), and `removed`.
+- **`scope` field:** `"fleet"` when relayed through a connected Crew desktop/iOS app (all local + remote computers), or `"local"` when no Crew app is connected.
+- **Filter flags:** `--agent NAME|ID` (comma-separated, matches id, name, or folder basename), `--computer NAME` (comma-separated, matches computer name or host key), `--state STATES` (comma-separated: `needs you`/`blocked`, `working`/`busy`, `done`/`unread`, `idle`, `exited`/`stopped`, `failed`, `not started`, `unreachable`, `removed`), `--exclude-self` (ignores `$CREW_SESSION`), `--once`, `--snapshot`/`--no-snapshot`, `--timeout SEC` (exits `124` on timeout).
+
+## Configuration: `crewd --config` CLI (works on local & remote machines)
+
+Crew stores its non-secret settings in flat JSON files and syncs both desktop and iOS configuration through the Crew Sync Hub so changes made by any agent take effect live on every device:
 
 ```sh
 # Show all desktop + iOS config

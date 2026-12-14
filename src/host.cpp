@@ -265,6 +265,8 @@ void Host::attachDevice(QIODevice *device) {
     QCborMap hello{{"t", "hello"}, {"v", wire::protocolVersion}};
     if (m_configHandler)
         hello.insert(QStringLiteral("config"), true);
+    if (m_fleetHandler || m_fleetWatchHandler)
+        hello.insert(QStringLiteral("fleet"), true);
     m_channel->send(hello);
 }
 
@@ -310,6 +312,11 @@ void Host::lost(const QString &why) {
     const auto requests = std::exchange(m_requests, {});
     for (const auto &reply : requests)
         reply({{"lost", true}});
+    if (m_fleetWatchActive) {
+        m_fleetWatchActive = false;
+        if (m_fleetWatchHandler)
+            m_fleetWatchHandler(false);
+    }
     setStatus(QStringLiteral("offline"), reason);
 
     // A computer just added gets crewd without asking; otherwise the window
@@ -526,6 +533,7 @@ void Host::received(const QCborMap &message) {
                 if (it.key().toString() != QLatin1String("t"))
                     meta.insert(it.key(), it.value());
             session->apply(message);
+            emit sessionMetaUpdated(session);
         }
     } else if (type == "snapshot") {
         if (Session *session = this->session(message.value("id").toString()))
@@ -544,5 +552,15 @@ void Host::received(const QCborMap &message) {
         res.insert(QStringLiteral("t"), QStringLiteral("config_res"));
         res.insert(QStringLiteral("r"), message.value("r"));
         send(res);
+    } else if (type == "fleet_req" && m_fleetHandler) {
+        QCborMap res = m_fleetHandler();
+        res.insert(QStringLiteral("t"), QStringLiteral("fleet_res"));
+        res.insert(QStringLiteral("r"), message.value("r"));
+        res.insert(QStringLiteral("ok"), true);
+        send(res);
+    } else if (type == "fleet_watch") {
+        m_fleetWatchActive = message.value("active").toBool();
+        if (m_fleetWatchHandler)
+            m_fleetWatchHandler(m_fleetWatchActive);
     }
 }

@@ -65,8 +65,9 @@ public:
     // more than the one value.
     static Value fromCbor(const std::string &data, bool *ok = nullptr);
 
-    // JSON, indented for people to read.
+    // JSON, indented for people to read, or compact single-line for NDJSON streams.
     std::string toJson() const;
+    std::string toCompactJson() const;
     static Value fromJson(const std::string &text, bool *ok = nullptr);
 
 private:

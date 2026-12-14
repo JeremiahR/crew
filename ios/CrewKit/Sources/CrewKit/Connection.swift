@@ -36,6 +36,13 @@ public final class Connection {
     /// Handles a relayed `crewd --config` request from an agent on this computer.
     /// Set before `connect()` so `hello` advertises `config: true`.
     public var onConfigRequest: ((_ request: JSON) -> JSON)?
+    /// Handles a relayed `crewd --agents` snapshot request from an agent on this computer.
+    /// Set before `connect()` so `hello` advertises `fleet: true`.
+    public var onFleetRequest: (() -> JSON)?
+    /// Called when crewd toggles fleet event streaming on or off (`fleet_watch`),
+    /// and with `false` if the connection closes while active.
+    public var onFleetWatch: ((_ active: Bool) -> Void)?
+    public private(set) var isFleetWatchActive = false
 
     private let makeTransport: () -> Transport
     private var transport: Transport?
@@ -88,6 +95,9 @@ public final class Connection {
         if onConfigRequest != nil {
             hello["config"] = .bool(true)
         }
+        if onFleetRequest != nil || onFleetWatch != nil {
+            hello["fleet"] = .bool(true)
+        }
         transport.send(Frame.encode(.map(hello)))
     }
 
@@ -95,6 +105,10 @@ public final class Connection {
         dropTransport()
         generation += 1
         failReplies()
+        if isFleetWatchActive {
+            isFleetWatchActive = false
+            onFleetWatch?(false)
+        }
         setState(.disconnected)
     }
 
@@ -115,6 +129,10 @@ public final class Connection {
         self.generation += 1
         transport = nil
         failReplies()
+        if isFleetWatchActive {
+            isFleetWatchActive = false
+            onFleetWatch?(false)
+        }
         if case .incompatible = state { return }
         setState(.failed(reason: reason))
     }
@@ -216,6 +234,19 @@ public final class Connection {
                 map["r"] = message["r"]
                 send(.map(map))
             }
+        case "fleet_req":
+            if let handler = onFleetRequest {
+                let res = handler()
+                var map = (CBOR(json: res).mapValue ?? [:])
+                map["t"] = .text("fleet_res")
+                map["r"] = message["r"]
+                map["ok"] = .bool(true)
+                send(.map(map))
+            }
+        case "fleet_watch":
+            let active = message["active"].bool
+            isFleetWatchActive = active
+            onFleetWatch?(active)
         default:
             break
         }
@@ -272,6 +303,23 @@ public final class Connection {
 
     /// Stops every agent there, and crewd.
     public func shutdown() { send(["t": "shutdown"]) }
+
+    /// Pushes a full fleet agent snapshot to crewd while `fleet_watch` is active.
+    public func sendFleetSnapshot(_ agents: [JSON]) {
+        send(["t": "fleet_snapshot", "agents": CBOR(json: .array(agents))])
+    }
+
+    /// Pushes a single fleet state-change event (`added`, `state`, or `removed`) to crewd.
+    public func sendFleetEvent(event: String, agent: JSON, prevState: String? = nil, prevPhase: String? = nil) {
+        var map: [String: CBOR] = [
+            "t": "fleet_event",
+            "event": CBOR(event),
+            "agent": CBOR(json: agent),
+        ]
+        if let prevState, !prevState.isEmpty { map["prev_state"] = CBOR(prevState) }
+        if let prevPhase, !prevPhase.isEmpty { map["prev_phase"] = CBOR(prevPhase) }
+        send(.map(map))
+    }
 
     // MARK: Terminals
 

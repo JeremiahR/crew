@@ -142,6 +142,53 @@ bool hasRollout(const std::string &folder, const std::string &suffix, int depth)
     return false;
 }
 
+// Collapse whitespace to single spaces and truncate to 200 bytes for one-line questions.
+std::string oneLineQuestion(const std::string &raw) {
+    std::string out;
+    bool inSpace = true;
+    for (const char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!inSpace) {
+                out += ' ';
+                inSpace = true;
+            }
+        } else {
+            out += ch;
+            inSpace = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    if (out.size() > 200)
+        out = out.substr(0, 199) + "\xe2\x80\xa6";
+    return out;
+}
+
+bool agentChangedMeaningfully(const Value &prev, const Value &next) {
+    const auto str = [](const Value &v, const char *k) -> const std::string & { return v[k].toString(); };
+    if (str(prev, "state") != str(next, "state") || str(prev, "phase") != str(next, "phase")
+        || str(prev, "question") != str(next, "question") || str(prev, "kind") != str(next, "kind")
+        || str(prev, "name") != str(next, "name") || prev["running"].toBool() != next["running"].toBool()
+        || prev["failed"].toBool() != next["failed"].toBool()
+        || prev["reachable"].toBool() != next["reachable"].toBool())
+        return true;
+    const std::string prevReq = prev["request"]["id"].toString();
+    const std::string nextReq = next["request"]["id"].toString();
+    return prevReq != nextReq;
+}
+
+Value buildEventFrame(const std::string &eventType, const std::string &scope, const Value &agent,
+                      const std::string &prevState = {}, const std::string &prevPhase = {}) {
+    Value frame = Value::map({{"t", "event"}, {"ts", nowMs()}, {"event", eventType}, {"scope", scope}});
+    for (const auto &[k, v] : agent.entries())
+        frame.insert(k, v);
+    if (!prevState.empty())
+        frame.insert("prev_state", prevState);
+    if (!prevPhase.empty())
+        frame.insert("prev_phase", prevPhase);
+    return frame;
+}
+
 } // namespace
 
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
@@ -361,6 +408,36 @@ void Daemon::drop(Client *client) {
             ++it;
         }
     }
+    for (auto it = m_pendingFleet.begin(); it != m_pendingFleet.end();) {
+        if (it->second.requester == client) {
+            it = m_pendingFleet.erase(it);
+        } else if (it->second.handler == client) {
+            Client *requester = it->second.requester;
+            const Value reqId = it->second.requestId;
+            it = m_pendingFleet.erase(it);
+            if (requester && !requester->gone)
+                send(requester, Value::map({{"t", "fleet_res"}, {"r", reqId}, {"ok", true},
+                                            {"scope", "local"}, {"agents", localFleetAgents()}}));
+        } else {
+            ++it;
+        }
+    }
+    bool fleetStateChanged = false;
+    bool providerDropped = false;
+    if (m_fleetProvider == client) {
+        m_fleetProvider = nullptr;
+        m_hasFleetCache = false;
+        m_fleetCache.clear();
+        fleetStateChanged = true;
+        providerDropped = true;
+    }
+    if (client->subscribedEvents) {
+        client->subscribedEvents = false;
+        client->awaitingFleetSnapshot = false;
+        fleetStateChanged = true;
+    }
+    if (fleetStateChanged)
+        syncFleetWatch(providerDropped);
     // Whoever is looping over the clients may still hold it; it goes later.
     Loop::instance().post([this, alive = std::weak_ptr<bool>(m_alive), client] {
         if (alive.expired())
@@ -421,6 +498,16 @@ void Daemon::handle(Client *client, const Value &message) {
         handleConfigRequest(client, message);
         return;
     }
+    // `crewd --agents`: one-shot fleet snapshot across all hosts (or local fallback).
+    if (type == "fleet_list") {
+        handleFleetList(client, message);
+        return;
+    }
+    // `crewd --events`: streaming fleet-wide agent state-change subscription.
+    if (type == "events_sub") {
+        handleEventsSub(client);
+        return;
+    }
     // A local diagnostic snapshot. Keep prompt text, user input and request
     // tokens out of the recording, even if callers redirect it to a file.
     if (type == "capture_prompt") {
@@ -449,6 +536,7 @@ void Daemon::handle(Client *client, const Value &message) {
         }
         client->greeted = true;
         client->handlesConfig = message["config"].toBool();
+        client->handlesFleet = message["fleet"].toBool();
         send(client, Value::map({{"t", "welcome"},
                                  {"v", protocolVersion},
                                  {"version", version},
@@ -457,10 +545,13 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"pasteImage", true},
                                  {"observer", true},
                                  {"config", true},
+                                 {"events", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
         send(client, list());
+        if (client->handlesFleet && hasEventSubscribers() && !m_fleetProvider)
+            syncFleetWatch();
         return;
     }
     // Any crewd stops for `crewd --stop`, whatever version that is: the
@@ -492,6 +583,18 @@ void Daemon::handle(Client *client, const Value &message) {
                 reply.insert("error", message["error"]);
             send(requester, reply);
         }
+        return;
+    }
+    if (type == "fleet_res") {
+        handleFleetResponse(message);
+        return;
+    }
+    if (type == "fleet_snapshot") {
+        handleFleetSnapshot(client, message);
+        return;
+    }
+    if (type == "fleet_event") {
+        handleFleetEvent(client, message);
         return;
     }
 
@@ -641,12 +744,18 @@ void Daemon::broadcast(const Value &message) {
             send(client.get(), message);
 }
 
-void Daemon::broadcastList() { broadcast(list()); }
+void Daemon::broadcastList() {
+    broadcast(list());
+    if (!m_fleetProvider && hasEventSubscribers())
+        syncLocalEvents(false);
+}
 
 void Daemon::broadcastMeta(const Terminal *terminal) {
     Value message = meta(terminal);
     message.insert("t", "meta");
     broadcast(message);
+    if (!m_fleetProvider && hasEventSubscribers())
+        syncLocalEvents(false);
 }
 
 Value Daemon::snapshot(const Terminal *terminal) const {
@@ -783,7 +892,7 @@ void Daemon::handleConfigRequest(Client *client, const Value &message) {
         send(client, handleLocalConfig(message));
         return;
     }
-    const int64_t relayId = ++m_nextConfigRelay;
+    const int64_t relayId = ++m_nextRelay;
     auto timer = std::make_unique<Timer>();
     timer->setSingleShot(true);
     timer->setInterval(5000);
@@ -801,7 +910,7 @@ void Daemon::handleConfigRequest(Client *client, const Value &message) {
                                         {"error", "timed out waiting for Crew client"}}));
     });
     timer->start();
-    m_pendingConfig.emplace(relayId, PendingConfig{client, message["r"], handler, std::move(timer)});
+    m_pendingConfig.emplace(relayId, PendingRelay{client, message["r"], handler, std::move(timer)});
 
     Value forwarded = Value::map({{"t", "config_req"}, {"r", relayId}, {"action", message["action"]}});
     if (message.contains("target"))
@@ -863,6 +972,302 @@ Value Daemon::handleLocalConfig(const Value &message) {
 
     return Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
                        {"error", "unknown config action '" + action + "'"}});
+}
+
+bool Daemon::hasEventSubscribers() const {
+    for (const auto &c : m_clients)
+        if (!c->gone && c->subscribedEvents)
+            return true;
+    return false;
+}
+
+Value Daemon::localAgentInfo(const Terminal *terminal) const {
+    const bool started = terminal->started();
+    const bool running = terminal->running();
+    const bool busy = terminal->busy();
+    const bool attention = terminal->attention();
+    const bool failed = terminal->failed();
+    const std::string &activity = terminal->activity();
+    const std::string &kind = terminal->kind();
+    const Value obs = terminal->observer().snapshot();
+
+    const std::string phase = !started                                                   ? "notStarted"
+        : (terminal->problem() != Terminal::NoProblem || failed
+           || (!running && terminal->exitCode() != 0))                                   ? "failed"
+        : !running                                                                       ? "stopped"
+        : activity == "blocked"                                                          ? "blocked"
+        : (activity == "working" || (activity.empty() && busy))                          ? "working"
+        : attention                                                                      ? "unread"
+                                                                                         : "idle";
+
+    const std::string state = !started                                                   ? "not started"
+        : !running                                                                       ? "exited"
+        : (phase == "blocked" || activity == "blocked")                                  ? "needs you"
+        : (phase == "working" || activity == "working")                                  ? "working"
+        : (phase == "unread" || activity == "done")                                      ? "done"
+                                                                                         : "idle";
+
+    std::string question = oneLineQuestion(terminal->message());
+    if (question.empty() && obs["request"].isMap())
+        question = oneLineQuestion(obs["request"]["question"].toString());
+    if (question.empty() && state == "needs you")
+        question = kind == "permission" ? "permission to go on"
+            : kind == "auth"            ? "signing in"
+                                        : "an answer";
+
+    Value info = Value::map({{"id", terminal->id()},
+                             {"host", "local"},
+                             {"computer", hostName()},
+                             {"name", terminal->name()},
+                             {"agent", terminal->agent()},
+                             {"folder", displayPath(terminal->directory())},
+                             {"state", state},
+                             {"phase", phase},
+                             {"activity", activity},
+                             {"running", running},
+                             {"busy", busy},
+                             {"attention", attention},
+                             {"failed", failed},
+                             {"reachable", true},
+                             {"focused", false}});
+    if (!kind.empty())
+        info.insert("kind", kind);
+    if (!question.empty())
+        info.insert("question", question);
+    if (!terminal->title().empty())
+        info.insert("title", terminal->title());
+    if (obs["request"].isMap())
+        info.insert("request", obs["request"]);
+    return info;
+}
+
+Value Daemon::localFleetAgents() const {
+    Value::List list;
+    list.reserve(m_terminals.size());
+    for (const Terminal *terminal : m_terminals)
+        list.push_back(localAgentInfo(terminal));
+    return Value(std::move(list));
+}
+
+void Daemon::handleFleetList(Client *client, const Value &message) {
+    Client *handler = nullptr;
+    for (const auto &candidate : m_clients) {
+        if (!candidate->gone && candidate->greeted && candidate->handlesFleet) {
+            handler = candidate.get();
+            break;
+        }
+    }
+    if (!handler) {
+        send(client, Value::map({{"t", "fleet_res"}, {"r", message["r"]}, {"ok", true},
+                                 {"scope", "local"}, {"agents", localFleetAgents()}}));
+        return;
+    }
+    const int64_t relayId = ++m_nextRelay;
+    auto timer = std::make_unique<Timer>();
+    timer->setSingleShot(true);
+    timer->setInterval(5000);
+    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId] {
+        if (alive.expired())
+            return;
+        auto it = m_pendingFleet.find(relayId);
+        if (it == m_pendingFleet.end())
+            return;
+        Client *requester = it->second.requester;
+        const Value reqId = it->second.requestId;
+        m_pendingFleet.erase(it);
+        if (requester && !requester->gone)
+            send(requester, Value::map({{"t", "fleet_res"}, {"r", reqId}, {"ok", true},
+                                        {"scope", "local"}, {"agents", localFleetAgents()}}));
+    });
+    timer->start();
+    m_pendingFleet.emplace(relayId, PendingRelay{client, message["r"], handler, std::move(timer)});
+    send(handler, Value::map({{"t", "fleet_req"}, {"r", relayId}}));
+}
+
+void Daemon::handleFleetResponse(const Value &message) {
+    const int64_t relayId = message["r"].toInt();
+    auto it = m_pendingFleet.find(relayId);
+    if (it == m_pendingFleet.end())
+        return;
+    Client *requester = it->second.requester;
+    const Value reqId = it->second.requestId;
+    m_pendingFleet.erase(it);
+    if (requester && !requester->gone) {
+        const std::string scope = message["scope"].toString().empty() ? "fleet" : message["scope"].toString();
+        send(requester, Value::map({{"t", "fleet_res"},
+                                    {"r", reqId},
+                                    {"ok", true},
+                                    {"scope", scope},
+                                    {"agents", message["agents"].isArray() ? message["agents"] : Value::array()}}));
+    }
+}
+
+void Daemon::handleEventsSub(Client *client) {
+    client->subscribedEvents = true;
+    client->awaitingFleetSnapshot = false;
+    syncFleetWatch();
+    if (m_fleetProvider) {
+        if (m_hasFleetCache) {
+            send(client, Value::map({{"t", "event"},
+                                     {"ts", nowMs()},
+                                     {"event", "snapshot"},
+                                     {"scope", "fleet"},
+                                     {"agents", Value(m_fleetCache)}}));
+        } else {
+            client->awaitingFleetSnapshot = true;
+        }
+    } else {
+        // Local-only mode: initialize tracking table if first local subscriber and send snapshot.
+        if (!m_localTrackingActive) {
+            m_localTracked.clear();
+            for (const Terminal *terminal : m_terminals)
+                m_localTracked[terminal->id()] = localAgentInfo(terminal);
+            m_localTrackingActive = true;
+        }
+        send(client, Value::map({{"t", "event"},
+                                 {"ts", nowMs()},
+                                 {"event", "snapshot"},
+                                 {"scope", "local"},
+                                 {"agents", localFleetAgents()}}));
+    }
+}
+
+void Daemon::syncFleetWatch(bool forceLocalSnapshot) {
+    if (!hasEventSubscribers()) {
+        if (m_fleetProvider && !m_fleetProvider->gone)
+            send(m_fleetProvider, Value::map({{"t", "fleet_watch"}, {"active", false}}));
+        m_fleetProvider = nullptr;
+        m_hasFleetCache = false;
+        m_fleetCache.clear();
+        m_localTrackingActive = false;
+        m_localTracked.clear();
+        return;
+    }
+    if (m_fleetProvider && !m_fleetProvider->gone)
+        return;
+
+    Client *candidate = nullptr;
+    for (const auto &c : m_clients) {
+        if (!c->gone && c->greeted && c->handlesFleet) {
+            candidate = c.get();
+            break;
+        }
+    }
+    if (candidate) {
+        m_fleetProvider = candidate;
+        m_hasFleetCache = false;
+        m_fleetCache.clear();
+        m_localTrackingActive = false;
+        m_localTracked.clear();
+        for (const auto &c : m_clients)
+            if (!c->gone && c->subscribedEvents)
+                c->awaitingFleetSnapshot = true;
+        send(m_fleetProvider, Value::map({{"t", "fleet_watch"}, {"active", true}}));
+    } else {
+        m_fleetProvider = nullptr;
+        m_hasFleetCache = false;
+        m_fleetCache.clear();
+        if (forceLocalSnapshot)
+            syncLocalEvents(true);
+    }
+}
+
+void Daemon::handleFleetSnapshot(Client *client, const Value &message) {
+    if (client != m_fleetProvider)
+        return;
+    m_fleetCache = message["agents"].list();
+    m_hasFleetCache = true;
+    const Value snap = Value::map({{"t", "event"},
+                                   {"ts", nowMs()},
+                                   {"event", "snapshot"},
+                                   {"scope", "fleet"},
+                                   {"agents", Value(m_fleetCache)}});
+    for (const auto &c : m_clients) {
+        if (!c->gone && c->subscribedEvents && c->awaitingFleetSnapshot) {
+            c->awaitingFleetSnapshot = false;
+            send(c.get(), snap);
+        }
+    }
+}
+
+void Daemon::handleFleetEvent(Client *client, const Value &message) {
+    if (client != m_fleetProvider)
+        return;
+    const std::string eventType = message["event"].toString();
+    const Value &agent = message["agent"];
+    if (eventType.empty() || !agent.isMap())
+        return;
+
+    const std::string host = agent["host"].toString();
+    const std::string id = agent["id"].toString();
+    auto matchKey = [&](const Value &entry) {
+        return entry["host"].toString() == host && entry["id"].toString() == id;
+    };
+    if (eventType == "removed") {
+        m_fleetCache.erase(std::remove_if(m_fleetCache.begin(), m_fleetCache.end(), matchKey), m_fleetCache.end());
+    } else {
+        auto it = std::find_if(m_fleetCache.begin(), m_fleetCache.end(), matchKey);
+        if (it != m_fleetCache.end())
+            *it = agent;
+        else
+            m_fleetCache.push_back(agent);
+    }
+
+    const Value frame = buildEventFrame(eventType, "fleet", agent, message["prev_state"].toString(),
+                                        message["prev_phase"].toString());
+    for (const auto &c : m_clients) {
+        if (!c->gone && c->subscribedEvents && !c->awaitingFleetSnapshot)
+            send(c.get(), frame);
+    }
+}
+
+void Daemon::syncLocalEvents(bool sendSnapshots) {
+    if (sendSnapshots) {
+        m_localTracked.clear();
+        for (const Terminal *terminal : m_terminals)
+            m_localTracked[terminal->id()] = localAgentInfo(terminal);
+        m_localTrackingActive = true;
+        const Value snap = Value::map({{"t", "event"},
+                                       {"ts", nowMs()},
+                                       {"event", "snapshot"},
+                                       {"scope", "local"},
+                                       {"agents", localFleetAgents()}});
+        for (const auto &c : m_clients) {
+            if (!c->gone && c->subscribedEvents) {
+                c->awaitingFleetSnapshot = false;
+                send(c.get(), snap);
+            }
+        }
+        return;
+    }
+    if (!m_localTrackingActive)
+        return;
+
+    std::map<std::string, Value> next;
+    std::vector<Value> frames;
+    for (const Terminal *terminal : m_terminals) {
+        Value info = localAgentInfo(terminal);
+        const std::string id = terminal->id();
+        auto prevIt = m_localTracked.find(id);
+        if (prevIt == m_localTracked.end()) {
+            frames.push_back(buildEventFrame("added", "local", info));
+        } else if (agentChangedMeaningfully(prevIt->second, info)) {
+            frames.push_back(buildEventFrame("state", "local", info, prevIt->second["state"].toString(),
+                                             prevIt->second["phase"].toString()));
+        }
+        next.emplace(id, std::move(info));
+    }
+    for (const auto &[id, prev] : m_localTracked) {
+        if (next.find(id) == next.end())
+            frames.push_back(buildEventFrame("removed", "local", prev));
+    }
+    m_localTracked = std::move(next);
+
+    for (const Value &frame : frames) {
+        for (const auto &c : m_clients)
+            if (!c->gone && c->subscribedEvents)
+                send(c.get(), frame);
+    }
 }
 
 Terminal *Daemon::add(const std::string &id, const std::string &agent, const std::string &directory,
@@ -1264,6 +1669,53 @@ void Daemon::findCodexConversations() {
         saveLater();
     if (m_codexStarted.empty())
         m_codexWatch.stop();
+}
+
+// Collapse whitespace to single spaces and truncate to 200 bytes for one-line questions.
+std::string oneLineQuestion(const std::string &raw) {
+    std::string out;
+    bool inSpace = true;
+    for (const char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!inSpace) {
+                out += ' ';
+                inSpace = true;
+            }
+        } else {
+            out += ch;
+            inSpace = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    if (out.size() > 200)
+        out = out.substr(0, 199) + "\xe2\x80\xa6";
+    return out;
+}
+
+bool agentChangedMeaningfully(const Value &prev, const Value &next) {
+    const auto str = [](const Value &v, const char *k) -> const std::string & { return v[k].toString(); };
+    if (str(prev, "state") != str(next, "state") || str(prev, "phase") != str(next, "phase")
+        || str(prev, "question") != str(next, "question") || str(prev, "kind") != str(next, "kind")
+        || str(prev, "name") != str(next, "name") || prev["running"].toBool() != next["running"].toBool()
+        || prev["failed"].toBool() != next["failed"].toBool()
+        || prev["reachable"].toBool() != next["reachable"].toBool())
+        return true;
+    const std::string prevReq = prev["request"]["id"].toString();
+    const std::string nextReq = next["request"]["id"].toString();
+    return prevReq != nextReq;
+}
+
+Value buildEventFrame(const std::string &eventType, const std::string &scope, const Value &agent,
+                      const std::string &prevState = {}, const std::string &prevPhase = {}) {
+    Value frame = Value::map({{"t", "event"}, {"ts", nowMs()}, {"event", eventType}, {"scope", scope}});
+    for (const auto &[k, v] : agent.entries())
+        frame.insert(k, v);
+    if (!prevState.empty())
+        frame.insert("prev_state", prevState);
+    if (!prevPhase.empty())
+        frame.insert("prev_phase", prevPhase);
+    return frame;
 }
 
 } // namespace crewd

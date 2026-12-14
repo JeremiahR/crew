@@ -9,6 +9,8 @@ public struct Welcome: Equatable, Sendable {
     public var id: String
     /// True when crewd supports the non-intrusive `peek` request.
     public var supportsPeek: Bool
+    /// True when crewd supports fleet-wide agent event subscriptions (`crewd --events`).
+    public var supportsEvents: Bool
     public var host: String
     public var home: String
 
@@ -17,6 +19,7 @@ public struct Welcome: Equatable, Sendable {
         crewdVersion = message["version"].string
         id = message["id"].string
         supportsPeek = message["peek"].bool
+        supportsEvents = message["events"].bool
         host = message["host"].string
         home = message["home"].string
     }

@@ -26,6 +26,37 @@ QString sessionOrderKey(const Session *session) {
     return session->hostKey() + QLatin1Char('/') + session->id();
 }
 
+QString fleetStateOf(const Session *session) {
+    if (!session->reachable())
+        return QStringLiteral("unreachable");
+    if (!session->started())
+        return QStringLiteral("not started");
+    if (!session->running())
+        return QStringLiteral("exited");
+    const QString phase = session->phase(), activity = session->activity();
+    if (phase == QLatin1String("blocked") || activity == QLatin1String("blocked"))
+        return QStringLiteral("needs you");
+    if (phase == QLatin1String("working") || activity == QLatin1String("working"))
+        return QStringLiteral("working");
+    if (phase == QLatin1String("unread") || activity == QLatin1String("done"))
+        return QStringLiteral("done");
+    return QStringLiteral("idle");
+}
+
+bool fleetAgentChanged(const QCborMap &prev, const QCborMap &next) {
+    const auto str = [](const QCborMap &m, const char *k) { return m.value(QLatin1String(k)).toString(); };
+    if (str(prev, "state") != str(next, "state") || str(prev, "phase") != str(next, "phase")
+        || str(prev, "question") != str(next, "question") || str(prev, "kind") != str(next, "kind")
+        || str(prev, "name") != str(next, "name")
+        || prev.value(QLatin1String("running")).toBool() != next.value(QLatin1String("running")).toBool()
+        || prev.value(QLatin1String("failed")).toBool() != next.value(QLatin1String("failed")).toBool()
+        || prev.value(QLatin1String("reachable")).toBool() != next.value(QLatin1String("reachable")).toBool())
+        return true;
+    const QString prevReq = prev.value(QLatin1String("request")).toMap().value(QLatin1String("id")).toString();
+    const QString nextReq = next.value(QLatin1String("request")).toMap().value(QLatin1String("id")).toString();
+    return prevReq != nextReq;
+}
+
 // crewd beside the window when it's run from where it was built or
 // installed, else whichever is on the PATH.
 QString crewdProgram() {
@@ -215,7 +246,15 @@ QString Backend::remoteCommand() {
 void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::sessionsChanged, this, &Backend::rebuild);
     connect(host, &Host::sessionChanged, this, &Backend::runningChanged);
+    connect(host, &Host::sessionMetaUpdated, this, &Backend::publishFleetDiff);
+    connect(host, &Host::stateChanged, this, &Backend::publishFleetDiff);
+    connect(host, &Host::nameChanged, this, &Backend::publishFleetDiff);
     connect(host, &Host::sessionBlocked, this, &Backend::blocked);
+    connect(host, &QObject::destroyed, this, [this, host] {
+        m_fleetWatchers.remove(host);
+        if (m_fleetWatchers.isEmpty())
+            m_fleetTracked.clear();
+    });
     host->setConfigHandler([this](const QCborMap &req) {
         const QJsonObject res = m_config->handleRequest(
             req.value(QStringLiteral("action")).toString(),
@@ -224,6 +263,111 @@ void Backend::connectHostSignals(Host *host) {
             req.value(QStringLiteral("value")).toJsonValue());
         return QCborValue::fromJsonValue(res).toMap();
     });
+    host->setFleetHandler([this] {
+        return QCborMap{{QStringLiteral("scope"), QStringLiteral("fleet")},
+                        {QStringLiteral("agents"), fleetAgentsCbor()}};
+    });
+    host->setFleetWatchHandler([this, host](bool active) { setHostFleetWatch(host, active); });
+}
+
+QCborMap Backend::fleetAgentInfo(const Session *session) const {
+    const QString state = fleetStateOf(session);
+    QString question = session->message();
+    if (question.isEmpty() && state == QLatin1String("needs you"))
+        question = session->kind() == QLatin1String("permission") ? QStringLiteral("permission to go on")
+            : session->kind() == QLatin1String("auth")            ? QStringLiteral("signing in")
+                                                                  : QStringLiteral("an answer");
+    QCborMap info{{QStringLiteral("id"), session->id()},
+                  {QStringLiteral("host"), session->hostKey()},
+                  {QStringLiteral("computer"), session->host() ? session->host()->name() : QString()},
+                  {QStringLiteral("name"), session->name()},
+                  {QStringLiteral("agent"), session->agent()},
+                  {QStringLiteral("folder"), session->displayDirectory()},
+                  {QStringLiteral("state"), state},
+                  {QStringLiteral("phase"), session->phase()},
+                  {QStringLiteral("activity"), session->activity()},
+                  {QStringLiteral("running"), session->running()},
+                  {QStringLiteral("busy"), session->busy()},
+                  {QStringLiteral("attention"), session->attention()},
+                  {QStringLiteral("failed"), session->failed()},
+                  {QStringLiteral("reachable"), session->reachable()},
+                  {QStringLiteral("focused"), session == m_shown.data()}};
+    if (!session->kind().isEmpty())
+        info.insert(QStringLiteral("kind"), session->kind());
+    if (!question.isEmpty())
+        info.insert(QStringLiteral("question"), question);
+    if (!session->title().isEmpty())
+        info.insert(QStringLiteral("title"), session->title());
+    const QCborValue req = session->observation().value(QStringLiteral("request"));
+    if (req.isMap())
+        info.insert(QStringLiteral("request"), req);
+    return info;
+}
+
+QCborArray Backend::fleetAgentsCbor() const {
+    QCborArray list;
+    for (const Session *session : m_sessions)
+        list.append(fleetAgentInfo(session));
+    return list;
+}
+
+void Backend::setHostFleetWatch(Host *host, bool active) {
+    if (!host)
+        return;
+    if (active) {
+        if (m_fleetWatchers.isEmpty()) {
+            m_fleetTracked.clear();
+            for (const Session *session : std::as_const(m_sessions))
+                m_fleetTracked.insert(sessionOrderKey(session), fleetAgentInfo(session));
+        }
+        m_fleetWatchers.insert(host);
+        host->send(QCborMap{{QStringLiteral("t"), QStringLiteral("fleet_snapshot")},
+                            {QStringLiteral("agents"), fleetAgentsCbor()}});
+    } else {
+        m_fleetWatchers.remove(host);
+        if (m_fleetWatchers.isEmpty())
+            m_fleetTracked.clear();
+    }
+}
+
+void Backend::publishFleetDiff() {
+    if (m_fleetWatchers.isEmpty())
+        return;
+    QHash<QString, QCborMap> next;
+    QList<QCborMap> events;
+    for (const Session *session : std::as_const(m_sessions)) {
+        const QString key = sessionOrderKey(session);
+        const QCborMap info = fleetAgentInfo(session);
+        auto prevIt = m_fleetTracked.constFind(key);
+        if (prevIt == m_fleetTracked.constEnd()) {
+            events.append(QCborMap{{QStringLiteral("t"), QStringLiteral("fleet_event")},
+                                   {QStringLiteral("event"), QStringLiteral("added")},
+                                   {QStringLiteral("agent"), info}});
+        } else if (fleetAgentChanged(prevIt.value(), info)) {
+            events.append(QCborMap{{QStringLiteral("t"), QStringLiteral("fleet_event")},
+                                   {QStringLiteral("event"), QStringLiteral("state")},
+                                   {QStringLiteral("agent"), info},
+                                   {QStringLiteral("prev_state"), prevIt.value().value(QStringLiteral("state"))},
+                                   {QStringLiteral("prev_phase"), prevIt.value().value(QStringLiteral("phase"))}});
+        }
+        next.insert(key, info);
+    }
+    for (auto it = m_fleetTracked.constBegin(); it != m_fleetTracked.constEnd(); ++it) {
+        if (!next.contains(it.key())) {
+            events.append(QCborMap{{QStringLiteral("t"), QStringLiteral("fleet_event")},
+                                   {QStringLiteral("event"), QStringLiteral("removed")},
+                                   {QStringLiteral("agent"), it.value()}});
+        }
+    }
+    m_fleetTracked = std::move(next);
+    if (events.isEmpty())
+        return;
+    for (Host *watcher : std::as_const(m_fleetWatchers)) {
+        if (!watcher || !watcher->connected())
+            continue;
+        for (const QCborMap &event : events)
+            watcher->send(event);
+    }
 }
 
 Host *Backend::addHostObject(Host *host) {
@@ -392,6 +536,7 @@ void Backend::rebuild() {
     m_current = index;
     m_shown = m_sessions.value(index);
     emit currentChanged();
+    publishFleetDiff();
 }
 
 void Backend::setCurrent(int index) {

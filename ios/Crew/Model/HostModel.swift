@@ -34,6 +34,10 @@ final class HostModel {
     @ObservationIgnored var onScreenChange: ((String) -> Void)?
     /// Handles a relayed `crewd --config` request from an agent on this computer.
     @ObservationIgnored var onConfigRequest: ((JSON) -> JSON)?
+    /// Handles a relayed `crewd --agents` fleet snapshot request from an agent on this computer.
+    @ObservationIgnored var onFleetRequest: (() -> JSON)?
+    /// Called when crewd toggles fleet event streaming on or off.
+    @ObservationIgnored var onFleetWatch: ((Bool) -> Void)?
     /// Terminals a view has attached, and ones the voice supervisor is
     /// reading: each is detached only when neither wants it.
     @ObservationIgnored private var viewAttached: Set<String> = []
@@ -71,6 +75,16 @@ final class HostModel {
         connection.onConfigRequest = { [weak self] req in
             MainActor.assumeIsolated {
                 self?.onConfigRequest?(req) ?? ["ok": false, "error": "config isn't available"]
+            }
+        }
+        connection.onFleetRequest = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.onFleetRequest?() ?? ["scope": "fleet", "agents": []]
+            }
+        }
+        connection.onFleetWatch = { [weak self] active in
+            MainActor.assumeIsolated {
+                self?.onFleetWatch?(active)
             }
         }
     }
@@ -241,6 +255,12 @@ final class HostModel {
     }
 
     func update(_ computer: Computer) { self.computer = computer }
+
+    func sendFleetSnapshot(_ agents: [JSON]) { connection.sendFleetSnapshot(agents) }
+
+    func sendFleetEvent(event: String, agent: JSON, prevState: String? = nil, prevPhase: String? = nil) {
+        connection.sendFleetEvent(event: event, agent: agent, prevState: prevState, prevPhase: prevPhase)
+    }
 }
 
 private final class Relay: @unchecked Sendable {

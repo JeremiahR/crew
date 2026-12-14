@@ -549,6 +549,375 @@ int runConfigCli(const std::string &socketPath, const std::string &stateDir, con
     return 2;
 }
 
+volatile sig_atomic_t g_eventsStop = 0;
+
+void handleEventsSignal(int) { g_eventsStop = 1; }
+
+std::vector<std::string> splitCsvLower(const std::string &raw) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t comma = raw.find(',', start);
+        const std::string part = lowercase(trimmed(comma == std::string::npos ? raw.substr(start)
+                                                                              : raw.substr(start, comma - start)));
+        if (!part.empty())
+            out.push_back(part);
+        if (comma == std::string::npos)
+            break;
+        start = comma + 1;
+    }
+    return out;
+}
+
+bool containsFolded(const std::string &haystack, const std::string &needleLower) {
+    return lowercase(haystack).find(needleLower) != std::string::npos;
+}
+
+std::string canonicalStateToken(const std::string &token) {
+    if (token == "blocked" || token == "waiting" || token == "needs_you" || token == "needs-you"
+        || token == "needs you")
+        return "needs you";
+    if (token == "done" || token == "unread")
+        return "done";
+    if (token == "working" || token == "busy")
+        return "working";
+    if (token == "idle")
+        return "idle";
+    if (token == "exited" || token == "stopped")
+        return "exited";
+    if (token == "failed" || token == "error")
+        return "failed";
+    if (token == "not started" || token == "notstarted" || token == "not_started" || token == "not-started")
+        return "not started";
+    if (token == "unreachable" || token == "offline")
+        return "unreachable";
+    if (token == "removed" || token == "closed")
+        return "removed";
+    return token;
+}
+
+struct FleetFilter {
+    std::vector<std::string> agents;
+    std::vector<std::string> computers;
+    std::vector<std::string> states;
+    bool excludeSelf = false;
+    bool once = false;
+    int snapshotMode = 0; // 0 = auto (on unless --once), 1 = forced on, -1 = forced off
+    int64_t timeoutMs = -1;
+    std::string selfId;
+};
+
+bool matchesFilter(const Value &entry, const FleetFilter &f, const std::string &eventType = {}) {
+    if (f.excludeSelf && !f.selfId.empty() && entry["id"].toString() == f.selfId)
+        return false;
+    if (!f.agents.empty()) {
+        const std::string &id = entry["id"].toString();
+        const std::string &name = entry["name"].toString();
+        const std::string folderBase = fileName(entry["folder"].toString());
+        bool matched = false;
+        for (const std::string &want : f.agents) {
+            if (lowercase(id) == want || containsFolded(name, want)
+                || (!folderBase.empty() && containsFolded(folderBase, want))) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+            return false;
+    }
+    if (!f.computers.empty()) {
+        const std::string &computer = entry["computer"].toString();
+        const std::string &host = entry["host"].toString();
+        bool matched = false;
+        for (const std::string &want : f.computers) {
+            if (containsFolded(computer, want) || containsFolded(host, want)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+            return false;
+    }
+    if (!f.states.empty()) {
+        const std::string state = lowercase(entry["state"].toString());
+        const std::string phase = lowercase(entry["phase"].toString());
+        const std::string activity = lowercase(entry["activity"].toString());
+        const bool failed = entry["failed"].toBool();
+        bool matched = false;
+        for (const std::string &raw : f.states) {
+            const std::string want = canonicalStateToken(raw);
+            if (eventType == "removed") {
+                if (want == "removed") {
+                    matched = true;
+                    break;
+                }
+                continue;
+            }
+            if (want == "failed") {
+                if (failed || phase == "failed") {
+                    matched = true;
+                    break;
+                }
+            } else if (state == want || phase == want || activity == want) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+            return false;
+    }
+    return true;
+}
+
+bool parseFleetArgs(const std::vector<std::string> &args, bool allowStreamFlags, FleetFilter *out, bool *showHelp,
+                    std::string *error) {
+    out->selfId = env("CREW_SESSION");
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &a = args[i];
+        const auto take = [&](std::string *dst) -> bool {
+            const size_t eq = a.find('=');
+            if (eq != std::string::npos) {
+                *dst = a.substr(eq + 1);
+                return true;
+            }
+            if (i + 1 >= args.size()) {
+                *error = a + " needs a value";
+                return false;
+            }
+            *dst = args[++i];
+            return true;
+        };
+        if (a == "--help" || a == "-h") {
+            *showHelp = true;
+            return true;
+        } else if (a == "--agent" || startsWith(a, "--agent=")) {
+            std::string val;
+            if (!take(&val))
+                return false;
+            for (auto &t : splitCsvLower(val))
+                out->agents.push_back(std::move(t));
+        } else if (a == "--computer" || startsWith(a, "--computer=") || a == "--host" || startsWith(a, "--host=")) {
+            std::string val;
+            if (!take(&val))
+                return false;
+            for (auto &t : splitCsvLower(val))
+                out->computers.push_back(std::move(t));
+        } else if (a == "--state" || startsWith(a, "--state=")) {
+            std::string val;
+            if (!take(&val))
+                return false;
+            for (auto &t : splitCsvLower(val))
+                out->states.push_back(std::move(t));
+        } else if (a == "--exclude-self") {
+            out->excludeSelf = true;
+        } else if (allowStreamFlags && a == "--once") {
+            out->once = true;
+        } else if (allowStreamFlags && a == "--snapshot") {
+            out->snapshotMode = 1;
+        } else if (allowStreamFlags && a == "--no-snapshot") {
+            out->snapshotMode = -1;
+        } else if (allowStreamFlags && (a == "--timeout" || startsWith(a, "--timeout="))) {
+            std::string val;
+            if (!take(&val))
+                return false;
+            char *end = nullptr;
+            const double sec = std::strtod(val.c_str(), &end);
+            if (!end || *end != '\0' || sec < 0) {
+                *error = "invalid --timeout value: " + val;
+                return false;
+            }
+            out->timeoutMs = int64_t(sec * 1000.0);
+        } else {
+            *error = "unknown option: " + a;
+            return false;
+        }
+    }
+    return true;
+}
+
+int runAgentsCli(const std::string &socketPath, const std::vector<std::string> &args) {
+    const auto printUsage = [](FILE *out) {
+        std::fprintf(out,
+                     "Usage: crewd --agents [OPTIONS]\n"
+                     "Print a JSON snapshot of every agent across all connected Crew computers\n"
+                     "(falls back to local crewd when no Crew app is connected).\n\n"
+                     "  --agent NAME|ID    Filter by agent id, name, or folder (comma-separated).\n"
+                     "  --computer NAME    Filter by computer or host key (comma-separated).\n"
+                     "  --state STATES     Filter by state (needs you, blocked, working, done, idle, exited, failed).\n"
+                     "  --exclude-self     Omit the calling agent ($CREW_SESSION).\n"
+                     "  --socket PATH      Override crewd socket path.\n");
+    };
+    FleetFilter filter;
+    bool showHelp = false;
+    std::string error;
+    if (!parseFleetArgs(args, false, &filter, &showHelp, &error)) {
+        std::fprintf(stderr, "crewd --agents: %s\n", error.c_str());
+        printUsage(stderr);
+        return 2;
+    }
+    if (showHelp) {
+        printUsage(stdout);
+        return 0;
+    }
+    Value reply;
+    if (!oneShotRequest(socketPath, Value::map({{"t", "fleet_list"}, {"r", int64_t(1)}}), &reply)
+        || reply["t"].toString() != "fleet_res") {
+        std::fprintf(stderr, "crewd --agents: couldn't reach crewd at %s\n", socketPath.c_str());
+        return 1;
+    }
+    Value::List filtered;
+    for (const Value &agent : reply["agents"].list())
+        if (matchesFilter(agent, filter))
+            filtered.push_back(agent);
+    const Value out = Value::map({{"scope", reply["scope"].toString()}, {"agents", Value(std::move(filtered))}});
+    std::printf("%s", out.toJson().c_str());
+    return 0;
+}
+
+int runEventsCli(const std::string &socketPath, const std::vector<std::string> &args) {
+    const auto printUsage = [](FILE *out) {
+        std::fprintf(out,
+                     "Usage: crewd --events [OPTIONS]\n"
+                     "Stream live NDJSON state-change events for every agent across all connected\n"
+                     "Crew computers (local and remote).\n\n"
+                     "  --agent NAME|ID    Filter by agent id, name, or folder (comma-separated).\n"
+                     "  --computer NAME    Filter by computer or host key (comma-separated).\n"
+                     "  --state STATES     Filter by state (needs you, blocked, working, done, idle, exited, failed, removed).\n"
+                     "  --exclude-self     Ignore events from the calling agent ($CREW_SESSION).\n"
+                     "  --once             Exit 0 immediately after the first matching change event.\n"
+                     "  --snapshot         Emit initial fleet snapshot (default unless --once).\n"
+                     "  --no-snapshot      Skip initial fleet snapshot.\n"
+                     "  --timeout SEC      Exit 124 after SEC seconds.\n"
+                     "  --socket PATH      Override crewd socket path.\n");
+    };
+    FleetFilter filter;
+    bool showHelp = false;
+    std::string error;
+    if (!parseFleetArgs(args, true, &filter, &showHelp, &error)) {
+        std::fprintf(stderr, "crewd --events: %s\n", error.c_str());
+        printUsage(stderr);
+        return 2;
+    }
+    if (showHelp) {
+        printUsage(stdout);
+        return 0;
+    }
+
+    const int sock = connectTo(socketPath);
+    if (sock < 0) {
+        std::fprintf(stderr, "crewd --events: couldn't reach crewd at %s\n", socketPath.c_str());
+        return 1;
+    }
+    setNonblocking(sock);
+
+    g_eventsStop = 0;
+    struct sigaction sa{};
+    sa.sa_handler = handleEventsSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Interrupt poll() cleanly on SIGINT/SIGTERM.
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+
+    std::string outBuf = frame(Value::map({{"t", "events_sub"}}));
+    for (int64_t until = nowMs() + 3000; !outBuf.empty() && nowMs() < until && !g_eventsStop;) {
+        if (!drain(sock, outBuf, true) || (!outBuf.empty() && !waitFor(sock, POLLOUT, int(until - nowMs())))) {
+            ::close(sock);
+            return 1;
+        }
+    }
+    if (!outBuf.empty()) {
+        ::close(sock);
+        return g_eventsStop ? 0 : 1;
+    }
+
+    const bool emitSnapshot = filter.snapshotMode == 1 || (filter.snapshotMode == 0 && !filter.once);
+    const int64_t deadline = filter.timeoutMs >= 0 ? nowMs() + filter.timeoutMs : -1;
+    std::string in;
+
+    while (!g_eventsStop) {
+        while (in.size() >= 4) {
+            const uint32_t len = (uint32_t(uint8_t(in[0])) << 24) | (uint32_t(uint8_t(in[1])) << 16)
+                               | (uint32_t(uint8_t(in[2])) << 8) | uint32_t(uint8_t(in[3]));
+            if (len > frameLimit) {
+                ::close(sock);
+                return 1;
+            }
+            if (in.size() < 4 + len)
+                break;
+            bool ok = false;
+            const Value msg = Value::fromCbor(in.substr(4, len), &ok);
+            in.erase(0, 4 + len);
+            if (!ok || !msg.isMap()) {
+                ::close(sock);
+                return 1;
+            }
+            if (msg["t"].toString() != "event")
+                continue;
+            const std::string eventType = msg["event"].toString();
+            if (eventType == "snapshot") {
+                if (!emitSnapshot)
+                    continue;
+                Value::List filtered;
+                for (const Value &agent : msg["agents"].list())
+                    if (matchesFilter(agent, filter))
+                        filtered.push_back(agent);
+                const Value line = Value::map({{"ts", msg["ts"]},
+                                               {"event", "snapshot"},
+                                               {"scope", msg["scope"]},
+                                               {"agents", Value(std::move(filtered))}});
+                std::printf("%s\n", line.toCompactJson().c_str());
+                std::fflush(stdout);
+            } else {
+                if (!matchesFilter(msg, filter, eventType))
+                    continue;
+                Value line = Value::map();
+                for (const auto &[k, v] : msg.entries())
+                    if (k != "t")
+                        line.insert(k, v);
+                std::printf("%s\n", line.toCompactJson().c_str());
+                std::fflush(stdout);
+                if (filter.once) {
+                    ::close(sock);
+                    return 0;
+                }
+            }
+        }
+
+        int waitMs = -1;
+        if (deadline >= 0) {
+            const int64_t rem = deadline - nowMs();
+            if (rem <= 0) {
+                ::close(sock);
+                return 124;
+            }
+            waitMs = int(std::min<int64_t>(rem, 60000));
+        }
+        pollfd pfd{sock, POLLIN, 0};
+        const int r = ::poll(&pfd, 1, waitMs);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            ::close(sock);
+            return 1;
+        }
+        if (r == 0)
+            continue;
+        char chunk[65536];
+        const ssize_t n = ::read(sock, chunk, sizeof chunk);
+        if (n > 0) {
+            in.append(chunk, size_t(n));
+        } else if (n == 0) {
+            ::close(sock);
+            return 1;
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            ::close(sock);
+            return 1;
+        }
+    }
+    ::close(sock);
+    return 0;
+}
+
 int serve(const std::string &path, const std::string &state, const std::string &self) {
     if (env("CREW_SCOPE") != "0")
         config::installAgentSkill(homePath());
@@ -593,13 +962,17 @@ int serve(const std::string &path, const std::string &state, const std::string &
 void usage(FILE *out) {
     std::fprintf(out,
                  "Usage: crewd [--stdio | --stop] [--socket PATH] [--state FOLDER]\n"
-                 "       crewd --observe          Print recent activity without terminal content.\n"
+                 "       crewd --agents [OPTIONS]    Print JSON snapshot of all agents (local & remote).\n"
+                 "       crewd --events [OPTIONS]    Stream live NDJSON agent state-change events.\n"
+                 "       crewd --observe             Print recent activity without terminal content.\n"
                  "       crewd --capture-prompt ID   Print a redacted prompt layout for tests.\n"
                  "       crewd --hook STATE [KIND]\n"
                  "       crewd --config <get|set|path|schema> [ARGS...]\n"
                  "Keeps Crew's agents running.\n\n"
                  "  --stdio          Relay stdin and stdout to crewd, starting it if needed.\n"
                  "  --stop           Stop every agent and crewd.\n"
+                 "  --agents         List all agents across every connected Crew computer.\n"
+                 "  --events         Subscribe to live state-change events across all agents.\n"
                  "  --hook STATE     Tell crewd what the agent in $CREW_SESSION is doing.\n"
                  "  --config CMD     Read or update Crew desktop/iOS configuration.\n"
                  "  --socket PATH    Where crewd listens.\n"
@@ -618,9 +991,9 @@ int main(int argc, char *argv[]) {
         return hook(argv[2], argc >= 4 ? argv[3] : "");
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
-    bool stdio = false, stopping = false, configMode = false, observe = false;
+    bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false;
     std::string capture;
-    std::vector<std::string> configArgs;
+    std::vector<std::string> subArgs;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const auto value = [&](std::string *into) {
@@ -630,20 +1003,22 @@ int main(int argc, char *argv[]) {
             }
             *into = argv[++i];
         };
-        if (arg == "--config") {
-            configMode = true;
+        if (arg == "--config" || arg == "--agents" || arg == "--events") {
+            configMode = arg == "--config";
+            agentsMode = arg == "--agents";
+            eventsMode = arg == "--events";
             for (int j = i + 1; j < argc; ++j) {
                 const std::string sub = argv[j];
                 if (sub == "--socket" && j + 1 < argc) {
                     socket = argv[++j];
                 } else if (startsWith(sub, "--socket=")) {
                     socket = sub.substr(9);
-                } else if (sub == "--state" && j + 1 < argc) {
+                } else if (configMode && sub == "--state" && j + 1 < argc) {
                     state = argv[++j];
-                } else if (startsWith(sub, "--state=")) {
+                } else if (configMode && startsWith(sub, "--state=")) {
                     state = sub.substr(8);
                 } else {
-                    configArgs.push_back(sub);
+                    subArgs.push_back(sub);
                 }
             }
             break;
@@ -698,7 +1073,11 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     if (configMode)
-        return runConfigCli(socket, state, configArgs);
+        return runConfigCli(socket, state, subArgs);
+    if (agentsMode)
+        return runAgentsCli(socket, subArgs);
+    if (eventsMode)
+        return runEventsCli(socket, subArgs);
     if (stdio)
         return relay(executablePath(argv[0]), socket, state);
     if (stopping)

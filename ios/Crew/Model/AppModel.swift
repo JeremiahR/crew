@@ -28,6 +28,9 @@ final class AppModel {
     @ObservationIgnored var onFocusChanged: (() -> Void)?
     /// Relayed `crewd --config` request from any connected host.
     @ObservationIgnored var onConfigRequest: ((JSON) -> JSON)?
+    /// Computers currently subscribing to fleet-wide agent events (`crewd --events`).
+    @ObservationIgnored private var fleetWatchers: Set<String> = []
+    @ObservationIgnored private var fleetTracked: [String: JSON] = [:]
     /// Sync model that mirrors local directory edits to the hub when signed in.
     @ObservationIgnored weak var sync: SyncModel?
 
@@ -45,10 +48,19 @@ final class AppModel {
         guard let key else { return }
         let host = HostModel(computer: computer, key: key)
         host.onHostKey = { [weak self] hostKey in self?.pin(computer.id, hostKey) }
-        host.onChange = { [weak self] in self?.onAgentsChanged?() }
+        host.onChange = { [weak self] in
+            self?.onAgentsChanged?()
+            self?.publishFleetDiff()
+        }
         host.onScreenChange = { [weak self] id in self?.onScreenChanged?(id) }
         host.onConfigRequest = { [weak self] req in
             self?.onConfigRequest?(req) ?? ["ok": false, "error": "config isn't available"]
+        }
+        host.onFleetRequest = { [weak self] in
+            self?.fleetSnapshotResponse() ?? ["scope": "fleet", "agents": []]
+        }
+        host.onFleetWatch = { [weak self] active in
+            self?.setHostFleetWatch(computer.id, active: active)
         }
         hosts[computer.id] = host
     }
@@ -77,8 +89,11 @@ final class AppModel {
     func remove(_ id: String) {
         hosts[id]?.disconnect()
         hosts[id] = nil
+        fleetWatchers.remove(id)
+        if fleetWatchers.isEmpty { fleetTracked.removeAll() }
         computers.removeAll { $0.id == id }
         onAgentsChanged?()
+        publishFleetDiff()
         path.removeAll { $0.computer == id }
         ComputerStore.save(computers)
         sync?.enqueueMutation { list in
@@ -93,6 +108,7 @@ final class AppModel {
         computers[index].name = name
         ComputerStore.save(computers)
         hosts[id]?.update(computers[index])
+        publishFleetDiff()
         sync?.enqueueMutation { list in
             list.map { item in
                 guard item.id == id else { return item }
@@ -182,6 +198,7 @@ final class AppModel {
 
         if hostsChanged {
             onAgentsChanged?()
+            publishFleetDiff()
         }
     }
 
@@ -190,6 +207,7 @@ final class AppModel {
         computers[index].hostKey = hostKey
         ComputerStore.save(computers)
         hosts[id]?.update(computers[index])
+        publishFleetDiff()
     }
 
     // MARK: Connecting
@@ -226,4 +244,117 @@ final class AppModel {
     }
 
     var connectedHosts: [HostModel] { orderedHosts.filter { $0.state == .connected } }
+
+    // MARK: Fleet Events (`crewd --agents` / `crewd --events`)
+
+    private func fleetAgentInfo(host: HostModel, agent: Agent) -> JSON {
+        let reachable = host.state == .connected
+        let state = VoiceAgent.state(of: agent, reachable: reachable).rawValue
+        let phase = reachable ? agent.phase.rawValue : "offline"
+        var question = agent.message
+        if question.isEmpty && state == "needs you" {
+            question = agent.kind == "permission" ? "permission to go on"
+                : agent.kind == "auth" ? "signing in" : "an answer"
+        }
+        let focused = path.last == AgentRef(computer: host.computer.id, agent: agent.id)
+        var obj: [String: JSON] = [
+            "id": .string(agent.id),
+            "host": .string(host.computer.id),
+            "computer": .string(host.name),
+            "name": .string(agent.name),
+            "agent": .string(agent.agent),
+            "folder": .string(host.displayPath(agent.directory)),
+            "state": .string(state),
+            "phase": .string(phase),
+            "activity": .string(agent.activity),
+            "running": .bool(agent.running),
+            "busy": .bool(agent.busy),
+            "attention": .bool(agent.attention),
+            "failed": .bool(agent.failed),
+            "reachable": .bool(reachable),
+            "focused": .bool(focused),
+        ]
+        if !agent.kind.isEmpty { obj["kind"] = .string(agent.kind) }
+        if !question.isEmpty { obj["question"] = .string(question) }
+        if !agent.title.isEmpty { obj["title"] = .string(agent.title) }
+        let req = agent.observation["request"]
+        if case .object = req { obj["request"] = req }
+        return .object(obj)
+    }
+
+    private func fleetAgentsJson() -> [JSON] {
+        orderedHosts.flatMap { host in
+            host.agents.map { fleetAgentInfo(host: host, agent: $0) }
+        }
+    }
+
+    private func fleetSnapshotResponse() -> JSON {
+        .object([
+            "scope": .string("fleet"),
+            "agents": .array(fleetAgentsJson()),
+        ])
+    }
+
+    private func setHostFleetWatch(_ hostId: String, active: Bool) {
+        if active {
+            if fleetWatchers.isEmpty {
+                fleetTracked.removeAll()
+                for host in orderedHosts {
+                    for agent in host.agents {
+                        fleetTracked["\(host.computer.id)/\(agent.id)"] = fleetAgentInfo(host: host, agent: agent)
+                    }
+                }
+            }
+            fleetWatchers.insert(hostId)
+            hosts[hostId]?.sendFleetSnapshot(fleetAgentsJson())
+        } else {
+            fleetWatchers.remove(hostId)
+            if fleetWatchers.isEmpty { fleetTracked.removeAll() }
+        }
+    }
+
+    private static func fleetAgentChanged(_ prev: JSON, _ next: JSON) -> Bool {
+        if prev["state"].string != next["state"].string
+            || prev["phase"].string != next["phase"].string
+            || prev["question"].string != next["question"].string
+            || prev["kind"].string != next["kind"].string
+            || prev["name"].string != next["name"].string
+            || prev["running"].bool != next["running"].bool
+            || prev["failed"].bool != next["failed"].bool
+            || prev["reachable"].bool != next["reachable"].bool {
+            return true
+        }
+        return prev["request"]["id"].string != next["request"]["id"].string
+    }
+
+    private func publishFleetDiff() {
+        guard !fleetWatchers.isEmpty else { return }
+        var next: [String: JSON] = [:]
+        var events: [(event: String, agent: JSON, prevState: String?, prevPhase: String?)] = []
+        for host in orderedHosts {
+            for agent in host.agents {
+                let key = "\(host.computer.id)/\(agent.id)"
+                let info = fleetAgentInfo(host: host, agent: agent)
+                if let prev = fleetTracked[key] {
+                    if Self.fleetAgentChanged(prev, info) {
+                        events.append(("state", info, prev["state"].string, prev["phase"].string))
+                    }
+                } else {
+                    events.append(("added", info, nil, nil))
+                }
+                next[key] = info
+            }
+        }
+        for (key, prev) in fleetTracked where next[key] == nil {
+            events.append(("removed", prev, nil, nil))
+        }
+        fleetTracked = next
+        guard !events.isEmpty else { return }
+        for watcherId in fleetWatchers {
+            guard let watcher = hosts[watcherId], watcher.state == .connected else { continue }
+            for e in events {
+                watcher.sendFleetEvent(event: e.event, agent: e.agent, prevState: e.prevState, prevPhase: e.prevPhase)
+            }
+        }
+    }
 }

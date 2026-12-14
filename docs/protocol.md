@@ -54,11 +54,14 @@ Each message is a **CBOR map** (RFC 8949), sent as a frame:
 The client speaks first:
 
 ```
-→ {t: "hello", v: 1, config: true}
+→ {t: "hello", v: 1, config: true, fleet: true}
 ```
 
 `config: true` is optional and tells `crewd` this client can serve relayed
 `config_req` messages (from `crewd --config` running inside an agent).
+`fleet: true` is optional and tells `crewd` this client can serve fleet-wide
+agent snapshots (`fleet_req`) and live fleet state-change subscriptions
+(`fleet_watch`) for `crewd --agents` and `crewd --events`.
 
 A crewd of the same version answers with `welcome`, then the list of agents:
 
@@ -74,6 +77,7 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | `id` | Persistent lowercase UUIDv4 identifying this computer (from `~/.config/crew/id`). Optional (omitted by older crewds). |
 | `peek` | `true` when this crewd supports the `peek` request. Optional. |
 | `config` | `true` when this crewd supports relaying `crewd --config` requests. Optional. |
+| `events` | `true` when this crewd supports fleet snapshots (`crewd --agents`) and event subscriptions (`crewd --events`). Optional. |
 | `host` | The computer's hostname, to show. |
 | `home` | The user's home folder there, to show paths as `~/…`. |
 | `pid` | crewd's process id. Informational. |
@@ -216,6 +220,29 @@ iOS configuration synced through the Hub:
 
 If no client handles config, `crewd` reads/writes local `config.json` and
 `ios.json` in its state directory directly.
+
+### Fleet visibility & event stream (`crewd --agents`, `crewd --events`)
+
+Any agent (local or on a headless remote computer) can inspect or subscribe to
+state transitions across **every** computer connected to Crew:
+
+- **One-shot snapshot (`crewd --agents`):** the CLI sends `{t: "fleet_list", r: 1}`
+  over `crewd`'s Unix socket (no `hello` needed). If a connected client advertised
+  `fleet: true`, `crewd` relays `{t: "fleet_req", r}` to it and returns its
+  `{t: "fleet_res", r, ok: true, scope: "fleet", agents: [...]}` reply. If no
+  fleet client is connected (or it disconnects/times out), `crewd` replies with
+  its own local terminals (`scope: "local"`).
+- **Live push subscription (`crewd --events`):** the CLI sends `{t: "events_sub"}`
+  over `crewd`'s Unix socket and receives `{t: "event", ts, event, scope, ...}`
+  frames until it closes the socket. When subscriber count goes `0 → 1`, `crewd`
+  sends `{t: "fleet_watch", active: true}` to one `fleet: true` client (and
+  `active: false` when the last subscriber disconnects, keeping overhead at zero
+  when unused). While active, the Crew client pushes an initial
+  `{t: "fleet_snapshot", agents: [...]}` followed by
+  `{t: "fleet_event", event: "added"|"state"|"removed", agent: {...}, prev_state?, prev_phase?}`
+  whenever any agent on any computer changes state. If no fleet client is
+  connected, `crewd` streams local terminal events (`scope: "local"`) and
+  automatically upgrades to `scope: "fleet"` if a client connects.
 
 ### Commands
 

@@ -115,6 +115,10 @@ public:
     void request(QCborMap message, const std::function<void(const QCborMap &)> &reply);
     // Handler for relayed `crewd --config` requests from agents on this host.
     void setConfigHandler(std::function<QCborMap(const QCborMap &)> handler) { m_configHandler = std::move(handler); }
+    // Handlers for relayed `crewd --agents` and `crewd --events` fleet subscriptions.
+    void setFleetHandler(std::function<QCborMap()> handler) { m_fleetHandler = std::move(handler); }
+    void setFleetWatchHandler(std::function<void(bool)> handler) { m_fleetWatchHandler = std::move(handler); }
+    bool fleetWatchActive() const { return m_fleetWatchActive; }
 
 signals:
     void nameChanged();
@@ -127,6 +131,8 @@ signals:
     void sessionsChanged();
     // Something about one agent has changed, such as whether it runs.
     void sessionChanged(Session *session);
+    // Emitted once after an incoming `meta` frame finishes applying to a session.
+    void sessionMetaUpdated(Session *session);
     // One agent has just begun to wait for the user.
     void sessionBlocked(Session *session);
 
@@ -165,6 +171,9 @@ private:
     void applyList(const QCborArray &list);
     QHash<qint64, std::function<void(const QCborMap &)>> m_requests;
     std::function<QCborMap(const QCborMap &)> m_configHandler;
+    std::function<QCborMap()> m_fleetHandler;
+    std::function<void(bool)> m_fleetWatchHandler;
+    bool m_fleetWatchActive = false;
     qint64 m_nextRequest = 1;
     QTimer m_retry;
     int m_retryDelay = 500;

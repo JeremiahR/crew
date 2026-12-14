@@ -144,6 +144,10 @@ private:
     void restoreLocalHosts();
     void updateSyncFlags();
     void readLocalCrewdIdFromDisk(const QString &stateDirectory);
+    QCborMap fleetAgentInfo(const Session *session) const;
+    QCborArray fleetAgentsCbor() const;
+    void setHostFleetWatch(Host *host, bool active);
+    void publishFleetDiff();
 
     QString m_stateFile, m_legacyFile;
     SyncClient *m_sync = nullptr;
@@ -157,6 +161,8 @@ private:
     QStringList m_localConfigHosts;
     QSet<QString> m_justAddedIds;
     QList<Host *> m_hosts;
+    QSet<Host *> m_fleetWatchers;
+    QHash<QString, QCborMap> m_fleetTracked;
     QList<Session *> m_sessions;
     // Free-form cross-computer tab order ("<hostKey>/<sessionId>") used in
     // horizontal tab mode, persisted in window.json.

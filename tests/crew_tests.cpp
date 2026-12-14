@@ -4447,6 +4447,229 @@ JSON
             QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         }
     }
+
+    void fleetAgentsAndEventsSpanLocalAndRemoteHosts() {
+        // Two crewd daemons (local + simulated remote over fakeSsh) joined by one Backend.
+        QTemporaryDir remoteDir;
+        const QString remoteSock = remoteDir.path() + "/remote.sock";
+        const QString remoteState = remoteDir.path() + "/remote";
+        const QString sshScript = remoteDir.path() + "/ssh";
+        write(sshScript,
+              "#!/bin/sh\n"
+              "export CREW_SCOPE=0\n"
+              "export CREW_PROGRAM_CLAUDE='sleep 60'\n"
+              "exec '" CREWD_PROGRAM "' --stdio --socket '" + remoteSock.toUtf8() + "' --state '"
+                  + remoteState.toUtf8() + "'\n");
+        QFile::setPermissions(sshScript, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QByteArray oldSsh = qgetenv("CREW_SSH");
+        qputenv("CREW_SSH", sshScript.toUtf8());
+        const auto restoreEnv = qScopeGuard([&] {
+            if (oldSsh.isEmpty())
+                qunsetenv("CREW_SSH");
+            else
+                qputenv("CREW_SSH", oldSsh);
+            QProcess::execute(CREWD_PROGRAM, {"--stop", "--socket", remoteSock});
+        });
+
+        Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(rig.backend->addHost("remotebox"), QString());
+        Host *remote = qobject_cast<Host *>(rig.backend->host("remotebox"));
+        QVERIFY(remote);
+        QTRY_VERIFY_WITH_TIMEOUT(remote->connected(), 5000);
+
+        QTemporaryDir work;
+        QCOMPARE(create(*rig.backend, "local", "claude", work.path(), "alpha"), QString());
+        QCOMPARE(create(*rig.backend, "remotebox", "claude", work.path(), "beta"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->sessions().size(), 2, 5000);
+
+        Session *alpha = rig.local()->sessions().first();
+        Session *beta = remote->sessions().first();
+        QVERIFY(alpha && beta);
+        alpha->attach(10, 80);
+        beta->attach(10, 80);
+        QTRY_VERIFY_WITH_TIMEOUT(alpha->running() && beta->running(), 5000);
+
+        // 1. `crewd --agents` from EITHER host sees the entire fleet.
+        auto runAgents = [](const QString &sock, const QStringList &extra = {}, const QString &selfId = {}) {
+            QProcess p;
+            QProcessEnvironment pe = QProcessEnvironment::systemEnvironment();
+            if (selfId.isEmpty())
+                pe.remove("CREW_SESSION");
+            else
+                pe.insert("CREW_SESSION", selfId);
+            p.setProcessEnvironment(pe);
+            QStringList args{"--agents", "--socket", sock};
+            args << extra;
+            p.start(CREWD_PROGRAM, args);
+            QTest::qWait(10);
+            QElapsedTimer t;
+            t.start();
+            while (p.state() != QProcess::NotRunning && t.elapsed() < 5000)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            return std::pair<int, QJsonObject>{
+                p.state() == QProcess::NotRunning ? p.exitCode() : -1,
+                QJsonDocument::fromJson(p.readAllStandardOutput()).object(),
+            };
+        };
+
+        const auto [localRc, localSnap] = runAgents(rig.socket());
+        QCOMPARE(localRc, 0);
+        QCOMPARE(localSnap.value("scope").toString(), QString("fleet"));
+        QCOMPARE(localSnap.value("agents").toArray().size(), 2);
+
+        const auto [remoteRc, remoteSnap] = runAgents(remoteSock);
+        QCOMPARE(remoteRc, 0);
+        QCOMPARE(remoteSnap.value("scope").toString(), QString("fleet"));
+        QCOMPARE(remoteSnap.value("agents").toArray().size(), 2);
+
+        // `--exclude-self` omits the caller's session.
+        const auto [exclRc, exclSnap] = runAgents(rig.socket(), {"--exclude-self"}, alpha->id());
+        QCOMPARE(exclRc, 0);
+        QCOMPARE(exclSnap.value("agents").toArray().size(), 1);
+        QCOMPARE(exclSnap.value("agents").toArray().first().toObject().value("name").toString(), QString("beta"));
+
+        auto sendHook = [](const QString &sock, const QString &sessionId, const QString &state,
+                           const QString &kind = {}, const QByteArray &payload = {}) {
+            QProcess p;
+            QProcessEnvironment pe = QProcessEnvironment::systemEnvironment();
+            pe.insert("CREW_SOCKET", sock);
+            pe.insert("CREW_SESSION", sessionId);
+            p.setProcessEnvironment(pe);
+            QStringList args{"--hook", state};
+            if (!kind.isEmpty())
+                args << kind;
+            p.start(CREWD_PROGRAM, args);
+            QVERIFY(p.waitForStarted(3000));
+            if (!payload.isEmpty())
+                p.write(payload);
+            p.closeWriteChannel();
+            QTRY_VERIFY_WITH_TIMEOUT(p.state() == QProcess::NotRunning, 5000);
+            QCOMPARE(p.exitCode(), 0);
+        };
+
+        // 2. Streaming `crewd --events` on local sees a remote agent's transition to `needs you`.
+        {
+            QProcess sub;
+            QProcessEnvironment pe = QProcessEnvironment::systemEnvironment();
+            pe.insert("CREW_SESSION", alpha->id());
+            sub.setProcessEnvironment(pe);
+            sub.start(CREWD_PROGRAM, {"--events", "--socket", rig.socket(), "--exclude-self"});
+            QVERIFY(sub.waitForStarted(3000));
+
+            QByteArray buf;
+            QTRY_VERIFY_WITH_TIMEOUT(
+                [&] {
+                    buf += sub.readAllStandardOutput();
+                    return buf.contains('\n');
+                }(),
+                5000);
+            const qsizetype nl = buf.indexOf('\n');
+            const QJsonObject firstLine = QJsonDocument::fromJson(buf.left(nl)).object();
+            buf.remove(0, nl + 1);
+            QCOMPARE(firstLine.value("event").toString(), QString("snapshot"));
+            QCOMPARE(firstLine.value("scope").toString(), QString("fleet"));
+            QCOMPARE(firstLine.value("agents").toArray().size(), 1);
+            QCOMPARE(firstLine.value("agents").toArray().first().toObject().value("name").toString(), QString("beta"));
+            QVERIFY(rig.local()->fleetWatchActive());
+
+            sendHook(remoteSock, beta->id(), "blocked", "permission",
+                     R"({"tool_name":"Bash","tool_input":{"command":"deploy.sh"}})");
+            QTRY_COMPARE_WITH_TIMEOUT(beta->activity(), QString("blocked"), 3000);
+
+            QJsonObject blockedEvent;
+            QTRY_VERIFY_WITH_TIMEOUT(
+                [&] {
+                    if (!blockedEvent.isEmpty())
+                        return true;
+                    buf += sub.readAllStandardOutput();
+                    while (buf.contains('\n')) {
+                        const qsizetype pos = buf.indexOf('\n');
+                        const QJsonObject obj = QJsonDocument::fromJson(buf.left(pos)).object();
+                        buf.remove(0, pos + 1);
+                        if (obj.value("event").toString() == "state" && obj.value("state").toString() == "needs you") {
+                            blockedEvent = obj;
+                            return true;
+                        }
+                    }
+                    return false;
+                }(),
+                5000);
+            QCOMPARE(blockedEvent.value("scope").toString(), QString("fleet"));
+            QCOMPARE(blockedEvent.value("name").toString(), QString("beta"));
+            QCOMPARE(blockedEvent.value("computer").toString(), QString("remotebox"));
+            QCOMPARE(blockedEvent.value("phase").toString(), QString("blocked"));
+            QVERIFY(blockedEvent.value("question").toString().contains("Bash"));
+
+            sub.terminate();
+            QTRY_VERIFY_WITH_TIMEOUT(sub.state() == QProcess::NotRunning, 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(!rig.local()->fleetWatchActive(), 5000);
+        }
+
+        // 3. One-shot `crewd --events --once --state done` on remote wakes up on local agent finishing.
+        {
+            QProcess sub;
+            QProcessEnvironment pe = QProcessEnvironment::systemEnvironment();
+            pe.insert("CREW_SESSION", beta->id());
+            sub.setProcessEnvironment(pe);
+            sub.start(CREWD_PROGRAM,
+                      {"--events", "--socket", remoteSock, "--once", "--state", "done", "--exclude-self"});
+            QVERIFY(sub.waitForStarted(3000));
+            QTRY_VERIFY_WITH_TIMEOUT(remote->fleetWatchActive(), 5000);
+
+            sendHook(rig.socket(), alpha->id(), "working");
+            QTRY_COMPARE_WITH_TIMEOUT(alpha->activity(), QString("working"), 3000);
+            sendHook(rig.socket(), alpha->id(), "done");
+
+            QTRY_VERIFY_WITH_TIMEOUT(sub.state() == QProcess::NotRunning, 5000);
+            QCOMPARE(sub.exitCode(), 0);
+            const QList<QByteArray> lines = sub.readAllStandardOutput().trimmed().split('\n');
+            QCOMPARE(lines.size(), 1);
+            const QJsonObject ev = QJsonDocument::fromJson(lines.first()).object();
+            QCOMPARE(ev.value("event").toString(), QString("state"));
+            QCOMPARE(ev.value("scope").toString(), QString("fleet"));
+            QCOMPARE(ev.value("name").toString(), QString("alpha"));
+            QCOMPARE(ev.value("state").toString(), QString("done"));
+            QCOMPARE(ev.value("prev_state").toString(), QString("working"));
+            QTRY_VERIFY_WITH_TIMEOUT(!remote->fleetWatchActive(), 5000);
+        }
+
+        // 4. Local-only fallback when no Crew client is connected + `--timeout` returns 124.
+        {
+            QTemporaryDir soloDir;
+            const QString soloSock = soloDir.path() + "/solo.sock";
+            EmbeddedCrewd solo(soloDir.path() + "/crewd", soloSock, {{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+            crewd::Terminal *t = solo.daemon().create("claude", local8(work.path()), "solo", false);
+            QVERIFY(t);
+            t->attach(10, 80);
+            QTRY_VERIFY(t->running());
+
+            const auto [rc, snap] = runAgents(soloSock);
+            QCOMPARE(rc, 0);
+            QCOMPARE(snap.value("scope").toString(), QString("local"));
+            QCOMPARE(snap.value("agents").toArray().size(), 1);
+            QCOMPARE(snap.value("agents").toArray().first().toObject().value("name").toString(), QString("solo"));
+
+            QProcess sub;
+            sub.start(CREWD_PROGRAM, {"--events", "--socket", soloSock, "--once", "--state", "needs you"});
+            QVERIFY(sub.waitForStarted(3000));
+            QTest::qWait(80);
+            sendHook(soloSock, QString::fromStdString(t->id()), "blocked", "permission",
+                     R"({"tool_name":"Bash","tool_input":{"command":"ls"}})");
+            QTRY_VERIFY_WITH_TIMEOUT(sub.state() == QProcess::NotRunning, 5000);
+            QCOMPARE(sub.exitCode(), 0);
+            const QJsonObject ev = QJsonDocument::fromJson(sub.readAllStandardOutput().trimmed()).object();
+            QCOMPARE(ev.value("scope").toString(), QString("local"));
+            QCOMPARE(ev.value("state").toString(), QString("needs you"));
+
+            QProcess timed;
+            timed.start(CREWD_PROGRAM, {"--events", "--socket", soloSock, "--once", "--state", "done", "--timeout", "0.15"});
+            QVERIFY(timed.waitForStarted(3000));
+            QTRY_VERIFY_WITH_TIMEOUT(timed.state() == QProcess::NotRunning, 5000);
+            QCOMPARE(timed.exitCode(), 124);
+        }
+    }
 };
 
 QTEST_MAIN(CrewTests)

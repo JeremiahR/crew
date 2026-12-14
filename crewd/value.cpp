@@ -260,7 +260,9 @@ void quote(std::string &out, const std::string &s) {
 }
 
 void json(std::string &out, const Value &value, int indent) {
-    const std::string pad(size_t(indent + 4), ' '), close(size_t(indent), ' ');
+    const bool compact = indent < 0;
+    const std::string pad = compact ? std::string() : std::string(size_t(indent + 4), ' ');
+    const std::string close = compact ? std::string() : std::string(size_t(indent), ' ');
     switch (value.type()) {
     case Value::Null:
         out += "null";
@@ -290,11 +292,11 @@ void json(std::string &out, const Value &value, int indent) {
             out += "[]";
             break;
         }
-        out += "[\n";
+        out += compact ? "[" : "[\n";
         for (size_t i = 0; i < value.list().size(); ++i) {
             out += pad;
-            json(out, value.list()[i], indent + 4);
-            out += i + 1 < value.list().size() ? ",\n" : "\n";
+            json(out, value.list()[i], compact ? -1 : indent + 4);
+            out += i + 1 < value.list().size() ? (compact ? "," : ",\n") : (compact ? "" : "\n");
         }
         out += close + "]";
         break;
@@ -303,13 +305,13 @@ void json(std::string &out, const Value &value, int indent) {
             out += "{}";
             break;
         }
-        out += "{\n";
+        out += compact ? "{" : "{\n";
         for (size_t i = 0; i < value.entries().size(); ++i) {
             out += pad;
             quote(out, value.entries()[i].first);
-            out += ": ";
-            json(out, value.entries()[i].second, indent + 4);
-            out += i + 1 < value.entries().size() ? ",\n" : "\n";
+            out += compact ? ":" : ": ";
+            json(out, value.entries()[i].second, compact ? -1 : indent + 4);
+            out += i + 1 < value.entries().size() ? (compact ? "," : ",\n") : (compact ? "" : "\n");
         }
         out += close + "}";
         break;
@@ -590,6 +592,12 @@ std::string Value::toJson() const {
     std::string out;
     json(out, *this, 0);
     out += '\n';
+    return out;
+}
+
+std::string Value::toCompactJson() const {
+    std::string out;
+    json(out, *this, -1);
     return out;
 }
 

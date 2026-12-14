@@ -229,5 +229,103 @@ final class CrewdTests: XCTestCase {
         XCTAssertEqual(out["display"]["fontSize"].int, 18)
         XCTAssertEqual(on { iosCfg["display"]["fontSize"].int }, 18)
     }
+
+    func testRelaysFleetAgentsAndEventsToConnectedClient() throws {
+        var watchStates: [Bool] = []
+        let remoteAgent: JSON = [
+            "id": "remote-1",
+            "host": "hetzner",
+            "computer": "hetzner",
+            "name": "API Worker",
+            "agent": "claude",
+            "folder": "~/api",
+            "state": "working",
+            "phase": "working",
+            "activity": "working",
+            "running": true,
+            "busy": true,
+            "attention": false,
+            "failed": false,
+            "reachable": true,
+            "focused": false,
+        ]
+        on {
+            connection.onFleetRequest = {
+                ["scope": "fleet", "agents": [remoteAgent]]
+            }
+            connection.onFleetWatch = { [weak self] active in
+                watchStates.append(active)
+                if active {
+                    self?.connection.sendFleetSnapshot([remoteAgent])
+                }
+            }
+            connection.connect()
+        }
+        wait("the welcome") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsEvents }, true)
+
+        let crewd = ProcessInfo.processInfo.environment["CREWD"]!
+        let sockPath = folder.appendingPathComponent("crewd.sock").path
+
+        // 1. `crewd --agents` relays through `connection.onFleetRequest`.
+        let listProc = Process()
+        listProc.executableURL = URL(fileURLWithPath: crewd)
+        listProc.arguments = ["--agents", "--socket", sockPath]
+        let listPipe = Pipe()
+        listProc.standardOutput = listPipe
+        try listProc.run()
+        listProc.waitUntilExit()
+        XCTAssertEqual(listProc.terminationStatus, 0)
+        let listJson = try JSON.parse(listPipe.fileHandleForReading.readDataToEndOfFile())
+        XCTAssertEqual(listJson["scope"].string, "fleet")
+        XCTAssertEqual(listJson["agents"].array.count, 1)
+        XCTAssertEqual(listJson["agents"][0]["name"].string, "API Worker")
+
+        // 2. `crewd --events --once --state blocked` activates `fleet_watch`, receives pushed event, and turns watch off.
+        let subProc = Process()
+        subProc.executableURL = URL(fileURLWithPath: crewd)
+        subProc.arguments = ["--events", "--socket", sockPath, "--once", "--state", "blocked"]
+        let subPipe = Pipe()
+        subProc.standardOutput = subPipe
+        try subProc.run()
+
+        wait("fleet_watch active") { connection.isFleetWatchActive }
+        on {
+            let blocked: JSON = [
+                "id": "remote-1",
+                "host": "hetzner",
+                "computer": "hetzner",
+                "name": "API Worker",
+                "agent": "claude",
+                "folder": "~/api",
+                "state": "needs you",
+                "phase": "blocked",
+                "activity": "blocked",
+                "kind": "permission",
+                "question": "Approve Bash: deploy.sh",
+                "running": true,
+                "busy": false,
+                "attention": true,
+                "failed": false,
+                "reachable": true,
+                "focused": false,
+            ]
+            connection.sendFleetEvent(event: "state", agent: blocked, prevState: "working", prevPhase: "working")
+        }
+        subProc.waitUntilExit()
+        XCTAssertEqual(subProc.terminationStatus, 0)
+        let eventLine = String(data: subPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let ev = try JSON.parse(Data(eventLine.utf8))
+        XCTAssertEqual(ev["event"].string, "state")
+        XCTAssertEqual(ev["scope"].string, "fleet")
+        XCTAssertEqual(ev["name"].string, "API Worker")
+        XCTAssertEqual(ev["state"].string, "needs you")
+        XCTAssertEqual(ev["prev_state"].string, "working")
+        XCTAssertEqual(ev["question"].string, "Approve Bash: deploy.sh")
+
+        wait("fleet_watch deactivated") { !connection.isFleetWatchActive }
+        XCTAssertEqual(on { watchStates }, [true, false])
+    }
 }
 #endif

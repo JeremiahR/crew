@@ -98,11 +98,14 @@ private:
         std::string in, out;
         bool greeted = false;
         bool handlesConfig = false;
+        bool handlesFleet = false;
+        bool subscribedEvents = false;
+        bool awaitingFleetSnapshot = false;
         bool gone = false;
         std::map<Terminal *, Watch> watching;
         Terminal *viewing = nullptr;
     };
-    struct PendingConfig {
+    struct PendingRelay {
         Client *requester = nullptr;
         Value requestId;
         Client *handler = nullptr;
@@ -123,6 +126,16 @@ private:
     void handle(Client *client, const Value &message);
     void handleConfigRequest(Client *client, const Value &message);
     Value handleLocalConfig(const Value &message);
+    void handleFleetList(Client *client, const Value &message);
+    void handleEventsSub(Client *client);
+    void handleFleetResponse(const Value &message);
+    void handleFleetSnapshot(Client *client, const Value &message);
+    void handleFleetEvent(Client *client, const Value &message);
+    void syncFleetWatch(bool forceLocalSnapshot = false);
+    bool hasEventSubscribers() const;
+    Value localAgentInfo(const Terminal *terminal) const;
+    Value localFleetAgents() const;
+    void syncLocalEvents(bool sendSnapshots);
     void input(Terminal *terminal, const Value &message);
     void stateChanged(Terminal *terminal);
 
@@ -157,8 +170,14 @@ private:
     Loop::Id m_listenWatch = 0;
     int m_lockFd = -1;
     std::vector<std::unique_ptr<Client>> m_clients;
-    std::map<int64_t, PendingConfig> m_pendingConfig;
-    int64_t m_nextConfigRelay = 0;
+    std::map<int64_t, PendingRelay> m_pendingConfig;
+    std::map<int64_t, PendingRelay> m_pendingFleet;
+    int64_t m_nextRelay = 0;
+    Client *m_fleetProvider = nullptr;
+    bool m_hasFleetCache = false;
+    Value::List m_fleetCache;
+    bool m_localTrackingActive = false;
+    std::map<std::string, Value> m_localTracked;
     std::vector<Terminal *> m_terminals;
     // Closed, and gone once their processes have had a moment to hear it.
     std::vector<std::unique_ptr<Terminal>> m_closing;
