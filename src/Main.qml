@@ -347,6 +347,7 @@ ApplicationWindow {
                         visible: !!win.session
                         session: win.session
                         fontSize: backend.fontSize
+                        scrollSpeed: backend.scrollSpeed
                         foreground: theme.foreground
                         background: win.bg
                         cursorColor: theme.accent
@@ -359,6 +360,122 @@ ApplicationWindow {
                                     && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
                                 backend.restart(backend.current)
                                 event.accepted = true
+                            }
+                        }
+                    }
+
+                    // Overlay scrollbar: fades in on scroll or right-edge hover,
+                    // draggable to jump anywhere in long scrollback without stealing columns.
+                    Item {
+                        id: terminalScrollbar
+                        objectName: "terminalScrollbar"
+                        visible: terminal.visible && terminal.scrollbackLines > 0
+                        anchors.top: terminal.top
+                        anchors.bottom: terminal.bottom
+                        anchors.right: parent.right
+                        anchors.rightMargin: 4
+                        width: 12
+
+                        property bool active: false
+                        readonly property real thumbHeight: Math.max(28, Math.min(height, height * terminal.visibleFraction))
+                        readonly property real trackRange: Math.max(1, height - thumbHeight)
+                        readonly property real thumbY: terminal.scrollPosition * trackRange
+
+                        Timer {
+                            id: scrollbarHide
+                            interval: 1200
+                            onTriggered: terminalScrollbar.active = false
+                        }
+
+                        Connections {
+                            target: terminal
+                            function onScrollOffsetChanged() {
+                                terminalScrollbar.active = true
+                                scrollbarHide.restart()
+                            }
+                        }
+
+                        Rectangle {
+                            id: scrollbarThumb
+                            anchors.right: parent.right
+                            y: terminalScrollbar.thumbY
+                            width: (scrollbarMouse.containsMouse || scrollbarMouse.pressed) ? 7 : 4
+                            height: terminalScrollbar.thumbHeight
+                            radius: width / 2
+                            color: (scrollbarMouse.containsMouse || scrollbarMouse.pressed) ? theme.accent : win.dim
+                            opacity: (scrollbarMouse.containsMouse || scrollbarMouse.pressed) ? 0.9
+                                   : terminalScrollbar.active || terminal.scrollOffset > 0 ? 0.55 : 0.0
+
+                            Behavior on opacity { NumberAnimation { duration: 150 } }
+                            Behavior on width { NumberAnimation { duration: 100 } }
+                        }
+
+                        MouseArea {
+                            id: scrollbarMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.ArrowCursor
+                            property real dragOffset: 0
+
+                            function jumpToY(mouseY) {
+                                const top = Math.max(0, Math.min(terminalScrollbar.trackRange, mouseY - dragOffset))
+                                terminal.scrollPosition = top / terminalScrollbar.trackRange
+                            }
+
+                            onPressed: (mouse) => {
+                                if (mouse.y >= terminalScrollbar.thumbY && mouse.y <= terminalScrollbar.thumbY + terminalScrollbar.thumbHeight) {
+                                    dragOffset = mouse.y - terminalScrollbar.thumbY
+                                } else {
+                                    dragOffset = terminalScrollbar.thumbHeight / 2
+                                    jumpToY(mouse.y)
+                                }
+                                terminalScrollbar.active = true
+                                scrollbarHide.stop()
+                            }
+                            onPositionChanged: (mouse) => {
+                                if (pressed)
+                                    jumpToY(mouse.y)
+                            }
+                            onReleased: {
+                                scrollbarHide.restart()
+                                win.focusTerminal()
+                            }
+                        }
+                    }
+
+                    // Subtle jump-to-bottom pill whenever scrolled up in history.
+                    Rectangle {
+                        id: jumpBottomPill
+                        objectName: "jumpBottomPill"
+                        visible: terminal.visible && terminal.scrollOffset > 2
+                        anchors.right: terminal.right
+                        anchors.bottom: terminal.bottom
+                        anchors.rightMargin: 8
+                        anchors.bottomMargin: 8
+                        implicitWidth: jumpBottomLabel.implicitWidth + 20
+                        implicitHeight: 28
+                        radius: 14
+                        color: win.raised
+                        border.color: jumpBottomMouse.containsMouse ? theme.accent : win.line
+                        opacity: jumpBottomMouse.containsMouse ? 1.0 : 0.9
+
+                        Text {
+                            id: jumpBottomLabel
+                            anchors.centerIn: parent
+                            text: "↓ " + qsTr("Jump to bottom")
+                            color: jumpBottomMouse.containsMouse ? theme.accent : win.ink
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                        }
+
+                        MouseArea {
+                            id: jumpBottomMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                terminal.scrollToBottom()
+                                win.focusTerminal()
                             }
                         }
                     }

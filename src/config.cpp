@@ -217,6 +217,12 @@ int ConfigStore::fontSize() const {
                   32);
 }
 
+qreal ConfigStore::scrollSpeed() const {
+    return qBound(0.25,
+                  m_desktop.value(QStringLiteral("display")).toObject().value(QStringLiteral("scrollSpeed")).toDouble(1.0),
+                  5.0);
+}
+
 QString ConfigStore::voiceName() const {
     const std::string raw =
         m_desktop.value(QStringLiteral("voice")).toObject().value(QStringLiteral("voice")).toString().toStdString();
@@ -237,6 +243,11 @@ bool ConfigStore::bargeIn() const {
 void ConfigStore::setFontSize(int size) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("display.fontSize"),
                   qBound(9, size, 32));
+}
+
+void ConfigStore::setScrollSpeed(qreal speed) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("display.scrollSpeed"),
+                  qBound(0.25, speed, 5.0));
 }
 
 void ConfigStore::setVoiceName(const QString &voice) {

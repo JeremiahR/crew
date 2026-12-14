@@ -810,6 +810,48 @@ Rectangle {
                         Hint {
                             text: qsTr("Also %1 and %2.").arg(win.keyLabel("Ctrl+=")).arg(win.keyLabel("Ctrl+-"))
                         }
+
+                        RowLayout {
+                            Layout.topMargin: 16
+                            spacing: 6
+                            Text {
+                                Layout.preferredWidth: 150
+                                text: qsTr("Scroll speed")
+                                color: win.dim
+                                font.pixelSize: 13
+                            }
+                            FlatButton {
+                                objectName: "slowerScroll"
+                                label: "−"
+                                description: qsTr("Slower scrolling")
+                                implicitWidth: 32
+                                enabled: backend.scrollSpeed > 0.251
+                                onClicked: backend.scrollSpeed = Math.round((backend.scrollSpeed - 0.25) * 100) / 100
+                            }
+                            Text {
+                                objectName: "scrollSpeed"
+                                Layout.preferredWidth: 44
+                                horizontalAlignment: Text.AlignHCenter
+                                text: backend.scrollSpeed.toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1") + "×"
+                                color: win.ink
+                                font.pixelSize: 13
+                                font.family: theme.fixedFamily
+                            }
+                            FlatButton {
+                                objectName: "fasterScroll"
+                                label: "+"
+                                description: qsTr("Faster scrolling")
+                                implicitWidth: 32
+                                enabled: backend.scrollSpeed < 4.999
+                                onClicked: backend.scrollSpeed = Math.round((backend.scrollSpeed + 0.25) * 100) / 100
+                            }
+                            FlatButton {
+                                Layout.leftMargin: 6
+                                label: qsTr("Usual speed")
+                                visible: Math.abs(backend.scrollSpeed - 1.0) > 0.01
+                                onClicked: backend.scrollSpeed = 1.0
+                            }
+                        }
                     }
                 }
             }

@@ -118,6 +118,7 @@ public:
     int rows() const { return m_rows; }
     int cols() const { return m_cols; }
     int scrollbackLines() const { return int(m_scrollback.size()); }
+    const QVector<VTermScreenCell> *rowCells(int line) const;
     VTermScreenCell cell(int line, int col) const;
     VTermPos cursor() const { return m_cursor; }
     bool cursorVisible() const { return m_cursorVisible; }

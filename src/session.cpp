@@ -305,16 +305,21 @@ void Session::mouseButton(int button, bool pressed, VTermModifier mod) {
     input({{"mb", QCborArray{button, pressed, int(mod)}}});
 }
 
-VTermScreenCell Session::cell(int line, int col) const {
+const QVector<VTermScreenCell> *Session::rowCells(int line) const {
     const int scrollback = int(m_scrollback.size());
-    if (line < scrollback) {
-        const QVector<VTermScreenCell> &row = m_scrollback[size_t(line)];
-        return col >= 0 && col < row.size() ? row[col] : wire::blankCell();
-    }
+    if (line < 0)
+        return nullptr;
+    if (line < scrollback)
+        return &m_scrollback[size_t(line)];
     const int row = line - scrollback;
-    if (row < 0 || row >= m_rows || col < 0 || col >= m_screen[row].size())
-        return wire::blankCell();
-    return m_screen[row][col];
+    if (row < 0 || row >= m_rows)
+        return nullptr;
+    return &m_screen[row];
+}
+
+VTermScreenCell Session::cell(int line, int col) const {
+    const QVector<VTermScreenCell> *row = rowCells(line);
+    return row && col >= 0 && col < row->size() ? (*row)[col] : wire::blankCell();
 }
 
 QColor Session::toRgb(VTermColor color) const {

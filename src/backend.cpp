@@ -63,11 +63,17 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     m_config = new ConfigStore(directory, this);
     m_config->attachSync(m_sync);
     m_fontSize = m_config->fontSize();
+    m_scrollSpeed = m_config->scrollSpeed();
     connect(m_config, &ConfigStore::desktopChanged, this, [this] {
         const int next = m_config->fontSize();
         if (next != m_fontSize) {
             m_fontSize = next;
             emit fontSizeChanged();
+        }
+        const qreal nextSpeed = m_config->scrollSpeed();
+        if (!qFuzzyCompare(nextSpeed, m_scrollSpeed)) {
+            m_scrollSpeed = nextSpeed;
+            emit scrollSpeedChanged();
         }
     });
     connect(m_sync, &SyncClient::directoryChanged, this, &Backend::reconcileDirectory);
@@ -379,6 +385,16 @@ void Backend::setFontSize(int size) {
         m_config->setFontSize(size);
     emit fontSizeChanged();
     m_saveLater.start();
+}
+
+void Backend::setScrollSpeed(qreal speed) {
+    speed = qBound(0.25, speed, 5.0);
+    if (qFuzzyCompare(speed, m_scrollSpeed))
+        return;
+    m_scrollSpeed = speed;
+    if (m_config)
+        m_config->setScrollSpeed(speed);
+    emit scrollSpeedChanged();
 }
 
 void Backend::create(const QString &hostKey, const QString &agent, const QString &directory, const QString &name,

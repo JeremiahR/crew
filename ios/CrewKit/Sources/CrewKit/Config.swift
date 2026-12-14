@@ -31,7 +31,7 @@ public enum CrewConfig {
             ]
         }
         return [
-            "display": ["fontSize": 14],
+            "display": ["fontSize": 14, "scrollSpeed": 1.0],
             "voice": ["voice": "Puck", "language": "", "bargeIn": false],
         ]
     }
@@ -81,6 +81,9 @@ public enum CrewConfig {
         if let intVal = Int(trimmed) {
             return .number(Double(intVal))
         }
+        if let doubleVal = Double(trimmed), doubleVal.isFinite {
+            return .number(doubleVal)
+        }
         return .string(raw)
     }
 
@@ -113,6 +116,11 @@ public enum CrewConfig {
                 return .failure(ConfigError("display.fontSize must be an integer between \(minSize) and \(maxSize)"))
             }
             normalized = .number(Double(intVal))
+        case "display.scrollSpeed":
+            guard let speed = value.number, speed.isFinite, speed >= 0.25, speed <= 5.0 else {
+                return .failure(ConfigError("display.scrollSpeed must be a number between 0.25 and 5.0"))
+            }
+            normalized = .number(speed)
         case "voice.voice":
             guard let raw = value.string, let canonical = canonicalVoice(raw) else {
                 return .failure(ConfigError("voice.voice must be one of: \(GeminiLive.voices.joined(separator: ", "))"))

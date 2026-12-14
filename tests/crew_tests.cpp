@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QPainter>
 #include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -3464,6 +3465,68 @@ JSON
         QCOMPARE(rig.backend->config()->ios().value("voice").toObject().value("voice").toString(), QString("Orus"));
         QTRY_COMPARE_WITH_TIMEOUT(hub.config.value("ios").toObject().value("voice").toObject().value("voice").toString(),
                                   QString("Orus"), 3000);
+    }
+
+    void terminalScrollsSmoothlyAndHandlesWaylandDeltas() {
+        Rig rig({{"claude", {"/bin/sh", "-c",
+                             "i=1; while [ $i -le 80 ]; do printf 'scroll-line-%02d\\n' $i; i=$((i+1)); done; sleep 30"}}});
+        QTemporaryDir work;
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(*rig.backend, "local", "claude", work.path(), "scroller"), QString());
+        QTRY_COMPARE(rig.backend->sessions().size(), 1);
+        Session *session = rig.backend->session(0);
+
+        TerminalView view;
+        view.setSize(QSizeF(600, 200));
+        view.setSession(session);
+        QTRY_VERIFY(screen(session).contains("scroll-line-80"));
+        QTRY_VERIFY(view.scrollbackLines() >= 50);
+        QCOMPARE(view.scrollOffset(), 0);
+        QCOMPARE(view.scrollPosition(), 1.0);
+        QVERIFY(view.visibleFraction() > 0.0 && view.visibleFraction() < 0.5);
+
+        auto sendWheel = [&](QPoint pixelDelta, QPoint angleDelta, Qt::ScrollPhase phase = Qt::ScrollUpdate) {
+            QWheelEvent ev(QPointF(50, 50), QPointF(50, 50), pixelDelta, angleDelta, Qt::NoButton, Qt::NoModifier,
+                           phase, false);
+            QCoreApplication::sendEvent(&view, &ev);
+        };
+
+        // Small Wayland touchpad pixel delta (sub-line) is preserved, never truncated to 0.
+        sendWheel(QPoint(0, 6), QPoint(0, 48), Qt::ScrollBegin);
+        QVERIFY2(qAbs(view.scrollPixels() - 6.0) < 0.1, qPrintable(QString::number(view.scrollPixels())));
+        QVERIFY(view.scrollPosition() < 1.0);
+
+        // Paint cleanly at a fractional sub-pixel scroll offset.
+        QImage canvas(600, 200, QImage::Format_ARGB32_Premultiplied);
+        QPainter painter(&canvas);
+        view.paint(&painter);
+        painter.end();
+
+        // High-resolution wheel sub-detent angleDelta (15 < 40) scrolls immediately without being dropped.
+        const qreal beforeHiRes = view.scrollPixels();
+        sendWheel(QPoint(0, 0), QPoint(0, 15));
+        QVERIFY(view.scrollPixels() > beforeHiRes + 1.0);
+
+        // Scroll speed multiplier scales wheel motion and persists via ConfigStore.
+        rig.backend->setScrollSpeed(2.0);
+        QCOMPARE(rig.backend->config()->scrollSpeed(), 2.0);
+        view.setScrollSpeed(rig.backend->scrollSpeed());
+        const qreal beforeFast = view.scrollPixels();
+        sendWheel(QPoint(0, 10), QPoint(0, 0));
+        QVERIFY(qAbs((view.scrollPixels() - beforeFast) - 20.0) < 0.1);
+
+        // Discrete notched mouse wheel click smoothly eases to +6 lines (3 lines * 2.0x speed).
+        view.scrollToBottom();
+        sendWheel(QPoint(0, 0), QPoint(0, 120));
+        QVERIFY(view.scrollPixels() > 0.0); // immediate frame-1 movement
+        QTRY_COMPARE_WITH_TIMEOUT(view.scrollOffset(), 6, 1000);
+
+        // Scrollbar position jumps straight to top and back to bottom.
+        view.setScrollPosition(0.0);
+        QCOMPARE(view.scrollOffset(), view.scrollbackLines());
+        view.scrollToBottom();
+        QCOMPARE(view.scrollOffset(), 0);
+        QCOMPARE(view.scrollPosition(), 1.0);
     }
 };
 

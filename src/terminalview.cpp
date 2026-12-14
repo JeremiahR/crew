@@ -1,5 +1,7 @@
 #include "terminalview.h"
 
+#include "wire.h"
+
 #include <QClipboard>
 #include <QFontDatabase>
 #include <QFontMetricsF>
@@ -60,6 +62,9 @@ TerminalView::TerminalView(QQuickItem *parent) : QQuickPaintedItem(parent) {
     m_font.setFixedPitch(true);
     m_font.setPixelSize(14);
     measure();
+
+    m_smoothTimer.setInterval(8); // ~120 Hz for silky easing on notched mice.
+    connect(&m_smoothTimer, &QTimer::timeout, this, &TerminalView::stepSmoothScroll);
 }
 
 void TerminalView::setSession(QObject *object) {
@@ -71,22 +76,31 @@ void TerminalView::setSession(QObject *object) {
         disconnect(m_session, nullptr, this, nullptr);
     }
     m_session = session;
-    m_scrollOffset = 0;
+    stopSmoothScroll();
+    m_scrollPixels = 0.0;
+    m_wheelRemainder = 0.0;
     m_hasSelection = m_selecting = false;
     if (m_session) {
         m_session->setVisible(true);
         connect(m_session, &Session::damaged, this, [this] { update(); });
         connect(m_session, &Session::stateChanged, this, [this] { update(); });
         connect(m_session, &Session::scrollbackChanged, this, [this](int delta) {
-            // Someone reading back through the scrollback keeps their place
-            // while the agent writes underneath.
-            if (delta == 0)
-                setScrollOffset(0);
-            else if (m_scrollOffset > 0)
-                setScrollOffset(m_scrollOffset + delta);
+            // Someone reading back through the scrollback keeps their exact
+            // place while the agent writes underneath.
+            if (delta == 0) {
+                stopSmoothScroll();
+                setScrollPixels(0.0);
+            } else if (m_scrollPixels > 0.0 || m_smoothActive) {
+                const qreal shift = delta * m_cellHeight;
+                if (m_smoothActive)
+                    m_targetScrollPixels = qBound(0.0, m_targetScrollPixels + shift, maxScrollPixels());
+                setScrollPixels(m_scrollPixels + shift);
+            }
+            emit scrollMetricsChanged();
         });
         relayout();
     }
+    emit scrollMetricsChanged();
     emit scrollOffsetChanged();
     emit selectionChanged();
     emit sessionChanged();
@@ -96,20 +110,38 @@ void TerminalView::setSession(QObject *object) {
 void TerminalView::setFontFamily(const QString &family) {
     if (family.isEmpty() || family == m_font.family())
         return;
+    const qreal oldCellHeight = m_cellHeight;
     m_font.setFamily(family);
     measure();
+    if (oldCellHeight > 0.0 && m_scrollPixels > 0.0)
+        m_scrollPixels = qBound(0.0, (m_scrollPixels / oldCellHeight) * m_cellHeight, maxScrollPixels());
     relayout();
     emit fontChanged();
+    emit scrollMetricsChanged();
+    emit scrollOffsetChanged();
 }
 
 void TerminalView::setFontSize(int size) {
     size = qBound(8, size, 40);
     if (size == m_font.pixelSize())
         return;
+    const qreal oldCellHeight = m_cellHeight;
     m_font.setPixelSize(size);
     measure();
+    if (oldCellHeight > 0.0 && m_scrollPixels > 0.0)
+        m_scrollPixels = qBound(0.0, (m_scrollPixels / oldCellHeight) * m_cellHeight, maxScrollPixels());
     relayout();
     emit fontChanged();
+    emit scrollMetricsChanged();
+    emit scrollOffsetChanged();
+}
+
+void TerminalView::setScrollSpeed(qreal speed) {
+    speed = qBound(0.25, speed, 5.0);
+    if (qFuzzyCompare(speed, m_scrollSpeed))
+        return;
+    m_scrollSpeed = speed;
+    emit scrollSpeedChanged();
 }
 
 void TerminalView::setForeground(const QColor &color) {
@@ -155,8 +187,16 @@ void TerminalView::setAnsiColors(const QVariantList &colors) {
 void TerminalView::measure() {
     const QFontMetricsF metrics(m_font);
     m_cellWidth = metrics.horizontalAdvance(QLatin1Char('M'));
-    m_cellHeight = std::ceil(metrics.height());
+    m_cellHeight = qMax<qreal>(1.0, std::ceil(metrics.height()));
     m_ascent = metrics.ascent();
+
+    m_fontBold = m_font;
+    m_fontBold.setBold(true);
+    m_fontItalic = m_font;
+    m_fontItalic.setItalic(true);
+    m_fontBoldItalic = m_font;
+    m_fontBoldItalic.setBold(true);
+    m_fontBoldItalic.setItalic(true);
 }
 
 void TerminalView::relayout() {
@@ -166,6 +206,7 @@ void TerminalView::relayout() {
         m_cols = cols;
         m_rows = rows;
         emit gridChanged();
+        emit scrollMetricsChanged();
     }
     // Nothing is started until the view has a real size, or the agent would
     // draw its first screen for a terminal that is about to change shape.
@@ -185,6 +226,8 @@ QColor TerminalView::colorOf(const VTermColor &color, bool foreground) const {
         return m_foreground;
     if (!foreground && VTERM_COLOR_IS_DEFAULT_BG(&color))
         return m_background;
+    if (VTERM_COLOR_IS_RGB(&color))
+        return QColor(color.rgb.red, color.rgb.green, color.rgb.blue);
     if (VTERM_COLOR_IS_INDEXED(&color) && color.indexed.idx < m_palette.size())
         return m_palette[color.indexed.idx];
     return m_session->toRgb(color);
@@ -206,43 +249,82 @@ bool TerminalView::selected(int line, int col) const {
 }
 
 void TerminalView::paint(QPainter *painter) {
-    painter->fillRect(QRectF(0, 0, width(), height()), m_background);
+    const QRectF bounds(0, 0, width(), height());
+    painter->fillRect(bounds, m_background);
     if (!m_session)
         return;
 
-    QFont bold = m_font, italic = m_font, boldItalic = m_font;
-    bold.setBold(true);
-    italic.setItalic(true);
-    boldItalic.setBold(true);
-    boldItalic.setItalic(true);
+    painter->setClipRect(bounds);
 
     const int scrollback = m_session->scrollbackLines();
-    const int top = scrollback - m_scrollOffset;
+    const int wholeLines = int(std::floor(m_scrollPixels / m_cellHeight));
+    const qreal subPixel = m_scrollPixels - wholeLines * m_cellHeight;
+    const int top = scrollback - wholeLines;
     const int lastLine = scrollback + m_session->rows();
     const int cols = qMin(m_cols, m_session->cols());
+    const bool checkSel = m_selecting || m_hasSelection;
 
-    for (int row = 0; row < m_rows; ++row) {
+    // When scrolled by a fractional pixel amount, draw one partial line above
+    // row 0 and one partial line at the bottom so scrolling glides smoothly.
+    const int firstRow = subPixel > 0.0 ? -1 : 0;
+    const int lastRow = m_rows;
+
+    static const VTermScreenCell blank = wire::blankCell();
+
+    for (int row = firstRow; row <= lastRow; ++row) {
         const int line = top + row;
+        if (line < 0)
+            continue;
         if (line >= lastLine)
             break;
-        const qreal y = row * m_cellHeight;
+        const qreal y = row * m_cellHeight + subPixel;
+        if (y >= height() || y + m_cellHeight <= 0)
+            continue;
 
-        // Backgrounds first, so a glyph that overhangs its cell (an italic, a
-        // wide emoji) isn't cut off by the next cell's background.
+        const QVector<VTermScreenCell> *cells = m_session->rowCells(line);
+        const int rowSize = cells ? int(cells->size()) : 0;
+        const VTermScreenCell *rowData = cells ? cells->constData() : nullptr;
+
+        // Coalesce contiguous background runs so colored blocks paint in a few
+        // fillRect calls instead of one per cell.
+        int bgStart = -1;
+        QColor bgColor;
+        auto flushBg = [&](int endCol) {
+            if (bgStart >= 0) {
+                painter->fillRect(QRectF(bgStart * m_cellWidth, y, (endCol - bgStart) * m_cellWidth, m_cellHeight),
+                                  bgColor);
+                bgStart = -1;
+            }
+        };
+
         for (int col = 0; col < cols; ++col) {
-            const VTermScreenCell cell = m_session->cell(line, col);
+            const VTermScreenCell &cell = col < rowSize ? rowData[col] : blank;
             if (continuation(cell))
                 continue;
             const int span = qMax(1, int(cell.width));
             QColor background = cell.attrs.reverse ? colorOf(cell.fg, true) : colorOf(cell.bg, false);
-            if (selected(line, col))
+            if (checkSel && selected(line, col))
                 background = m_selectionColor;
-            if (background != m_background)
-                painter->fillRect(QRectF(col * m_cellWidth, y, span * m_cellWidth, m_cellHeight), background);
+            if (background == m_background) {
+                flushBg(col);
+                continue;
+            }
+            if (bgStart < 0) {
+                bgStart = col;
+                bgColor = background;
+            } else if (background != bgColor) {
+                flushBg(col);
+                bgStart = col;
+                bgColor = background;
+            }
+            if (span > 1) {
+                // Wide cell spans `span` columns; advance flush boundary past it.
+                col += span - 1;
+            }
         }
+        flushBg(cols);
 
-        // Then the text, in runs of plain characters that share a style, so
-        // a full screen is a few hundred draw calls rather than thousands.
+        // Text in runs of plain ASCII characters sharing a style.
         QString run;
         int runStart = 0;
         QColor runColor;
@@ -265,17 +347,28 @@ void TerminalView::paint(QPainter *painter) {
         };
 
         for (int col = 0; col < cols; ++col) {
-            const VTermScreenCell cell = m_session->cell(line, col);
+            const VTermScreenCell &cell = col < rowSize ? rowData[col] : blank;
             if (continuation(cell) || cell.attrs.conceal) {
                 flush();
                 continue;
             }
-            QColor color = cell.attrs.reverse ? colorOf(cell.bg, false) : colorOf(cell.fg, true);
-            const QFont *font = cell.attrs.bold && cell.attrs.italic ? &boldItalic
-                              : cell.attrs.bold                     ? &bold
-                              : cell.attrs.italic                   ? &italic
-                                                                    : &m_font;
             const uint32_t c = cell.chars[0];
+            if (c == 0) {
+                flush();
+                continue;
+            }
+            if (c == ' ' && !cell.attrs.underline && !cell.attrs.strike) {
+                if (!run.isEmpty() && !runUnderline && !runStrike)
+                    run += QLatin1Char(' ');
+                else
+                    flush();
+                continue;
+            }
+            const QColor color = cell.attrs.reverse ? colorOf(cell.bg, false) : colorOf(cell.fg, true);
+            const QFont *font = cell.attrs.bold && cell.attrs.italic ? &m_fontBoldItalic
+                              : cell.attrs.bold                     ? &m_fontBold
+                              : cell.attrs.italic                   ? &m_fontItalic
+                                                                    : &m_font;
             const bool simple = c >= 0x20 && c < 0x7f && cell.chars[1] == 0 && cell.width <= 1;
             if (simple && (run.isEmpty() || (color == runColor && font == runFont
                                              && int(cell.attrs.underline) == runUnderline
@@ -300,11 +393,8 @@ void TerminalView::paint(QPainter *painter) {
                 run += QChar(char16_t(c));
                 continue;
             }
-            if (c == 0 || c == ' ')
-                continue;
-            // Anything else (box drawing, symbols, emoji, combining marks) is
-            // placed in its own cell, so a fallback font's advance can't push
-            // the rest of the line out of the grid.
+            // Non-ASCII (box drawing, symbols, emoji, combining marks) is
+            // placed in its own cell so fallback font advances stay aligned.
             QString text;
             for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i]; ++i)
                 text += QString::fromUcs4(reinterpret_cast<const char32_t *>(&cell.chars[i]), 1);
@@ -319,9 +409,9 @@ void TerminalView::paint(QPainter *painter) {
     }
 
     // The cursor, where the agent left it, unless it hid it.
-    if (m_scrollOffset == 0 && m_session->running() && m_session->cursorVisible()) {
+    if (m_scrollPixels < 0.5 && m_session->running() && m_session->cursorVisible()) {
         const VTermPos pos = m_session->cursor();
-        const QRectF rect(pos.col * m_cellWidth, pos.row * m_cellHeight, m_cellWidth, m_cellHeight);
+        const QRectF rect(pos.col * m_cellWidth, pos.row * m_cellHeight + subPixel, m_cellWidth, m_cellHeight);
         if (m_focused) {
             painter->fillRect(rect, m_cursorColor);
             const VTermScreenCell cell = m_session->cell(scrollback + pos.row, pos.col);
@@ -354,10 +444,22 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
     }
 
     // Reading back through the scrollback stays in the view.
-    if (mods == Qt::ShiftModifier && (event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown)) {
-        scrollBy(event->key() == Qt::Key_PageUp ? m_rows - 1 : -(m_rows - 1));
-        event->accept();
-        return;
+    if (mods == Qt::ShiftModifier) {
+        if (event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown) {
+            scrollBy(event->key() == Qt::Key_PageUp ? m_rows - 1 : -(m_rows - 1));
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Home) {
+            scrollToTop();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_End) {
+            scrollToBottom();
+            event->accept();
+            return;
+        }
     }
 
     VTermKey key = VTERM_KEY_NONE;
@@ -439,16 +541,19 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const {
 
 TerminalView::Cell TerminalView::cellAt(QPointF point) const {
     const int scrollback = m_session ? m_session->scrollbackLines() : 0;
-    const int row = qBound(0, int(point.y() / m_cellHeight), m_rows - 1);
+    const int wholeLines = int(std::floor(m_scrollPixels / m_cellHeight));
+    const qreal subPixel = m_scrollPixels - wholeLines * m_cellHeight;
+    const int row = int(std::floor((point.y() - subPixel) / m_cellHeight));
+    const int line = qBound(0, scrollback - wholeLines + row, scrollback + m_rows - 1);
     const int col = qBound(0, int(point.x() / m_cellWidth), m_cols - 1);
-    return {scrollback - m_scrollOffset + row, col};
+    return {line, col};
 }
 
 bool TerminalView::forwardsMouse(Qt::KeyboardModifiers modifiers) const {
     // Shift always selects, as in other terminals, even when the agent has
     // asked for the mouse.
     return m_session && m_session->running() && m_session->wantsMouse() && !(modifiers & Qt::ShiftModifier)
-        && m_scrollOffset == 0;
+        && m_scrollPixels < 0.5;
 }
 
 void TerminalView::mousePressEvent(QMouseEvent *event) {
@@ -554,23 +659,56 @@ void TerminalView::mouseDoubleClickEvent(QMouseEvent *event) {
 void TerminalView::wheelEvent(QWheelEvent *event) {
     if (!m_session)
         return;
-    const int steps = event->angleDelta().y() / 40;
-    if (steps == 0) {
+    if (event->phase() == Qt::ScrollBegin)
+        m_wheelRemainder = 0.0;
+
+    // Prefer Wayland / trackpad pixelDelta when present; otherwise convert
+    // angleDelta (120 units = 1 standard detent = 3 lines, scaled for high-res
+    // wheels so small sub-detent deltas are preserved rather than truncated).
+    const int pixelY = event->pixelDelta().y();
+    const int angleY = event->angleDelta().y();
+    qreal deltaPx = 0.0;
+    bool discreteNotch = false;
+    if (pixelY != 0) {
+        deltaPx = qreal(pixelY) * m_scrollSpeed;
+    } else if (angleY != 0) {
+        deltaPx = (qreal(angleY) / 120.0) * 3.0 * m_cellHeight * m_scrollSpeed;
+        discreteNotch = qAbs(angleY) >= 120;
+    } else {
         event->accept();
         return;
     }
-    if (forwardsMouse(event->modifiers())) {
-        const Cell cell = cellAt(event->position());
-        for (int i = 0; i < qAbs(steps); ++i) {
-            m_session->mouseMove(cell.line - m_session->scrollbackLines(), cell.col, VTERM_MOD_NONE);
-            m_session->mouseButton(steps > 0 ? 4 : 5, true, VTERM_MOD_NONE);
+
+    const bool forward = forwardsMouse(event->modifiers());
+    const bool altArrows = !forward && m_session->altScreen() && m_session->running();
+    if (forward || altArrows) {
+        const qreal deltaLines = deltaPx / m_cellHeight;
+        if ((deltaLines > 0 && m_wheelRemainder < 0) || (deltaLines < 0 && m_wheelRemainder > 0))
+            m_wheelRemainder = 0.0;
+        m_wheelRemainder += deltaLines;
+        const int steps = int(std::trunc(m_wheelRemainder));
+        if (steps != 0) {
+            m_wheelRemainder -= steps;
+            if (forward) {
+                const Cell cell = cellAt(event->position());
+                m_session->mouseMove(cell.line - m_session->scrollbackLines(), cell.col, VTERM_MOD_NONE);
+                for (int i = 0; i < qAbs(steps); ++i)
+                    m_session->mouseButton(steps > 0 ? 4 : 5, true, VTERM_MOD_NONE);
+            } else {
+                for (int i = 0; i < qAbs(steps); ++i)
+                    m_session->key(steps > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
+            }
         }
-    } else if (m_session->altScreen() && m_session->running()) {
-        // A full-screen program with no mouse of its own scrolls by arrows.
-        for (int i = 0; i < qAbs(steps); ++i)
-            m_session->key(steps > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
+        event->accept();
+        return;
+    }
+
+    if (discreteNotch) {
+        const qreal base = m_smoothActive ? m_targetScrollPixels : m_scrollPixels;
+        animateScrollTo(base + deltaPx);
     } else {
-        scrollBy(steps);
+        stopSmoothScroll();
+        setScrollPixels(m_scrollPixels + deltaPx);
     }
     event->accept();
 }
@@ -611,21 +749,101 @@ void TerminalView::paste() {
     }
 }
 
-void TerminalView::scrollBy(int lines) {
-    if (m_session)
-        setScrollOffset(m_scrollOffset + lines);
+int TerminalView::scrollOffset() const { return int(std::round(m_scrollPixels / m_cellHeight)); }
+
+qreal TerminalView::maxScrollPixels() const {
+    return m_session ? qreal(m_session->scrollbackLines()) * m_cellHeight : 0.0;
 }
 
-void TerminalView::scrollToBottom() { setScrollOffset(0); }
+qreal TerminalView::scrollPosition() const {
+    const qreal maxPx = maxScrollPixels();
+    if (maxPx <= 0.0)
+        return 1.0;
+    return qBound(0.0, 1.0 - (m_scrollPixels / maxPx), 1.0);
+}
 
-void TerminalView::setScrollOffset(int offset) {
-    const int limit = m_session ? m_session->scrollbackLines() : 0;
-    offset = qBound(0, offset, limit);
-    if (offset == m_scrollOffset)
+void TerminalView::setScrollPosition(qreal position) {
+    stopSmoothScroll();
+    const qreal maxPx = maxScrollPixels();
+    setScrollPixels((1.0 - qBound(0.0, position, 1.0)) * maxPx);
+}
+
+qreal TerminalView::visibleFraction() const {
+    const int sb = scrollbackLines();
+    if (sb <= 0)
+        return 1.0;
+    return qBound(0.02, qreal(m_rows) / qreal(m_rows + sb), 1.0);
+}
+
+void TerminalView::scrollBy(int lines) {
+    if (m_session) {
+        stopSmoothScroll();
+        setScrollPixels(m_scrollPixels + qreal(lines) * m_cellHeight);
+    }
+}
+
+void TerminalView::scrollByPixels(qreal pixels) {
+    if (m_session) {
+        stopSmoothScroll();
+        setScrollPixels(m_scrollPixels + pixels);
+    }
+}
+
+void TerminalView::scrollToTop() {
+    stopSmoothScroll();
+    setScrollPixels(maxScrollPixels());
+}
+
+void TerminalView::scrollToBottom() {
+    stopSmoothScroll();
+    setScrollPixels(0.0);
+}
+
+void TerminalView::setScrollPixels(qreal pixels) {
+    pixels = qBound(0.0, pixels, maxScrollPixels());
+    if (qAbs(pixels - m_scrollPixels) < 0.01)
         return;
-    m_scrollOffset = offset;
+    m_scrollPixels = pixels;
     emit scrollOffsetChanged();
     update();
+}
+
+void TerminalView::animateScrollTo(qreal targetPixels) {
+    const qreal clamped = qBound(0.0, targetPixels, maxScrollPixels());
+    if (qAbs(clamped - m_scrollPixels) < 0.5) {
+        stopSmoothScroll();
+        setScrollPixels(clamped);
+        return;
+    }
+    m_targetScrollPixels = clamped;
+    if (!m_smoothActive) {
+        m_smoothActive = true;
+        m_smoothClock.start();
+        m_smoothTimer.start();
+        // Take an immediate first step so there is zero frame-1 latency.
+        stepSmoothScroll();
+    }
+}
+
+void TerminalView::stepSmoothScroll() {
+    if (!m_smoothActive)
+        return;
+    const qreal dt = qBound<qreal>(4.0, qreal(m_smoothClock.restart()), 32.0);
+    // Exponential ease-out (~30ms time constant: fast, crisp, settles in ~90ms).
+    const qreal factor = 1.0 - std::exp(-dt / 28.0);
+    const qreal remaining = m_targetScrollPixels - m_scrollPixels;
+    if (qAbs(remaining) < 0.5) {
+        const qreal dest = m_targetScrollPixels;
+        stopSmoothScroll();
+        setScrollPixels(dest);
+        return;
+    }
+    setScrollPixels(m_scrollPixels + remaining * factor);
+}
+
+void TerminalView::stopSmoothScroll() {
+    m_smoothActive = false;
+    m_smoothTimer.stop();
 }
 
 void TerminalView::clearSelection() {

@@ -88,6 +88,29 @@ bool parseIntValue(const Value &v, int64_t *out) {
     return false;
 }
 
+bool parseDoubleValue(const Value &v, double *out) {
+    if (v.type() == Value::Double) {
+        *out = v.toDouble();
+        return true;
+    }
+    if (v.type() == Value::Int) {
+        *out = double(v.toInt());
+        return true;
+    }
+    if (v.isString()) {
+        const std::string s = trimmed(v.toString());
+        if (s.empty())
+            return false;
+        char *end = nullptr;
+        const double parsed = std::strtod(s.c_str(), &end);
+        if (end && *end == '\0') {
+            *out = parsed;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool parseBoolValue(const Value &v, bool *out) {
     if (v.type() == Value::Bool) {
         *out = v.toBool();
@@ -153,7 +176,7 @@ Value defaults(const std::string &target) {
         });
     }
     return Value::map({
-        {"display", Value::map({{"fontSize", int64_t(14)}})},
+        {"display", Value::map({{"fontSize", int64_t(14)}, {"scrollSpeed", 1.0}})},
         {"voice", Value::map({{"voice", "Puck"}, {"language", ""}, {"bargeIn", false}})},
     });
 }
@@ -232,6 +255,14 @@ bool setKey(const std::string &target, Value &doc, const std::string &dottedKey,
             return false;
         }
         normalized = Value(size);
+    } else if (dottedKey == "display.scrollSpeed") {
+        double speed = 0.0;
+        if (!parseDoubleValue(value, &speed) || speed < 0.25 || speed > 5.0) {
+            if (error)
+                *error = "display.scrollSpeed must be a number between 0.25 and 5.0";
+            return false;
+        }
+        normalized = Value(speed);
     } else if (dottedKey == "voice.voice") {
         const std::string canonical = value.isString() ? canonicalVoice(value.toString()) : std::string();
         if (canonical.empty()) {
@@ -284,11 +315,15 @@ Value parseCliValue(const std::string &raw) {
         if (ok)
             return parsed;
     }
-    // Plain integer.
+    // Plain integer or decimal number.
     char *end = nullptr;
     const long long num = std::strtoll(t.c_str(), &end, 10);
     if (end && *end == '\0')
         return Value(int64_t(num));
+    end = nullptr;
+    const double d = std::strtod(t.c_str(), &end);
+    if (end && *end == '\0')
+        return Value(d);
     return Value(raw);
 }
 
@@ -299,6 +334,7 @@ Value schema() {
             {"file", "config.json"},
             {"keys", Value::map({
                 {"display.fontSize", Value::map({{"type", "integer"}, {"min", int64_t(9)}, {"max", int64_t(32)}, {"default", int64_t(14)}})},
+                {"display.scrollSpeed", Value::map({{"type", "number"}, {"min", 0.25}, {"max", 5.0}, {"default", 1.0}})},
                 {"voice.voice", Value::map({{"type", "string"}, {"enum", Value::strings(voices())}, {"default", "Puck"}})},
                 {"voice.language", Value::map({{"type", "string"}, {"default", ""}, {"description", "Empty for automatic, or BCP-47 like en-US or da-DK"}})},
                 {"voice.bargeIn", Value::map({{"type", "boolean"}, {"default", false}})},
@@ -364,6 +400,7 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | Target | Key | Type | Valid Values / Default |
 | --- | --- | --- | --- |
 | `desktop` | `display.fontSize` | integer | `9`–`32` (default `14`) |
+| `desktop` | `display.scrollSpeed` | number | `0.25`–`5.0` (default `1.0`) |
 | `desktop` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `desktop` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
 | `desktop` | `voice.bargeIn` | boolean | `true` or `false` (default `false`) |

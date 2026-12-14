@@ -29,11 +29,13 @@ public:
 
     // Convenience typed accessors & setters for desktop settings UI.
     int fontSize() const;
+    qreal scrollSpeed() const;
     QString voiceName() const;
     QString voiceLanguage() const;
     bool bargeIn() const;
 
     void setFontSize(int size);
+    void setScrollSpeed(qreal speed);
     void setVoiceName(const QString &voice);
     void setVoiceLanguage(const QString &language);
     void setBargeIn(bool bargeIn);

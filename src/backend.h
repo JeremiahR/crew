@@ -27,6 +27,7 @@ class Backend : public QObject {
     Q_PROPERTY(QObject *currentSession READ currentSession NOTIFY currentChanged)
     Q_PROPERTY(int runningCount READ runningCount NOTIFY runningChanged)
     Q_PROPERTY(int fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged)
+    Q_PROPERTY(qreal scrollSpeed READ scrollSpeed WRITE setScrollSpeed NOTIFY scrollSpeedChanged)
     Q_PROPERTY(QString lastAgent READ lastAgent NOTIFY lastAgentChanged)
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
     // The computer the last agent was started on.
@@ -54,6 +55,8 @@ public:
     int runningCount() const;
     int fontSize() const { return m_fontSize; }
     void setFontSize(int size);
+    qreal scrollSpeed() const { return m_scrollSpeed; }
+    void setScrollSpeed(qreal speed);
     QString lastAgent() const { return m_lastAgent; }
     QList<QObject *> hosts() const;
     QString lastHost() const { return m_lastHost; }
@@ -110,6 +113,7 @@ signals:
     void currentChanged();
     void runningChanged();
     void fontSizeChanged();
+    void scrollSpeedChanged();
     void lastAgentChanged();
     void hostsChanged();
     void lastHostChanged();
@@ -152,6 +156,7 @@ private:
     QString m_pendingHost, m_pendingId;
     int m_pendingIndex = -1;
     int m_fontSize = 14;
+    qreal m_scrollSpeed = 1.0;
     QString m_lastAgent = QStringLiteral("claude");
     QString m_lastHost = QStringLiteral("local");
     // Other computers' agents as last seen, by computer: from window.json.
