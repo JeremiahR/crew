@@ -160,6 +160,7 @@ ApplicationWindow {
     }
 
     function openSettings() { settingsSheet.open() }
+    function openSettingsTab(tab) { settingsSheet.open(tab) }
 
     // The Supervisor's panel, with the keyboard in its message box.
     function openSupervisor() {
@@ -257,6 +258,13 @@ ApplicationWindow {
                 backend.supervisorOpen = true
             wasOn = voice.on
         }
+    }
+
+    // Native macOS menu bar (Crew -> About, Check for Updates, Settings, Quit).
+    Loader {
+        id: macMenuBar
+        active: win.mac
+        source: "qrc:/MacMenuBar.qml"
     }
 
     // Only keys no agent needs: Ctrl+Shift chords, Ctrl+PgUp/PgDn, Alt and a

@@ -22,6 +22,7 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+#include "updater.h"
 #include "voice.h"
 
 int main(int argc, char *argv[]) {
@@ -30,7 +31,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("crew");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion(QStringLiteral(CREW_VERSION));
 
     // Matches the window to crew.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
@@ -73,6 +74,8 @@ int main(int argc, char *argv[]) {
     voiceOptions.config = backend.config();
     Voice voice(&agents, voiceOptions);
 
+    Updater updater(Updater::fromEnvironment(backend.config()));
+
     // Forward crew://auth?... custom URL callbacks (macOS) to SyncClient.
     struct UrlHandler : QObject {
         SyncClient *sync;
@@ -96,6 +99,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("sync", backend.sync());
     engine.rootContext()->setContextProperty("voice", &voice);
+    engine.rootContext()->setContextProperty("updater", &updater);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

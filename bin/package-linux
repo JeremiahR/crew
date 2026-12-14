@@ -1,0 +1,112 @@
+#!/bin/bash
+# Builds a self-contained Linux AppImage bundling Crew, crewd, Qt 6, QML modules,
+# and Wayland/XCB/audio/TLS plugins: build/Crew-linux-<arch>.AppImage.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$(uname)" != Linux ]; then
+    echo "package-linux: run this on Linux." >&2
+    exit 1
+fi
+
+raw_arch="$(uname -m)"
+case "$raw_arch" in
+    x86_64|amd64)
+        ld_arch="x86_64"
+        out_arch="x86_64"
+        ;;
+    aarch64|arm64)
+        ld_arch="aarch64"
+        out_arch="arm64"
+        ;;
+    *)
+        echo "package-linux: unsupported architecture $raw_arch" >&2
+        exit 1
+        ;;
+esac
+
+"$root/bin/build" "$@"
+
+appdir="$root/build/AppDir"
+rm -rf "$appdir"
+cmake --install "$root/build" --prefix "$appdir/usr"
+
+# Ensure desktop file and icon exist where linuxdeploy expects them.
+install -Dm644 "$root/share/crew.desktop" "$appdir/usr/share/applications/crew.desktop"
+install -Dm644 "$root/share/crew.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/crew.svg"
+
+tools_dir="${CREW_APPIMAGE_TOOLS:-$root/build/appimage-tools}"
+mkdir -p "$tools_dir"
+
+fetch_tool() {
+    local name="$1"
+    local url="$2"
+    local dest="$tools_dir/$name"
+    if [ ! -x "$dest" ]; then
+        echo "Downloading $name..."
+        curl -fsSL -o "${dest}.tmp" "$url"
+        chmod +x "${dest}.tmp"
+        mv "${dest}.tmp" "$dest"
+    fi
+    echo "$dest"
+}
+
+linuxdeploy="$(fetch_tool "linuxdeploy-${ld_arch}.AppImage" \
+    "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${ld_arch}.AppImage")"
+linuxdeploy_qt="$(fetch_tool "linuxdeploy-plugin-qt-${ld_arch}.AppImage" \
+    "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-${ld_arch}.AppImage")"
+appimagetool="$(fetch_tool "appimagetool-${ld_arch}.AppImage" \
+    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ld_arch}.AppImage")"
+
+qmake_bin="${QMAKE:-}"
+if [ -z "$qmake_bin" ]; then
+    for cand in qmake6 /usr/lib/qt6/bin/qmake /usr/bin/qmake6 qmake; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            qmake_bin="$(command -v "$cand")"
+            break
+        elif [ -x "$cand" ]; then
+            qmake_bin="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$qmake_bin" ]; then
+    echo "package-linux: qmake6 not found (set QMAKE)." >&2
+    exit 1
+fi
+
+export APPIMAGE_EXTRACT_AND_RUN=1
+export QMAKE="$qmake_bin"
+export QML_SOURCES_PATHS="$root/src"
+export EXTRA_QT_PLUGINS="wayland-decoration-client;wayland-graphics-integration-client;wayland-shell-integration;iconengines;imageformats;tls;networkinformation;multimedia"
+export EXTRA_PLATFORM_PLUGINS="libqwayland.so;libqwayland-generic.so;libqxcb.so"
+export PATH="$tools_dir:$PATH"
+# Make linuxdeploy find the qt plugin by its canonical filename.
+ln -sf "$(basename "$linuxdeploy_qt")" "$tools_dir/linuxdeploy-plugin-qt"
+
+"$linuxdeploy" \
+    --appdir "$appdir" \
+    --executable "$appdir/usr/bin/crew" \
+    --desktop-file "$appdir/usr/share/applications/crew.desktop" \
+    --icon-file "$appdir/usr/share/icons/hicolor/scalable/apps/crew.svg" \
+    --plugin qt
+
+# Write a clean AppRun that keeps bundled crewd first on PATH and Qt paths self-contained.
+cat > "$appdir/AppRun" <<'EOF'
+#!/bin/sh
+set -eu
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$HERE/usr/lib:${LD_LIBRARY_PATH:-}"
+export QT_PLUGIN_PATH="$HERE/usr/plugins"
+export QML2_IMPORT_PATH="$HERE/usr/qml"
+export QML_IMPORT_PATH="$HERE/usr/qml"
+exec "$HERE/usr/bin/crew" "$@"
+EOF
+chmod +x "$appdir/AppRun"
+
+out="$root/build/Crew-linux-${out_arch}.AppImage"
+rm -f "$out"
+ARCH="$ld_arch" "$appimagetool" "$appdir" "$out"
+chmod +x "$out"
+echo "$out"

@@ -247,6 +247,17 @@ bool ConfigStore::bargeIn() const {
     return m_desktop.value(QStringLiteral("voice")).toObject().value(QStringLiteral("bargeIn")).toBool(false);
 }
 
+QString ConfigStore::updateChannel() const {
+    const std::string raw =
+        m_desktop.value(QStringLiteral("updates")).toObject().value(QStringLiteral("channel")).toString().toStdString();
+    const std::string canonical = crewd::config::canonicalUpdateChannel(raw);
+    return canonical.empty() ? QStringLiteral("stable") : QString::fromStdString(canonical);
+}
+
+bool ConfigStore::autoCheckUpdates() const {
+    return m_desktop.value(QStringLiteral("updates")).toObject().value(QStringLiteral("autoCheck")).toBool(true);
+}
+
 void ConfigStore::setFontSize(int size) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("display.fontSize"),
                   qBound(9, size, 32));
@@ -271,6 +282,14 @@ void ConfigStore::setVoiceLanguage(const QString &language) {
 
 void ConfigStore::setBargeIn(bool bargeIn) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("voice.bargeIn"), bargeIn);
+}
+
+void ConfigStore::setUpdateChannel(const QString &channel) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("updates.channel"), channel);
+}
+
+void ConfigStore::setAutoCheckUpdates(bool enabled) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("updates.autoCheck"), enabled);
 }
 
 QJsonObject ConfigStore::handleRequest(const QString &action, const QString &target, const QString &key,

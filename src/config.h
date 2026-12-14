@@ -34,6 +34,8 @@ public:
     QString voiceName() const;
     QString voiceLanguage() const;
     bool bargeIn() const;
+    QString updateChannel() const;
+    bool autoCheckUpdates() const;
 
     void setFontSize(int size);
     void setScrollSpeed(qreal speed);
@@ -41,6 +43,8 @@ public:
     void setVoiceName(const QString &voice);
     void setVoiceLanguage(const QString &language);
     void setBargeIn(bool bargeIn);
+    void setUpdateChannel(const QString &channel);
+    void setAutoCheckUpdates(bool enabled);
 
     // Unified get/set entrypoint for CLI relay (`crewd --config`) and Supervisor tool.
     // Returns {ok, config?, value?, error?}.

@@ -1,11 +1,7 @@
 #!/bin/bash
-# Makes Crew.app self-contained, for a Mac without Qt: builds it, copies Qt
-# into it with macdeployqt, signs it ad hoc (Apple silicon runs nothing
-# unsigned), and zips it as build/Crew-macos.zip.
-#
-# The signature is nobody's, so the first time it's opened macOS asks:
-# right-click Crew.app and choose Open, or run
-#   xattr -dr com.apple.quarantine /Applications/Crew.app
+# Makes Crew.app self-contained, signs it (Developer ID Application + Hardened
+# Runtime + Apple notarization when credentials are available, otherwise ad hoc),
+# and zips it as build/Crew-macos-<arch>.zip (plus build/Crew-macos.zip).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,13 +13,70 @@ fi
 if [ -z "${CMAKE_PREFIX_PATH:-}" ] && command -v brew >/dev/null 2>&1; then
     export CMAKE_PREFIX_PATH="$(brew --prefix qt)"
 fi
-"$root/bin/build"
+"$root/bin/build" "$@"
 
+arch="$(uname -m)"
 app="$root/build/Crew.app"
+entitlements="$root/share/Crew.entitlements"
 deploy="$(command -v macdeployqt || echo "${CMAKE_PREFIX_PATH%%:*}/bin/macdeployqt")"
 "$deploy" "$app" -qmldir="$root/src" -always-overwrite
-codesign --force --deep --sign - "$app"
-codesign --verify --deep "$app"
-rm -f "$root/build/Crew-macos.zip"
-ditto -c -k --keepParent "$app" "$root/build/Crew-macos.zip"
-echo "$root/build/Crew-macos.zip"
+
+identity="${MACOS_SIGN_IDENTITY:-}"
+if [ -z "$identity" ]; then
+    team="${CREW_SIGN_TEAM:-WH58B733LW}"
+    for hash in $(security find-identity -v -p codesigning 2>/dev/null | awk '/"Developer ID Application:/{print $2}'); do
+        subject="$(security find-certificate -a -c "Developer ID Application:" -Z -p 2>/dev/null \
+            | awk -v h="$hash" '/^SHA-1 hash:/{p=($3==h)} p' \
+            | openssl x509 -noout -subject -nameopt multiline 2>/dev/null || true)"
+        if grep -qE "organizationalUnitName *= *$team\$" <<<"$subject"; then
+            identity="$hash"
+            break
+        fi
+    done
+fi
+
+zip_arch="$root/build/Crew-macos-${arch}.zip"
+zip_compat="$root/build/Crew-macos.zip"
+rm -f "$zip_arch" "$zip_compat"
+
+if [ -n "$identity" ]; then
+    echo "Signing $app with Developer ID identity $identity (Hardened Runtime)..."
+    # Sign nested shared libraries, plugins, and frameworks inside-out.
+    while IFS= read -r -d '' bin; do
+        codesign --force --timestamp --options runtime --sign "$identity" "$bin"
+    done < <(find "$app/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+
+    while IFS= read -r -d '' fw; do
+        codesign --force --timestamp --options runtime --sign "$identity" "$fw"
+    done < <(find "$app/Contents/Frameworks" -maxdepth 1 -type d -name "*.framework" -print0 2>/dev/null)
+
+    codesign --force --timestamp --options runtime --sign "$identity" "$app/Contents/MacOS/crewd"
+    codesign --force --timestamp --options runtime --entitlements "$entitlements" --sign "$identity" "$app"
+    codesign --verify --deep --strict --verbose=2 "$app"
+
+    ditto -c -k --keepParent "$app" "$zip_arch"
+
+    if [ -n "${ASC_KEY_PATH:-}" ] && [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ]; then
+        echo "Submitting $zip_arch for Apple notarization..."
+        xcrun notarytool submit "$zip_arch" \
+            --key "$ASC_KEY_PATH" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID" \
+            --wait
+        xcrun stapler staple "$app"
+        xcrun stapler validate "$app"
+        spctl -a -vvv -t exec "$app"
+        rm -f "$zip_arch"
+        ditto -c -k --keepParent "$app" "$zip_arch"
+    else
+        echo "package-macos: Developer ID signed, skipping notarization (ASC_KEY_PATH/ASC_KEY_ID/ASC_ISSUER_ID not set)." >&2
+    fi
+else
+    echo "package-macos: no Developer ID Application certificate found; signing ad hoc." >&2
+    codesign --force --deep --sign - "$app"
+    codesign --verify --deep "$app"
+    ditto -c -k --keepParent "$app" "$zip_arch"
+fi
+
+cp "$zip_arch" "$zip_compat"
+echo "$zip_arch"

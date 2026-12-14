@@ -48,6 +48,9 @@ std::string canonicalVoice(const std::string &name);
 // Canonical desktop tab layout ("vertical" or "horizontal"), or empty string.
 std::string canonicalTabs(const std::string &mode);
 
+// Canonical desktop update channel ("stable" or "edge"), or empty string.
+std::string canonicalUpdateChannel(const std::string &channel);
+
 // True for "" (automatic) or BCP-47 language-REGION (e.g. "en-US", "da-DK").
 bool validLanguage(const std::string &code);
 

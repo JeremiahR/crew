@@ -154,6 +154,13 @@ std::string canonicalTabs(const std::string &mode) {
     return {};
 }
 
+std::string canonicalUpdateChannel(const std::string &channel) {
+    const std::string want = lowercase(trimmed(channel));
+    if (want == "stable" || want == "edge")
+        return want;
+    return {};
+}
+
 bool validLanguage(const std::string &code) {
     if (code.empty())
         return true;
@@ -185,6 +192,7 @@ Value defaults(const std::string &target) {
     return Value::map({
         {"display", Value::map({{"fontSize", int64_t(14)}, {"scrollSpeed", 1.0}, {"tabs", "vertical"}})},
         {"voice", Value::map({{"voice", "Puck"}, {"language", ""}, {"bargeIn", false}})},
+        {"updates", Value::map({{"channel", "stable"}, {"autoCheck", true}})},
     });
 }
 
@@ -312,6 +320,32 @@ bool setKey(const std::string &target, Value &doc, const std::string &dottedKey,
             return false;
         }
         normalized = Value(flag);
+    } else if (dottedKey == "updates.channel") {
+        if (target != "desktop") {
+            if (error)
+                *error = "updates.channel is only valid for desktop config";
+            return false;
+        }
+        const std::string canonical = value.isString() ? canonicalUpdateChannel(value.toString()) : std::string();
+        if (canonical.empty()) {
+            if (error)
+                *error = "updates.channel must be 'stable' or 'edge'";
+            return false;
+        }
+        normalized = Value(canonical);
+    } else if (dottedKey == "updates.autoCheck") {
+        if (target != "desktop") {
+            if (error)
+                *error = "updates.autoCheck is only valid for desktop config";
+            return false;
+        }
+        bool flag = true;
+        if (!parseBoolValue(value, &flag)) {
+            if (error)
+                *error = "updates.autoCheck must be true or false";
+            return false;
+        }
+        normalized = Value(flag);
     }
 
     setPath(doc, parts, 0, normalized);
@@ -359,6 +393,8 @@ Value schema() {
                 {"voice.voice", Value::map({{"type", "string"}, {"enum", Value::strings(voices())}, {"default", "Puck"}})},
                 {"voice.language", Value::map({{"type", "string"}, {"default", ""}, {"description", "Empty for automatic, or BCP-47 like en-US or da-DK"}})},
                 {"voice.bargeIn", Value::map({{"type", "boolean"}, {"default", false}})},
+                {"updates.channel", Value::map({{"type", "string"}, {"enum", Value::strings({"stable", "edge"})}, {"default", "stable"}})},
+                {"updates.autoCheck", Value::map({{"type", "boolean"}, {"default", true}})},
             })},
         })},
         {"ios", Value::map({
@@ -450,6 +486,8 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | `desktop` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `desktop` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
 | `desktop` | `voice.bargeIn` | boolean | `true` or `false` (default `false`) |
+| `desktop` | `updates.channel` | string | `stable` or `edge` (default `stable`) |
+| `desktop` | `updates.autoCheck` | boolean | `true` or `false` (default `true`) |
 | `ios` | `display.fontSize` | integer | `8`–`22` (default `13`) |
 | `ios` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `ios` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |

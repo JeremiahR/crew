@@ -639,6 +639,16 @@ Rectangle {
             }
         }
 
+        FlatButton {
+            objectName: "tabBarUpdatePill"
+            visible: updater.updateAvailable
+            Layout.alignment: Qt.AlignVCenter
+            implicitHeight: 28
+            primary: true
+            label: qsTr("Update")
+            onClicked: win.openSettingsTab("updates")
+        }
+
         // The Supervisor: opens its panel beside the terminal. A dot while
         // its voice is on.
         FlatButton {

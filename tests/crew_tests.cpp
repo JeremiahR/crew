@@ -1,4 +1,5 @@
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -13,6 +14,7 @@
 #include <QPainter>
 #include <QProcess>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QQuickItem>
 #include <QQuickStyle>
@@ -41,6 +43,7 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+#include "updater.h"
 #include "voice.h"
 #include "voiceaudio.h"
 #include "voicetools.h"
@@ -1542,10 +1545,15 @@ private slots:
                 warnings << error.toString();
         });
         engine.rootContext()->setContextProperty("translator", &translator);
+        Updater::Options updaterOpts;
+        updaterOpts.config = backend.config();
+        updaterOpts.autoSchedule = false;
+        auto *updater = new Updater(updaterOpts, &voice);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("sync", backend.sync());
         engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", updater);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -2792,11 +2800,16 @@ private slots:
             for (const auto &error : errors)
                 warnings << error.toString();
         });
+        Updater::Options updaterOpts;
+        updaterOpts.config = backend.config();
+        updaterOpts.autoSchedule = false;
+        auto *updater = new Updater(updaterOpts, &voice);
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("sync", backend.sync());
         engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", updater);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -3654,11 +3667,16 @@ JSON
             for (const auto &error : errors)
                 warnings << error.toString();
         });
+        Updater::Options updaterOpts;
+        updaterOpts.config = backend.config();
+        updaterOpts.autoSchedule = false;
+        auto *updater = new Updater(updaterOpts, &voice);
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("sync", backend.sync());
         engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", updater);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -3977,11 +3995,16 @@ JSON
             for (const auto &error : errors)
                 warnings << error.toString();
         });
+        Updater::Options updaterOpts;
+        updaterOpts.config = backend.config();
+        updaterOpts.autoSchedule = false;
+        auto *updater = new Updater(updaterOpts, &voice);
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("sync", backend.sync());
         engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", updater);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -4362,11 +4385,16 @@ JSON
                 for (const auto &error : errors)
                     warnings << error.toString();
             });
+            Updater::Options updaterOpts;
+            updaterOpts.config = backend.config();
+            updaterOpts.autoSchedule = false;
+            auto *updater = new Updater(updaterOpts, &voice);
             engine.rootContext()->setContextProperty("translator", &translator);
             engine.rootContext()->setContextProperty("theme", &theme);
             engine.rootContext()->setContextProperty("backend", &backend);
             engine.rootContext()->setContextProperty("sync", backend.sync());
             engine.rootContext()->setContextProperty("voice", &voice);
+            engine.rootContext()->setContextProperty("updater", updater);
             engine.load(QUrl("qrc:/Main.qml"));
             return engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         };
@@ -4669,6 +4697,213 @@ JSON
             QTRY_VERIFY_WITH_TIMEOUT(timed.state() == QProcess::NotRunning, 5000);
             QCOMPARE(timed.exitCode(), 124);
         }
+    }
+
+    void autoUpdaterChannelsVerificationAndUi() {
+        QCOMPARE(Updater::compareSemver("0.4.0", "0.4.0"), 0);
+        QCOMPARE(Updater::compareSemver("0.5.0", "0.4.9"), 1);
+        QCOMPARE(Updater::compareSemver("0.4.0", "0.4.1"), -1);
+        QCOMPARE(Updater::compareSemver("v1.0.0", "0.9.9"), 1);
+
+        QTemporaryDir dir;
+        ConfigStore config(dir.path() + "/cfg");
+        QCOMPARE(config.updateChannel(), QString("stable"));
+        QVERIFY(config.autoCheckUpdates());
+        QVERIFY(!config.handleRequest("set", "desktop", "updates.channel", "nightly").value("ok").toBool());
+        QVERIFY(!config.handleRequest("set", "ios", "updates.channel", "edge").value("ok").toBool());
+        QVERIFY(config.handleRequest("set", "desktop", "updates.channel", "edge").value("ok").toBool());
+        QCOMPARE(config.updateChannel(), QString("edge"));
+        QVERIFY(config.handleRequest("set", "desktop", "updates.autoCheck", false).value("ok").toBool());
+        QVERIFY(!config.autoCheckUpdates());
+        config.setUpdateChannel("stable");
+        config.setAutoCheckUpdates(true);
+
+        // Local HTTP server serving stable.json, edge.json, and a dummy binary asset.
+        const QByteArray payload = "#!/bin/sh\necho updated-crew\n";
+        const QString goodSha = QString::fromLatin1(
+            QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()).toLower();
+        const QString badSha = QString(64, QLatin1Char('0'));
+
+        QMap<QString, QByteArray> routes;
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        connect(&server, &QTcpServer::newConnection, this, [&] {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                connect(sock, &QTcpSocket::readyRead, this, [sock, &routes] {
+                    const QByteArray req = sock->readAll();
+                    const QList<QByteArray> parts = req.split('\n').first().split(' ');
+                    const QString path = parts.size() >= 2 ? QString::fromUtf8(parts[1]) : QString("/");
+                    if (routes.contains(path)) {
+                        const QByteArray body = routes.value(path);
+                        const QByteArray ctype = path.endsWith(".json") ? "application/json" : "application/octet-stream";
+                        sock->write("HTTP/1.1 200 OK\r\nContent-Type: " + ctype + "\r\nContent-Length: "
+                                    + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    } else {
+                        sock->write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        const QString base = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+        const QString platform = Updater::detectPlatformKey();
+        routes["/Crew-update.AppImage"] = payload;
+
+        auto makeManifest = [&](const QString &channel, const QString &version, const QString &commit, int build,
+                                const QString &sha, const QString &notes) {
+            return QJsonDocument(QJsonObject{
+                {"channel", channel},
+                {"version", version},
+                {"commit", commit},
+                {"build", build},
+                {"notes", notes},
+                {"releaseUrl", base + "/release"},
+                {"assets", QJsonObject{
+                    {platform, QJsonObject{
+                        {"url", base + "/Crew-update.AppImage"},
+                        {"sha256", sha},
+                        {"size", payload.size()},
+                    }}
+                }},
+            }).toJson(QJsonDocument::Compact);
+        };
+
+        // Dummy writable target file standing in for the installed AppImage on Linux.
+        const QString targetAppImage = dir.path() + "/Crew.AppImage";
+        QVERIFY(write(targetAppImage, "#!/bin/sh\necho old-crew\n"));
+
+        bool quitCalled = false;
+        Updater::Options opts;
+        opts.config = &config;
+        opts.currentVersion = "0.4.0";
+        opts.currentCommit = "abc1234";
+        opts.currentBuild = 42;
+        opts.buildChannel = "stable";
+        opts.platformKey = platform;
+        opts.stableManifestUrl = base + "/stable.json";
+        opts.edgeManifestUrl = base + "/edge.json";
+        opts.cacheDir = dir.path() + "/cache";
+        opts.targetPathOverride = targetAppImage;
+        opts.autoSchedule = false;
+        opts.relaunchAfterInstall = false;
+        opts.quitHandler = [&] { quitCalled = true; };
+
+        Updater updater(opts);
+        QVERIFY(updater.canAutoInstall());
+
+        // 1. Stable channel: same version -> upToDate.
+        routes["/stable.json"] = makeManifest("stable", "0.4.0", "abc1234", 42, goodSha, "Same");
+        updater.check(true);
+        QTRY_COMPARE(updater.state(), QString("upToDate"));
+        QVERIFY(!updater.updateAvailable());
+
+        // 2. Stable channel: newer semver -> available.
+        routes["/stable.json"] = makeManifest("stable", "0.5.0", "def5678", 50, badSha, "New stable release");
+        updater.check(true);
+        QTRY_COMPARE(updater.state(), QString("available"));
+        QVERIFY(updater.updateAvailable());
+        QCOMPARE(updater.availableVersion(), QString("0.5.0"));
+        QCOMPARE(updater.releaseNotes(), QString("New stable release"));
+
+        // 3. Checksum mismatch aborts cleanly without touching targetAppImage.
+        updater.download();
+        QTRY_COMPARE(updater.state(), QString("error"));
+        QFile beforeCheck(targetAppImage);
+        QVERIFY(beforeCheck.open(QIODevice::ReadOnly));
+        QCOMPARE(beforeCheck.readAll(), QByteArray("#!/bin/sh\necho old-crew\n"));
+        beforeCheck.close();
+
+        // 4. Edge channel: same semver 0.4.0, new commit/build -> available, downloads, verifies, installs atomically.
+        routes["/edge.json"] = makeManifest("edge", "0.4.0", "fed9876", 43, goodSha, "Fresh edge commit");
+        updater.setChannel("edge");
+        QCOMPARE(config.updateChannel(), QString("edge"));
+        updater.check(true);
+        QTRY_COMPARE(updater.state(), QString("available"));
+        QCOMPARE(updater.availableCommit(), QString("fed9876"));
+        QCOMPARE(updater.availableBuild(), 43);
+
+#ifndef Q_OS_MACOS
+        updater.downloadAndInstall();
+        QTRY_VERIFY(quitCalled);
+        QFile afterCheck(targetAppImage);
+        QVERIFY(afterCheck.open(QIODevice::ReadOnly));
+        QCOMPARE(afterCheck.readAll(), payload);
+        QVERIFY(QFileInfo(targetAppImage).isExecutable());
+#else
+        updater.download();
+        QTRY_COMPARE(updater.state(), QString("ready"));
+        QVERIFY(QFileInfo::exists(updater.stagedPath()));
+#endif
+
+        // 5. QML UI: Settings -> Updates tab + top bar Update pill + MacMenuBar.qml loads cleanly.
+        Theme theme(dir.path());
+        Translator translator(dir.path() + "/no-language");
+        QCoreApplication::installTranslator(&translator);
+        auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+        Rig rig({{"claude", {"/bin/sh", "-c", "cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.keyFile = dir.path() + "/gemini.env";
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+
+        // Use a fresh Updater instance for the UI check so it transitions to "available".
+        Updater uiUpdater(opts);
+        routes["/edge.json"] = makeManifest("edge", "0.4.0", "fed9877", 44, goodSha, "UI check note");
+        uiUpdater.check(true);
+        QTRY_COMPARE(uiUpdater.state(), QString("available"));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", &uiUpdater);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *topBarPill = item(window->contentItem(), "topBarUpdatePill");
+        auto *tabBarPill = item(window->contentItem(), "tabBarUpdatePill");
+        QVERIFY(topBarPill && tabBarPill);
+        QTRY_VERIFY(topBarPill->isVisible());
+        QVERIFY(!tabBarPill->isVisible());
+
+        // Switching to horizontal tab mode moves the Update pill to AgentTabBar.
+        backend.setTabLayout("horizontal");
+        QTRY_VERIFY(!topBarPill->isVisible());
+        QTRY_VERIFY(tabBarPill->isVisible());
+
+        // Clicking Update pill opens Settings directly on the Updates tab.
+        QMetaObject::invokeMethod(tabBarPill, "clicked");
+        auto *settings = item(window->contentItem(), "settings");
+        auto *updatesPanel = item(window->contentItem(), "settingsPanel:updates");
+        auto *installBtn = item(window->contentItem(), "installUpdateButton");
+        auto *channelEdge = item(window->contentItem(), "channelEdge");
+        auto *channelStable = item(window->contentItem(), "channelStable");
+        QVERIFY(settings && updatesPanel && installBtn && channelEdge && channelStable);
+        QTRY_VERIFY(settings->isVisible() && updatesPanel->isVisible());
+        QVERIFY(installBtn->isVisible());
+        QVERIFY(channelEdge->property("checked").toBool());
+        QVERIFY(!channelStable->property("checked").toBool());
+
+        // Verify MacMenuBar.qml compiles cleanly with zero errors.
+        QQmlComponent menuComp(&engine, QUrl("qrc:/MacMenuBar.qml"));
+        QVERIFY2(menuComp.status() == QQmlComponent::Ready, qPrintable(menuComp.errorString()));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 };
 

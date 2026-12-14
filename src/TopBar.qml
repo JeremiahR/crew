@@ -107,6 +107,13 @@ Rectangle {
             label: qsTr("Close")
             onClicked: win.closeCurrent()
         }
+        FlatButton {
+            objectName: "topBarUpdatePill"
+            visible: !win.horizontalTabs && updater.updateAvailable
+            primary: true
+            label: qsTr("Update")
+            onClicked: win.openSettingsTab("updates")
+        }
         // The Supervisor: opens its panel beside the terminal. A dot while
         // its voice is on. In horizontal tab mode these live in AgentTabBar.
         FlatButton {

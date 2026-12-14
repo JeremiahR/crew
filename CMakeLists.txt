@@ -11,6 +11,18 @@ endif()
 # `cmake -DCREW_DAEMON_ONLY=ON` builds it alone. It needs nothing but a C++
 # compiler; a window can also install it there by itself (see bin/build-crewd).
 option(CREW_DAEMON_ONLY "Build only crewd, for a computer that runs agents for Crew windows elsewhere" OFF)
+set(CREW_BUILD_NUMBER "0" CACHE STRING "Monotonic CI build number (0 for local builds)")
+set(CREW_BUILD_CHANNEL "stable" CACHE STRING "Build release channel (stable or edge)")
+set(CREW_GIT_SHA "" CACHE STRING "Short git commit SHA baked into the binary")
+if(NOT CREW_GIT_SHA)
+  execute_process(
+    COMMAND git rev-parse --short=7 HEAD
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE CREW_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+endif()
+string(TIMESTAMP CREW_BUILD_DATE "%Y-%m-%dT%H:%M:%SZ" UTC)
 
 # libvterm, as released (3rdparty/libvterm), so crewd and the window agree on
 # its cells and neither needs it installed.
@@ -69,6 +81,12 @@ target_include_directories(crew_core PUBLIC src)
 target_link_libraries(crew_core PUBLIC
   crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
   Qt6::WebSockets Qt6::Multimedia)
+target_compile_definitions(crew_core PUBLIC
+  CREW_VERSION="${CMAKE_PROJECT_VERSION}"
+  CREW_GIT_SHA="${CREW_GIT_SHA}"
+  CREW_BUILD_NUMBER=${CREW_BUILD_NUMBER}
+  CREW_BUILD_CHANNEL="${CREW_BUILD_CHANNEL}"
+  CREW_BUILD_DATE="${CREW_BUILD_DATE}")
 target_compile_options(crew_core PRIVATE -Wall -Wextra)
 
 # What the window installs crewd from on a computer it reaches over ssh:
@@ -107,6 +125,11 @@ add_crewd_bundle(crew)
 # On macOS the window is Crew.app, with crewd inside it beside the window's
 # own program (Contents/MacOS), where the window looks for it first.
 if(APPLE)
+  if(CREW_BUILD_NUMBER AND NOT CREW_BUILD_NUMBER STREQUAL "0")
+    set(CREW_BUNDLE_VERSION "${CREW_BUILD_NUMBER}")
+  else()
+    set(CREW_BUNDLE_VERSION "${CMAKE_PROJECT_VERSION}")
+  endif()
   set_target_properties(crew PROPERTIES
     MACOSX_BUNDLE ON
     OUTPUT_NAME Crew
@@ -114,7 +137,7 @@ if(APPLE)
     MACOSX_BUNDLE_BUNDLE_NAME Crew
     MACOSX_BUNDLE_GUI_IDENTIFIER com.hudack.crew.mac
     MACOSX_BUNDLE_ICON_FILE crew.icns
-    MACOSX_BUNDLE_BUNDLE_VERSION ${CMAKE_PROJECT_VERSION}
+    MACOSX_BUNDLE_BUNDLE_VERSION ${CREW_BUNDLE_VERSION}
     MACOSX_BUNDLE_SHORT_VERSION_STRING ${CMAKE_PROJECT_VERSION})
   # Qt asks macOS for the microphone through a permission plugin that only
   # qt_add_executable links by itself (it reads the usage descriptions in

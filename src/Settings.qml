@@ -217,13 +217,15 @@ Rectangle {
                         model: [
                             { id: "sync", label: qsTr("Sync") },
                             { id: "voice", label: qsTr("Voice") },
-                            { id: "display", label: qsTr("Display") }
+                            { id: "display", label: qsTr("Display") },
+                            { id: "updates", label: qsTr("Updates") }
                         ]
                         delegate: Item {
                             id: tabButton
                             required property var modelData
                             readonly property bool selected: settings.activeTab === modelData.id
                             readonly property bool showSyncDot: modelData.id === "sync" && (sync.signedIn || sync.error.length > 0)
+                            readonly property bool showUpdateDot: modelData.id === "updates" && updater.updateAvailable
                             readonly property color syncDotColor: (sync.error.length > 0 || backend.canMigrate || backend.needsSelfAdd)
                                                                   ? win.amber : theme.colors.green
 
@@ -253,11 +255,11 @@ Rectangle {
                                 }
 
                                 Rectangle {
-                                    visible: tabButton.showSyncDot
+                                    visible: tabButton.showSyncDot || tabButton.showUpdateDot
                                     width: 6
                                     height: 6
                                     radius: 3
-                                    color: tabButton.syncDotColor
+                                    color: tabButton.showUpdateDot ? theme.accent : tabButton.syncDotColor
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
@@ -874,6 +876,139 @@ Rectangle {
                                 visible: Math.abs(backend.scrollSpeed - 1.0) > 0.01
                                 onClicked: backend.scrollSpeed = 1.0
                             }
+                        }
+                    }
+
+                    // ── Updates tab ───────────────────────────────────────────
+                    ColumnLayout {
+                        id: updatesTab
+                        objectName: "settingsPanel:updates"
+                        Layout.fillWidth: true
+                        visible: settings.activeTab === "updates"
+                        spacing: 0
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            Text {
+                                objectName: "installedVersion"
+                                text: qsTr("Crew %1").arg(updater.currentLabel)
+                                color: win.ink
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: updater.platformLabel
+                                color: win.faint
+                                font.pixelSize: 12
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        FieldLabel { text: qsTr("Release channel") }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            FlatButton {
+                                objectName: "channelStable"
+                                label: qsTr("Stable")
+                                checked: updater.channel !== "edge"
+                                onClicked: updater.channel = "stable"
+                            }
+                            FlatButton {
+                                objectName: "channelEdge"
+                                label: qsTr("Edge")
+                                checked: updater.channel === "edge"
+                                onClicked: updater.channel = "edge"
+                            }
+                        }
+                        Hint {
+                            text: qsTr("Stable gets tagged releases. Edge gets every build from master, often multiple times a day.")
+                        }
+
+                        RowLayout {
+                            Layout.topMargin: 16
+                            spacing: 8
+                            FlatButton {
+                                objectName: "autoCheckUpdates"
+                                label: qsTr("Check automatically")
+                                checked: updater.autoCheck
+                                onClicked: updater.autoCheck = !updater.autoCheck
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: updater.channel === "edge"
+                                    ? qsTr("Checks every 5 minutes on Edge.")
+                                    : qsTr("Checks every 4 hours on Stable.")
+                                color: win.faint
+                                font.pixelSize: 12
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        SectionRule {}
+
+                        RowLayout {
+                            Layout.topMargin: 18
+                            spacing: 8
+                            FlatButton {
+                                objectName: "checkUpdatesButton"
+                                label: updater.state === "checking" ? qsTr("Checking…") : qsTr("Check for updates")
+                                enabled: updater.state !== "checking" && updater.state !== "downloading"
+                                         && updater.state !== "installing"
+                                onClicked: updater.check(true)
+                            }
+                            FlatButton {
+                                objectName: "installUpdateButton"
+                                visible: updater.updateAvailable
+                                primary: true
+                                enabled: updater.state !== "downloading" && updater.state !== "installing"
+                                label: updater.state === "downloading"
+                                    ? qsTr("Downloading… %1%").arg(Math.round(updater.downloadProgress * 100))
+                                    : updater.state === "installing" ? qsTr("Installing…")
+                                    : updater.canAutoInstall ? qsTr("Update & restart")
+                                    : qsTr("Download release")
+                                onClicked: updater.downloadAndInstall()
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        Text {
+                            objectName: "updateStatus"
+                            Layout.fillWidth: true
+                            Layout.topMargin: 12
+                            visible: text.length > 0
+                            text: updater.state === "error" ? updater.error
+                                : updater.state === "upToDate" ? qsTr("You're up to date.")
+                                : updater.state === "available" ? qsTr("Update available: %1").arg(updater.availableLabel)
+                                : updater.state === "ready" ? qsTr("Ready to install: %1").arg(updater.availableLabel)
+                                : updater.state === "downloading" ? qsTr("Downloading %1…").arg(updater.availableLabel)
+                                : updater.state === "installing" ? qsTr("Installing %1…").arg(updater.availableLabel)
+                                : ""
+                            color: updater.state === "error" ? win.danger
+                                 : updater.updateAvailable ? theme.accent : win.dim
+                            font.pixelSize: 13
+                            wrapMode: Text.Wrap
+                        }
+
+                        Text {
+                            objectName: "updateNotes"
+                            Layout.fillWidth: true
+                            Layout.topMargin: 8
+                            visible: updater.updateAvailable && updater.releaseNotes.length > 0
+                            text: updater.releaseNotes
+                            color: win.dim
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+
+                        Hint {
+                            visible: !updater.canAutoInstall && updater.installHint.length > 0
+                            text: updater.installHint
+                        }
+
+                        Hint {
+                            text: qsTr("Your agents keep running in crewd while Crew restarts.")
                         }
                     }
                 }

@@ -75,6 +75,8 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | `desktop` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `desktop` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
 | `desktop` | `voice.bargeIn` | boolean | `true` or `false` (default `false`) |
+| `desktop` | `updates.channel` | string | `stable` or `edge` (default `stable`) |
+| `desktop` | `updates.autoCheck` | boolean | `true` or `false` (default `true`) |
 | `ios` | `display.fontSize` | integer | `8`–`22` (default `13`) |
 | `ios` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `ios` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |

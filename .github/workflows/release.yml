@@ -1,0 +1,303 @@
+name: Release
+
+# Builds and publishes signed macOS (.zip) and self-contained Linux (.AppImage)
+# desktop releases for both channels:
+#   - Edge:   every push to master -> rolling `edge` prerelease + edge.json
+#   - Stable: tagged v* releases   -> latest GitHub Release + stable.json
+#
+# Optional macOS Developer ID + Notarization secrets:
+#   MACOS_CERT_P12, MACOS_CERT_PASSWORD, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'crewd/**'
+      - 'share/**'
+      - '3rdparty/**'
+      - 'CMakeLists.txt'
+      - 'bin/build'
+      - 'bin/build-crewd'
+      - 'bin/package-macos'
+      - 'bin/package-linux'
+      - '.github/workflows/release.yml'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel to publish'
+        type: choice
+        options: [edge, stable]
+        default: edge
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ startsWith(github.ref, 'refs/tags/v') && github.ref || (inputs.channel || 'edge') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && inputs.channel != 'stable' }}
+
+jobs:
+  meta:
+    name: Compute release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.meta.outputs.channel }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build: ${{ steps.meta.outputs.build }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            channel="stable"
+            tag="${GITHUB_REF#refs/tags/}"
+            version="${tag#v}"
+          elif [[ "${{ inputs.channel }}" == "stable" ]]; then
+            channel="stable"
+            version="$(sed -n 's/^project(crew VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+            tag="v${version}"
+          else
+            channel="edge"
+            tag="edge"
+            version="$(sed -n 's/^project(crew VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+          fi
+          commit="$(git rev-parse --short=7 HEAD)"
+          notes="$(git log -1 --pretty=%s)"
+          {
+            echo "channel=$channel"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "build=${GITHUB_RUN_NUMBER}"
+            echo "notes<<EOF"
+            echo "$notes"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  macos-arm64:
+    name: macOS (Apple Silicon)
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Qt
+        run: brew install qt
+
+      - name: Import Developer ID certificate and ASC key (if configured)
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -n "$MACOS_CERT_P12" ] && [ -n "$MACOS_CERT_PASSWORD" ]; then
+            keychain="$RUNNER_TEMP/crew-signing.keychain-db"
+            kc_pass="$(openssl rand -hex 24)"
+            echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/devid.p12"
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$RUNNER_TEMP/devid.p12" \
+              -P "$MACOS_CERT_PASSWORD" \
+              -A -t cert -f pkcs12 \
+              -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$kc_pass" "$keychain"
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            identity="$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application:/{print $2; exit}')"
+            if [ -n "$identity" ]; then
+              echo "MACOS_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+              echo "Imported Developer ID Application identity: $identity"
+            fi
+            rm -f "$RUNNER_TEMP/devid.p12"
+          fi
+          if [ -n "$ASC_KEY_P8" ]; then
+            printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+            chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+            echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build, test, sign, and package Crew.app
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          CREW_SIGN_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          CMAKE_PREFIX_PATH="$(brew --prefix qt)" bin/package-macos \
+            -DCREW_BUILD_NUMBER="${{ needs.meta.outputs.build }}" \
+            -DCREW_BUILD_CHANNEL="${{ needs.meta.outputs.channel }}" \
+            -DCREW_GIT_SHA="${{ needs.meta.outputs.commit }}"
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: Smoke-test packaged Crew.app
+        run: |
+          OMARCHY_LOOK_SCREENSHOT="$RUNNER_TEMP/crew.png" OMARCHY_LOOK_SIZE=1100x620 \
+            perl -e 'alarm 60; exec @ARGV' build/Crew.app/Contents/MacOS/Crew
+          test -s "$RUNNER_TEMP/crew.png"
+          test -s build/Crew-macos-arm64.zip
+
+      - name: Clean up signing keychain and key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/crew-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/devid.p12"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-macos-arm64
+          path: build/Crew-macos-arm64.zip
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Qt 6 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config git curl file patchelf desktop-file-utils \
+            qt6-base-dev qt6-declarative-dev qt6-websockets-dev qt6-multimedia-dev \
+            qt6-wayland libqt6svg6 qt6-image-formats-plugins \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-window qml6-module-qtquick-templates \
+            qml6-module-qt-labs-platform qml6-module-qtqml-workerscript \
+            libgl1-mesa-dev libxkbcommon-dev
+
+      - name: Build, test, and package AppImage
+        run: |
+          bin/package-linux \
+            -DCREW_BUILD_NUMBER="${{ needs.meta.outputs.build }}" \
+            -DCREW_BUILD_CHANNEL="${{ needs.meta.outputs.channel }}" \
+            -DCREW_GIT_SHA="${{ needs.meta.outputs.commit }}"
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: Smoke-test AppImage offscreen
+        run: |
+          APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen \
+            OMARCHY_LOOK_SCREENSHOT="$RUNNER_TEMP/crew.png" OMARCHY_LOOK_SIZE=1100x620 \
+            timeout 60 "build/Crew-linux-${{ matrix.arch }}.AppImage"
+          test -s "$RUNNER_TEMP/crew.png"
+          test -x "build/Crew-linux-${{ matrix.arch }}.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-linux-${{ matrix.arch }}
+          path: build/Crew-linux-${{ matrix.arch }}.AppImage
+
+  publish:
+    name: Publish GitHub Release (${{ needs.meta.outputs.channel }})
+    needs: [meta, macos-arm64, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate manifest and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.meta.outputs.channel }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD: ${{ needs.meta.outputs.build }}
+          NOTES: ${{ needs.meta.outputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os
+
+          channel = os.environ["CHANNEL"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          mapping = {
+              "macos-arm64": "Crew-macos-arm64.zip",
+              "linux-x86_64": "Crew-linux-x86_64.AppImage",
+              "linux-arm64": "Crew-linux-arm64.AppImage",
+          }
+
+          assets = {}
+          for key, filename in mapping.items():
+              path = os.path.join("release-assets", filename)
+              if not os.path.isfile(path):
+                  continue
+              h = hashlib.sha256()
+              size = 0
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+                      size += len(chunk)
+              assets[key] = {
+                  "url": f"{base}/{filename}",
+                  "sha256": h.hexdigest(),
+                  "size": size,
+              }
+
+          manifest = {
+              "channel": channel,
+              "version": os.environ["VERSION"],
+              "build": int(os.environ["BUILD"]),
+              "commit": os.environ["COMMIT"],
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": os.environ["NOTES"],
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "assets": assets,
+          }
+
+          manifest_name = f"{channel}.json"
+          manifest_path = os.path.join("release-assets", manifest_name)
+          with open(manifest_path, "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+          # Upload binary archives first, then the manifest last so clients never see a stale asset hash.
+          manifest="release-assets/${CHANNEL}.json"
+          binaries=()
+          for f in release-assets/*; do
+            [ "$f" = "$manifest" ] || binaries+=("$f")
+          done
+          if [ "$CHANNEL" = "edge" ]; then
+            title="Crew Edge (${VERSION} · ${COMMIT} · #${BUILD})"
+            body="Automated Edge build from \`master\` (\`${COMMIT}\`, build #${BUILD}).\n\nLatest change: ${NOTES}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$title" --notes "$(printf '%b' "$body")" --prerelease --target "${GITHUB_SHA}"
+              gh release upload "$TAG" "${binaries[@]}" --clobber
+              gh release upload "$TAG" "$manifest" --clobber
+            else
+              gh release create "$TAG" "${binaries[@]}" "$manifest" --title "$title" --notes "$(printf '%b' "$body")" --prerelease --target "${GITHUB_SHA}"
+            fi
+          else
+            title="Crew ${VERSION}"
+            body="Crew ${VERSION} (\`${COMMIT}\`).\n\n${NOTES}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$title" --notes "$(printf '%b' "$body")" --latest
+              gh release upload "$TAG" "${binaries[@]}" --clobber
+              gh release upload "$TAG" "$manifest" --clobber
+            else
+              gh release create "$TAG" "${binaries[@]}" "$manifest" --title "$title" --notes "$(printf '%b' "$body")" --latest --generate-notes
+            fi
+          fi
