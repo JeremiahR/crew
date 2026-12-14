@@ -21,8 +21,10 @@
 #include <QWebSocket>
 #include <memory>
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 #if QT_CONFIG(permissions)
 #include <QPermissions>
+#endif
 #endif
 
 #include "config.h"
@@ -105,7 +107,7 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
                 m_announcer.clear();
                 return;
             }
-            if (m_announcer.pending())
+            if (m_announcer.pending() && !m_textBusy && !m_announcing)
                 announceTyped();
             return;
         }
@@ -753,6 +755,7 @@ void Voice::startInput() {
     if (!m_options.inputFile.isEmpty()) {
         input = new WavInput(m_options.inputFile, this);
     } else if (m_options.audio) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 #if QT_CONFIG(permissions)
         QMicrophonePermission microphone;
         switch (qApp->checkPermission(microphone)) {
@@ -770,6 +773,7 @@ void Voice::startInput() {
         case Qt::PermissionStatus::Granted:
             break;
         }
+#endif
 #endif
         input = new Microphone(this);
     } else {
@@ -1111,52 +1115,74 @@ void Voice::announce() {
     const QString text = m_announcer.take(&ids);
     for (const QString &line : text.split('\n'))
         note("note", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
-    if (ids.isEmpty()) {
+    const QList<voice::Agent> all = m_agents->agents();
+    QList<voice::Agent> targets;
+    QSet<QString> seen;
+    for (const QString &id : std::as_const(ids)) {
+        if (seen.contains(id) || targets.size() >= 4)
+            continue;
+        seen.insert(id);
+        voice::Agent found;
+        found.id = id;
+        for (const voice::Agent &a : all)
+            if (a.id == id) {
+                found = a;
+                break;
+            }
+        targets << found;
+    }
+    if (targets.isEmpty()) {
         tell(text);
         updateState();
         return;
     }
-    const QString primaryId = ids.first();
-    voice::Agent primary;
-    for (const voice::Agent &a : m_agents->agents())
-        if (a.id == primaryId) {
-            primary = a;
-            break;
-        }
     m_announcing = true;
+    auto screens = std::make_shared<QVector<QStringList>>(targets.size());
+    auto remaining = std::make_shared<int>(targets.size());
     QPointer<Voice> guard(this);
     const QPointer<QWebSocket> socket = m_socket;
-    m_agents->screen(primaryId, [this, guard, socket, text, primaryId, primary](const QStringList &rows) {
-        if (!guard)
-            return;
-        m_announcing = false;
-        if (!m_ready || socket != m_socket)
-            return;
-        QString payload = text;
-        const auto request = primary.observation.value("request").toObject();
-        if (!request.isEmpty())
-            payload += QStringLiteral("\n[crew] Pending request for %1: %2").arg(
-                primary.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
-        const QString tail = trimScreen(rows, 25);
-        if (!tail.isEmpty()) {
-            m_lastSentScreen.insert(primaryId, tail);
-            m_dirtyScreens.remove(primaryId);
-            const QString label = primary.name.isEmpty() ? primaryId : primary.name;
-            const QString where = primary.computer.isEmpty() ? QString() : QStringLiteral(" (on %1)").arg(primary.computer);
-            payload += QStringLiteral("\n\n[crew] Current screen of %1%2:\n%3").arg(label, where, tail);
-        }
-        tell(payload);
-        updateState();
-    });
+    for (int i = 0; i < targets.size(); ++i) {
+        const QString id = targets[i].id;
+        m_agents->screen(id, [this, guard, socket, text, targets, screens, remaining, i](const QStringList &rows) {
+            if (!guard)
+                return;
+            (*screens)[i] = rows;
+            if (--(*remaining) > 0)
+                return;
+            m_announcing = false;
+            if (!m_ready || socket != m_socket)
+                return;
+            QString payload = text;
+            for (int j = 0; j < targets.size(); ++j) {
+                const voice::Agent &agent = targets[j];
+                const auto request = agent.observation.value("request").toObject();
+                if (!request.isEmpty())
+                    payload += QStringLiteral("\n[crew] Pending request for %1: %2").arg(
+                        agent.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
+                const QString tail = trimScreen((*screens)[j], 30);
+                if (!tail.isEmpty()) {
+                    m_lastSentScreen.insert(agent.id, tail);
+                    m_dirtyScreens.remove(agent.id);
+                    const QString label = agent.name.isEmpty() ? agent.id : agent.name;
+                    const QString where = agent.computer.isEmpty() ? QString() : QStringLiteral(" (on %1)").arg(agent.computer);
+                    payload += QStringLiteral("\n\n[crew] Current screen of %1%2:\n%3").arg(label, where, tail);
+                }
+            }
+            tell(payload);
+            updateState();
+        });
+    }
 }
 
 // Delivers announcements in typed mode (voice off) without opening a Live socket.
-// Always posts an instant notice line; for `needs you`, also runs a fast streaming
-// summary with the agent's screen tail so the Supervisor proactively surfaces the prompt.
+// Always posts an instant notice line, then runs a fast streaming summary with
+// each announced agent's screen tail so both `needs you` and `done` updates say
+// concisely what happened.
 void Voice::announceTyped() {
+    if (m_textBusy || m_announcing || !m_announcer.pending())
+        return;
     QStringList ids;
-    bool hadNeedsYou = false;
-    const QString text = m_announcer.take(&ids, &hadNeedsYou);
+    const QString text = m_announcer.take(&ids);
     if (text.isEmpty())
         return;
     for (const QString &line : text.split('\n'))
@@ -1167,38 +1193,67 @@ void Voice::announceTyped() {
             if (a.id == id && a.state == QLatin1String("needs you"))
                 m_noticedWaiting.insert(id);
     }
-    if (!hadNeedsYou || m_options.textUrl.isEmpty() || key().isEmpty() || m_textBusy || ids.isEmpty())
+    if (m_options.textUrl.isEmpty() || key().isEmpty() || ids.isEmpty())
         return;
 
-    const QString primaryId = ids.first();
-    voice::Agent primary;
-    for (const voice::Agent &a : all)
-        if (a.id == primaryId) {
-            primary = a;
-            break;
-        }
+    QList<voice::Agent> targets;
+    QSet<QString> seen;
+    for (const QString &id : std::as_const(ids)) {
+        if (seen.contains(id) || targets.size() >= 4)
+            continue;
+        seen.insert(id);
+        voice::Agent found;
+        found.id = id;
+        for (const voice::Agent &a : all)
+            if (a.id == id) {
+                found = a;
+                break;
+            }
+        targets << found;
+    }
+    if (targets.isEmpty())
+        return;
+
+    m_announcing = true;
+    auto screens = std::make_shared<QVector<QStringList>>(targets.size());
+    auto remaining = std::make_shared<int>(targets.size());
     auto fired = std::make_shared<bool>(false);
     QPointer<Voice> guard(this);
-    auto finish = [this, guard, fired, text, primaryId, primary](const QStringList &rows) {
-        if (!guard || *fired || m_on || m_textBusy)
+    auto finish = [this, guard, fired, text, targets, screens]() {
+        if (!guard || *fired)
             return;
         *fired = true;
+        m_announcing = false;
+        if (m_on || m_textBusy)
+            return;
         QString payload = text;
-        const auto request = primary.observation.value("request").toObject();
-        if (!request.isEmpty())
-            payload += QStringLiteral("\n[crew] Pending request for %1: %2")
-                           .arg(primary.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
-        const QString tail = trimScreen(rows, 25);
-        if (!tail.isEmpty()) {
-            m_lastSentScreen.insert(primaryId, tail);
-            const QString label = primary.name.isEmpty() ? primaryId : primary.name;
-            const QString where = primary.computer.isEmpty() ? QString() : QStringLiteral(" (on %1)").arg(primary.computer);
-            payload += QStringLiteral("\n\n[crew] Current screen of %1%2:\n%3").arg(label, where, tail);
+        for (int i = 0; i < targets.size(); ++i) {
+            const voice::Agent &agent = targets[i];
+            const auto request = agent.observation.value("request").toObject();
+            if (!request.isEmpty())
+                payload += QStringLiteral("\n[crew] Pending request for %1: %2")
+                               .arg(agent.name, QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
+            const QString tail = trimScreen((*screens)[i], 30);
+            if (!tail.isEmpty()) {
+                m_lastSentScreen.insert(agent.id, tail);
+                const QString label = agent.name.isEmpty() ? agent.id : agent.name;
+                const QString where = agent.computer.isEmpty() ? QString() : QStringLiteral(" (on %1)").arg(agent.computer);
+                payload += QStringLiteral("\n\n[crew] Current screen of %1%2:\n%3").arg(label, where, tail);
+            }
         }
         sendTextHttp(payload);
     };
-    QTimer::singleShot(150, this, [finish] { finish({}); });
-    m_agents->screen(primaryId, finish);
+    QTimer::singleShot(150, this, finish);
+    for (int i = 0; i < targets.size(); ++i) {
+        const QString id = targets[i].id;
+        m_agents->screen(id, [guard, fired, screens, remaining, finish, i](const QStringList &rows) {
+            if (!guard || *fired)
+                return;
+            (*screens)[i] = rows;
+            if (--(*remaining) == 0)
+                finish();
+        });
+    }
 }
 
 void Voice::scheduleScreenUpdate(const QString &id, qint64 delayMs) {
@@ -1441,6 +1496,8 @@ void Voice::startTextRequest(int gen) {
             endTurn();
             m_textBusy = false;
             updateState();
+            if (!m_on && !m_voiceOn && m_announcer.pending() && (m_panelOpen || !m_chatHistory.isEmpty()))
+                QTimer::singleShot(0, this, [this] { announceTyped(); });
             return;
         }
 

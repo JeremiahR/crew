@@ -78,8 +78,20 @@ fi
 export APPIMAGE_EXTRACT_AND_RUN=1
 export QMAKE="$qmake_bin"
 export QML_SOURCES_PATHS="$root/src"
-export EXTRA_QT_PLUGINS="wayland-decoration-client;wayland-graphics-integration-client;wayland-shell-integration;iconengines;imageformats;tls;networkinformation;multimedia"
-export EXTRA_PLATFORM_PLUGINS="libqwayland.so;libqwayland-generic.so;libqxcb.so"
+
+qt_plugins="$("$qmake_bin" -query QT_INSTALL_PLUGINS)"
+extra_qt_plugins=()
+for sub in wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration iconengines imageformats tls networkinformation multimedia; do
+    [ -d "$qt_plugins/$sub" ] && extra_qt_plugins+=("$sub")
+done
+extra_platform_plugins=()
+for plat in libqwayland.so libqwayland-generic.so libqwayland-egl.so libqxcb.so libqoffscreen.so; do
+    [ -f "$qt_plugins/platforms/$plat" ] && extra_platform_plugins+=("$plat")
+done
+IFS=';'
+export EXTRA_QT_PLUGINS="${extra_qt_plugins[*]}"
+export EXTRA_PLATFORM_PLUGINS="${extra_platform_plugins[*]}"
+unset IFS
 export PATH="$tools_dir:$PATH"
 # Make linuxdeploy find the qt plugin by its canonical filename.
 ln -sf "$(basename "$linuxdeploy_qt")" "$tools_dir/linuxdeploy-plugin-qt"
