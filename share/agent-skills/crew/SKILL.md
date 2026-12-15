@@ -94,9 +94,13 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | `desktop` | `updates.channel` | string | `stable` or `edge` (default `stable`) |
 | `desktop` | `updates.autoCheck` | boolean | `true` or `false` (default `true`) |
 | `desktop` | `supervisor.primary` | string | Id of the computer that keeps the Supervisor's history; `""` for this computer |
+| `desktop` | `supervisor.agent` | string | `claude`, `codex`, or `agy` (default `claude`) — CLI running the headless Supervisor on the primary |
+| `desktop` | `supervisor.model` | string | Optional model override for the Supervisor CLI; `""` for CLI default |
 | `ios` | `display.fontSize` | integer | `8`–`22` (default `13`) |
 | `ios` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `ios` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
 | `ios` | `supervisor.primary` | string | Id of the computer that keeps the Supervisor's history; `""` for the first computer |
+| `ios` | `supervisor.agent` | string | `claude`, `codex`, or `agy` (default `claude`) — CLI running the headless Supervisor on the primary |
+| `ios` | `supervisor.model` | string | Optional model override for the Supervisor CLI; `""` for CLI default |
 
 Secrets (`gemini.env`, `sync.json`, `id`) are intentionally stored separately and are never part of synced config files.

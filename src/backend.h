@@ -50,6 +50,10 @@ class Backend : public QObject {
     // list, or empty for this computer; its name; and whether it's there
     // ("connected", "offline", or "old" for a crewd that can't keep it).
     Q_PROPERTY(QString supervisorPrimary READ supervisorPrimary WRITE setSupervisorPrimary NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorAgent READ supervisorAgent WRITE setSupervisorAgent NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorModel READ supervisorModel WRITE setSupervisorModel NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorState READ supervisorState NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorError READ supervisorError NOTIFY historyChanged)
     Q_PROPERTY(QString historyComputer READ historyComputer NOTIFY historyChanged)
     Q_PROPERTY(QString historyState READ historyState NOTIFY historyChanged)
     Q_PROPERTY(bool askBeforeAgentMessages READ askBeforeAgentMessages WRITE setAskBeforeAgentMessages
@@ -93,6 +97,12 @@ public:
     int supervisorWidth() const { return m_supervisorWidth; }
     QString supervisorPrimary() const;
     void setSupervisorPrimary(const QString &id);
+    QString supervisorAgent() const;
+    void setSupervisorAgent(const QString &agent);
+    QString supervisorModel() const;
+    void setSupervisorModel(const QString &model);
+    QString supervisorState() const;
+    QString supervisorError() const;
     QString historyComputer() const;
     QString historyState() const;
     // For everyone, on the computer that keeps it.
@@ -103,6 +113,8 @@ public:
     void setSupervisorWidth(int width);
     // Sends (or declines, or cancels) a message between agents.
     Q_INVOKABLE void approveMessage(const QString &hostKey, const QString &id, bool ok);
+    // Approves or declines a destructive action proposed by the Supervisor.
+    Q_INVOKABLE void approveAction(const QString &hostKey, const QString &id, bool ok);
     // Picks one of the choices an agent's question offered.
     Q_INVOKABLE void answerQuestion(const QString &hostKey, const QString &sessionId, const QString &requestId,
                                     const QString &choice);
@@ -185,16 +197,19 @@ signals:
 
 private:
     void handleAgentSend(Host *source, const QCborMap &message);
+    void handleFleetAction(Host *source, const QCborMap &message);
     void sendMessagePolicy(Host *host);
     void notePhase(Session *session);
     void syncDecisions();
     void post(QVariantMap entry);
+    QString postSupervisorPrompt(const QString &text, std::function<void(const QString &)> onReply = {});
     Host *primaryHost() const;
     // Takes an entry into the stream here: by key, as the primary does.
     bool apply(QVariantMap entry);
     void streamArrived(Host *host, const QCborArray &entries, bool reset, const QStringList &seen = {});
     void sendOutbox();
     void primaryMayHaveChanged();
+    void syncSupervisorConfig();
     void loadStreamCache();
     void saveStreamCache();
     void streamChanged();
@@ -252,6 +267,7 @@ private:
     QString m_streamPrimary;
     QTimer m_saveStreamCache;
     QPointer<Voice> m_voice;
+    QHash<QString, std::function<void(const QString &)>> m_pendingReplies;
     QHash<Host *, qint64> m_connectedAt;
     qint64 m_nextPost = 0;
     // Each agent's phase as last seen, by "<host>/<id>", for its events.

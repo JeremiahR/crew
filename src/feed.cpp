@@ -77,6 +77,49 @@ void Backend::setSupervisorPrimary(const QString &id) {
         m_config->setSupervisorPrimary(id);
 }
 
+QString Backend::supervisorAgent() const { return m_config ? m_config->supervisorAgent() : QStringLiteral("claude"); }
+
+void Backend::setSupervisorAgent(const QString &agent) {
+    if (m_config && agent != supervisorAgent())
+        m_config->setSupervisorAgent(agent);
+}
+
+QString Backend::supervisorModel() const { return m_config ? m_config->supervisorModel() : QString(); }
+
+void Backend::setSupervisorModel(const QString &model) {
+    if (m_config && model.trimmed() != supervisorModel())
+        m_config->setSupervisorModel(model);
+}
+
+QString Backend::supervisorState() const {
+    Host *host = primaryHost();
+    if (!host || !host->connected())
+        return QStringLiteral("offline");
+    if (!host->supportsSupervisor())
+        return QStringLiteral("old");
+    const QString st = host->supervisorState();
+    return st.isEmpty() ? QStringLiteral("idle") : st;
+}
+
+QString Backend::supervisorError() const {
+    Host *host = primaryHost();
+    return host && host->connected() ? host->supervisorError() : QString();
+}
+
+void Backend::syncSupervisorConfig() {
+    Host *primary = primaryHost();
+    const QString agent = supervisorAgent();
+    const QString model = supervisorModel();
+    for (Host *host : std::as_const(m_hosts)) {
+        if (!host || !host->connected() || !host->supportsSupervisor())
+            continue;
+        host->send({{"t", "supervisor_config"},
+                    {"primary", host == primary},
+                    {"agent", agent},
+                    {"model", model}});
+    }
+}
+
 Host *Backend::primaryHost() const {
     const QString id = supervisorPrimary();
     return id.isEmpty() ? m_localHost : hostByKey(id);
@@ -112,6 +155,7 @@ void Backend::primaryMayHaveChanged() {
         if (Host *host = primaryHost(); host && host->connected() && host->supportsStream())
             host->send({{"t", "stream_get"}});
     }
+    syncSupervisorConfig();
     emit historyChanged();
 }
 
@@ -180,6 +224,12 @@ void Backend::streamArrived(Host *host, const QCborArray &entries, bool reset, c
         const QVariantMap entry = v.toVariant().toMap();
         arrived.insert(entry.value("key").toString());
         changed = apply(entry) || changed;
+        const QString replyTo = entry.value("replyTo").toString();
+        const QString status = entry.value("status").toString();
+        if (!replyTo.isEmpty() && (status == QLatin1String("done") || status == QLatin1String("error"))) {
+            if (auto cb = m_pendingReplies.take(replyTo))
+                cb(entry.value("text").toString());
+        }
     }
     m_outbox.removeIf([&](const QVariant &v) { return arrived.contains(v.toMap().value("key").toString()); });
     if (reset)
@@ -218,11 +268,32 @@ void Backend::streamChanged() {
     m_voice->adoptTranscript(said);
 }
 
+QString Backend::postSupervisorPrompt(const QString &text, std::function<void(const QString &)> onReply) {
+    const QString key = QStringLiteral("p/%1/%2/%3").arg(m_deviceId).arg(QDateTime::currentMSecsSinceEpoch()).arg(++m_nextPost);
+    if (onReply) {
+        m_pendingReplies.insert(key, std::move(onReply));
+        QTimer::singleShot(180000, this, [this, key] {
+            if (auto cb = m_pendingReplies.take(key))
+                cb(tr("The Supervisor didn't reply in time."));
+        });
+    }
+    post(QVariantMap{{"key", key}, {"kind", "you"}, {"text", text}, {"at", QDateTime::currentMSecsSinceEpoch()}});
+    return key;
+}
+
 void Backend::attachVoice(Voice *voice) {
     m_voice = voice;
     connect(voice, &Voice::said, this, [this](const QString &who, const QString &text, qint64 at) {
         post(QVariantMap{{"kind", who}, {"text", text}, {"at", at}});
     });
+    voice->setSupervisorBridge(
+        [this](const QString &message, std::function<void(const QString &)> done) {
+            postSupervisorPrompt(message, std::move(done));
+        },
+        [this]() {
+            Host *host = primaryHost();
+            return host && host->connected() && host->supportsSupervisor();
+        });
     streamChanged();
 }
 
@@ -340,6 +411,9 @@ void Backend::syncDecisions() {
     for (const QVariant &v : std::as_const(m_feed)) {
         const QVariantMap entry = v.toMap();
         if (entry.value("kind") != QLatin1String("decision"))
+            continue;
+        // Supervisor action cards (`a/...`) are owned and updated by the primary crewd.
+        if (entry.value("item").toMap().value("kind").toString() == QLatin1String("action"))
             continue;
         const QString key = entry.value("key").toString();
         posted.insert(key);

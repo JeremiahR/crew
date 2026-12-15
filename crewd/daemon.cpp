@@ -199,7 +199,8 @@ Value buildEventFrame(const std::string &eventType, const std::string &scope, co
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
                std::map<std::string, Strings> programs)
     : m_stateDirectory(stateDirectory), m_stateFile(stateDirectory + "/sessions.json"),
-      m_idFile(stateDirectory + "/id"), m_streamFile(stateDirectory + "/supervisor-stream.json"), m_socketPath(socketPath),
+      m_idFile(stateDirectory + "/id"), m_socketPath(socketPath),
+      m_streamFile(stateDirectory + "/supervisor-stream.json"),
       m_programs(std::move(programs)) {
     // Saving waits for a quiet moment, so dragging through a rename or a
     // reorder writes the file once.
@@ -234,9 +235,15 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     loadId();
     load();
     loadStream();
+    m_supervisor = std::make_unique<SupervisorAgent>(
+        m_stateDirectory, m_socketPath, m_hookProgram, hostName(),
+        [this](const Value &entries) { postToStream(nullptr, entries); },
+        [this](const Value &) { broadcastSupervisorStatus(); });
 }
 
 Daemon::~Daemon() {
+    if (m_supervisor)
+        m_supervisor->stop();
     if (m_saveLater.active())
         save();
     if (m_saveStream.active())
@@ -432,6 +439,14 @@ void Daemon::drop(Client *client) {
             finishSend(current->first, Value::map({{"ok", false},
                 {"error", "Crew closed before it answered. The message may not have been sent."}}));
     }
+    for (auto it = m_pendingActionRelays.begin(); it != m_pendingActionRelays.end();) {
+        auto current = it++;
+        if (current->second.requester == client)
+            m_pendingActionRelays.erase(current);
+        else if (current->second.handler == client)
+            finishFleetAction(current->first, Value::map({{"ok", false},
+                {"error", "Crew client disconnected before the action completed."}}));
+    }
     for (auto it = m_pendingFleet.begin(); it != m_pendingFleet.end();) {
         if (it->second.requester == client) {
             it = m_pendingFleet.erase(it);
@@ -541,6 +556,11 @@ void Daemon::handle(Client *client, const Value &message) {
         agentSend(client, message);
         return;
     }
+    // `crewd --mcp`: fleet-wide agent action (peek, answer, start, close, restart, rename).
+    if (type == "fleet_action") {
+        handleFleetAction(client, message);
+        return;
+    }
     // `crewd --events`: streaming fleet-wide agent state-change subscription.
     if (type == "events_sub") {
         handleEventsSub(client);
@@ -576,6 +596,7 @@ void Daemon::handle(Client *client, const Value &message) {
         client->handlesConfig = message["config"].toBool();
         client->handlesFleet = message["fleet"].toBool();
         client->handlesMessages = message["messages"].toBool();
+        client->handlesActions = message["actions"].toBool();
         client->handlesStream = message["stream"].toBool();
         send(client, Value::map({{"t", "welcome"},
                                  {"v", protocolVersion},
@@ -587,7 +608,9 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"config", true},
                                  {"events", true},
                                  {"messages", true},
+                                 {"actions", true},
                                  {"stream", true},
+                                 {"supervisor", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
@@ -595,6 +618,11 @@ void Daemon::handle(Client *client, const Value &message) {
         send(client, Value::map({{"t", "messages"}, {"list", messageList()}, {"ask", m_askBeforeMessages}}));
         if (client->handlesStream)
             send(client, Value::map({{"t", "stream"}, {"list", Value::array(m_stream)}, {"reset", true}}));
+        if (m_supervisor) {
+            Value st = m_supervisor->status();
+            st.insert("t", "supervisor_status");
+            send(client, st);
+        }
         if (client->handlesFleet && hasEventSubscribers() && !m_fleetProvider)
             syncFleetWatch();
         return;
@@ -640,6 +668,12 @@ void Daemon::handle(Client *client, const Value &message) {
             finishSend(message["r"].toInt(), message);
         return;
     }
+    if (type == "fleet_action_res") {
+        if (const auto it = m_pendingActionRelays.find(message["r"].toInt()); it != m_pendingActionRelays.end() &&
+            it->second.handler == client)
+            finishFleetAction(message["r"].toInt(), message);
+        return;
+    }
     // A window passing on a message from an agent on another computer.
     if (type == "agent_message") {
         Terminal *target = byId(message["to"].toString());
@@ -662,8 +696,25 @@ void Daemon::handle(Client *client, const Value &message) {
         clearStream();
         return;
     }
+    if (type == "supervisor_config") {
+        if (m_supervisor) {
+            SupervisorAgent::Config cfg = m_supervisor->config();
+            if (message.contains("primary"))
+                cfg.primary = message["primary"].toBool();
+            if (message.contains("agent"))
+                cfg.agent = message["agent"].toString();
+            if (message.contains("model"))
+                cfg.model = message["model"].toString();
+            m_supervisor->configure(cfg);
+        }
+        return;
+    }
     if (type == "approve_message") {
         approveMessage(message["id"].toString(), message["ok"].toBool());
+        return;
+    }
+    if (type == "approve_action") {
+        approveAction(client, message["id"].toString(), message["ok"].toBool());
         return;
     }
     // Whether messages between agents wait for the person: a window's setting.
@@ -1565,6 +1616,8 @@ void Daemon::move(Terminal *terminal, int to) {
 }
 
 void Daemon::stopAll() {
+    if (m_supervisor)
+        m_supervisor->stop();
     for (Terminal *terminal : m_terminals)
         terminal->stop();
 }
@@ -1670,6 +1723,12 @@ void Daemon::load() {
     }
     if (std::any_of(m_messages.begin(), m_messages.end(), [](const AgentMessage &m) { return m.approved; }))
         m_deliver.start();
+    for (const Value &entry : state["pendingActions"].list()) {
+        PendingAction action{entry["id"].toString(), entry["request"], entry["decisionEntry"],
+                             entry["created"].toInt()};
+        if (!action.id.empty() && action.request.isMap() && action.decisionEntry.isMap())
+            m_pendingActions.push_back(std::move(action));
+    }
 }
 
 void Daemon::save() {
@@ -1699,6 +1758,11 @@ void Daemon::save() {
         messages.append(Value::map({{"id", m.id}, {"from", m.from}, {"to", m.to}, {"text", m.text},
                                     {"created", m.created}, {"approved", m.approved}, {"reason", m.reason}}));
     state.insert("messages", messages);
+    Value pendingActions = Value::array();
+    for (const auto &a : m_pendingActions)
+        pendingActions.append(Value::map({{"id", a.id}, {"request", a.request},
+                                          {"decisionEntry", a.decisionEntry}, {"created", a.created}}));
+    state.insert("pendingActions", pendingActions);
     makePath(parentPath(m_stateFile));
     writeFileAtomically(m_stateFile, state.toJson());
 }

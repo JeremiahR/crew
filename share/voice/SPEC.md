@@ -12,10 +12,26 @@ and confirmed-answer flow below were checked against the live model
 
 ## Where it runs
 
-In the apps, not in crewd. Each computer's crewd only knows its own agents;
-the window and the phone already hold connections to every computer. crewd is
-unchanged: the tools use what the apps already receive (screen, meta,
-activity/kind/msg) and already send (input bytes).
+- **Headless Supervisor on primary `crewd` (`welcome.supervisor: true`, current default):**
+  Reasoning and tool execution run in one headless CLI agent (`claude`, `codex`,
+  or `agy`) hosted by the primary computer's `crewd`, restricted to Crew's fleet
+  tools via `crewd --mcp`.
+  - **Typed messages:** Posted directly to the primary `crewd`'s shared stream
+    (`stream_post` with `kind: "you"`). No Gemini API key is required; replies
+    stream back as `r/<turnKey>` entries to every window and iPhone.
+  - **Voice (thin Gemini Live bridge):** Gemini Live still runs in the desktop
+    window and iPhone app for microphone audio, VAD, playback and barge-in, but
+    with a **single tool** (`ask_supervisor(message)`) and a minimal speech-relay
+    system instruction. Gemini performs no fleet reasoning and receives no raw
+    fleet tools. Each `ask_supervisor` call posts the user's message to the
+    primary stream, waits for the headless Supervisor's final `r/<turnKey>`
+    entry (`status: "done"` or `"error"`), and returns `{"reply": "..."}` for
+    Gemini to read aloud. Live audio transcriptions are not duplicated into the
+    shared stream while bridged, since the stream already carries the user turn,
+    tool actions and Supervisor reply.
+- **Standalone Gemini fallback (older primary `crewd` without `welcome.supervisor`):**
+  Both apps retain the full client-side Gemini Live + SSE typed mode specified
+  below so older daemons continue to work seamlessly.
 
 ## Connection
 

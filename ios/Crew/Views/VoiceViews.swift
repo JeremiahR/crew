@@ -242,6 +242,7 @@ struct TranscriptView: View {
     }
 
     private var showThinking: Bool {
+        if voice.stream.supervisorState == "thinking" { return true }
         if voice.state == .connecting { return true }
         if voice.state == .thinking {
             return voice.transcript.last?.role != .supervisor
@@ -472,22 +473,31 @@ private struct DecisionRow: View {
         let item = entry["item"]
         let state = entry["state"].string ?? ""
         let message = item["kind"] == "message"
+        let action = item["kind"] == "action"
+        let reason = item["reason"].string ?? ""
         if state == "open" || state == "queued" {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(message ? route(item) : "\(item["agent"].string ?? "") asks")
+                    Text(message ? route(item)
+                         : action ? "Supervisor asks to confirm"
+                         : "\(item["agent"].string ?? "") asks")
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
                     Spacer()
                     Text(clock(entry["at"].number)).font(.caption).foregroundStyle(.secondary)
                 }
-                Text((message ? item["text"].string : item["question"].string) ?? "")
+                if state == "open", let warning = reasonWarning(message: message, action: action, reason: reason, item: item) {
+                    Text(warning)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                Text((message ? item["text"].string : action ? item["summary"].string : item["question"].string) ?? "")
                     .lineLimit(10)
                 if state == "queued" {
                     Text("Approved. Waiting until \(item["to"].string ?? "it") is idle.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if voice.stream.canAnswer(item) {
+                if action ? (voice.stream.place == .connected || voice.stream.canAnswer(item)) : voice.stream.canAnswer(item) {
                     HStack {
                         if message {
                             if state == "open" {
@@ -495,6 +505,11 @@ private struct DecisionRow: View {
                                     .buttonStyle(.borderedProminent)
                             }
                             Button(state == "open" ? "Decline" : "Cancel") { voice.stream.approve(entry, ok: false) }
+                                .buttonStyle(.bordered)
+                        } else if action {
+                            Button("Approve") { voice.stream.approveAction(entry, ok: true) }
+                                .buttonStyle(.borderedProminent)
+                            Button("Decline") { voice.stream.approveAction(entry, ok: false) }
                                 .buttonStyle(.bordered)
                         } else {
                             ForEach(Array(item["choices"].array.enumerated()), id: \.offset) { _, choice in
@@ -516,11 +531,15 @@ private struct DecisionRow: View {
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(state == "open" ? Color.orange.opacity(0.7) : Color.secondary.opacity(0.2)))
         } else {
-            let what = message ? route(item) : ""
+            let what = message ? route(item) : action ? (item["summary"].string ?? "") : ""
             HStack(alignment: .firstTextBaseline) {
-                Image(systemName: state == "declined" || state == "cancelled" ? "xmark" : "checkmark")
+                Image(systemName: state == "declined" || state == "cancelled" || state == "failed" ? "xmark" : "checkmark")
                     .font(.caption).foregroundStyle(.secondary)
-                Text(state == "declined" ? "Declined \(what)"
+                Text(action ? (state == "approved" ? "Approved: \(what)"
+                               : state == "declined" ? "Declined: \(what)"
+                               : state == "failed" ? "Failed: \(what) (\(entry["detail"].string ?? ""))"
+                               : "\(what): no longer waiting")
+                     : state == "declined" ? "Declined \(what)"
                      : state == "cancelled" ? "Cancelled \(what)"
                      : state == "delivered" ? "Delivered \(what)"
                      : state == "answered" ? "Answered “\(entry["detail"].string ?? "")” to \(item["agent"].string ?? "")"
@@ -531,6 +550,26 @@ private struct DecisionRow: View {
                 Text(clock(entry["ended"].number)).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func reasonWarning(message: Bool, action: Bool, reason: String, item: JSON) -> String? {
+        if message {
+            switch reason {
+            case "many": return "\(item["from"].string ?? "This agent") has sent a lot of messages lately."
+            case "destructive": return "This message looks destructive."
+            case "unprompted": return "\(item["to"].string ?? "This agent") runs without permission prompts."
+            default: return nil
+            }
+        }
+        if action {
+            switch reason {
+            case "running": return "This agent is currently running."
+            case "busy": return "This agent is currently busy."
+            case "unprompted": return "This agent will run without permission prompts."
+            default: return nil
+            }
+        }
+        return nil
     }
 }
 
@@ -585,6 +624,39 @@ struct VoiceSettingsView: View {
                 .confirmationDialog("Clear the Supervisor's history on every device?", isPresented: $confirmingClear,
                                     titleVisibility: .visible) {
                     Button("Clear history", role: .destructive) { voice.clearTranscript() }
+                }
+
+                Section {
+                    Picker("Runs with", selection: Binding(
+                        get: { config.supervisorAgent },
+                        set: { config.supervisorAgent = $0; voice.stream.syncSupervisorConfig() }
+                    )) {
+                        Text("Claude Code").tag("claude")
+                        Text("Codex").tag("codex")
+                        Text("Antigravity").tag("agy")
+                    }
+                    TextField("Model (optional)", text: Binding(
+                        get: { config.supervisorModel },
+                        set: { config.supervisorModel = $0; voice.stream.syncSupervisorConfig() }
+                    ))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                } header: {
+                    Text("Agent")
+                } footer: {
+                    switch voice.stream.supervisorState {
+                    case "error":
+                        Text(voice.stream.supervisorError.isEmpty ? "The Supervisor ran into an error." : voice.stream.supervisorError)
+                            .foregroundStyle(.red)
+                    case "thinking":
+                        Text("Supervisor is thinking on \(voice.stream.computerName)…")
+                    case "old":
+                        Text("\(voice.stream.computerName)'s crewd is too old to run the headless Supervisor. Update Crew there.")
+                    case "offline":
+                        Text("\(voice.stream.computerName) isn't connected.")
+                    default:
+                        Text("Runs headlessly on \(voice.stream.computerName) using your installed CLI and sign-in, restricted to Crew's fleet tools.")
+                    }
                 }
 
                 Section {

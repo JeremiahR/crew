@@ -11,8 +11,14 @@ public struct Welcome: Equatable, Sendable {
     public var supportsPeek: Bool
     /// True when crewd supports fleet-wide agent event subscriptions (`crewd --events`).
     public var supportsEvents: Bool
+    /// True when crewd keeps agent-to-agent messages (`crewd --send`).
+    public var supportsMessages: Bool
+    /// True when crewd supports fleet-wide Supervisor actions (`fleet_action`).
+    public var supportsActions: Bool
     /// True when crewd can keep the Supervisor's stream, as the primary computer.
     public var supportsStream: Bool
+    /// True when crewd can run the headless Supervisor CLI agent.
+    public var supportsSupervisor: Bool
     public var host: String
     public var home: String
 
@@ -22,7 +28,10 @@ public struct Welcome: Equatable, Sendable {
         id = message["id"].string
         supportsPeek = message["peek"].bool
         supportsEvents = message["events"].bool
+        supportsMessages = message["messages"].bool
+        supportsActions = message["actions"].bool
         supportsStream = message["stream"].bool
+        supportsSupervisor = message["supervisor"].bool
         host = message["host"].string
         home = message["home"].string
     }

@@ -161,6 +161,13 @@ std::string canonicalUpdateChannel(const std::string &channel) {
     return {};
 }
 
+std::string canonicalSupervisorAgent(const std::string &agent) {
+    const std::string want = lowercase(trimmed(agent));
+    if (want == "claude" || want == "codex" || want == "agy")
+        return want;
+    return {};
+}
+
 bool validLanguage(const std::string &code) {
     if (code.empty())
         return true;
@@ -187,14 +194,14 @@ Value defaults(const std::string &target) {
         return Value::map({
             {"display", Value::map({{"fontSize", int64_t(13)}})},
             {"voice", Value::map({{"voice", "Puck"}, {"language", ""}})},
-            {"supervisor", Value::map({{"primary", ""}})},
+            {"supervisor", Value::map({{"primary", ""}, {"agent", "claude"}, {"model", ""}})},
         });
     }
     return Value::map({
         {"display", Value::map({{"fontSize", int64_t(14)}, {"scrollSpeed", 1.0}, {"tabs", "vertical"}})},
         {"voice", Value::map({{"voice", "Puck"}, {"language", ""}, {"bargeIn", false}})},
         {"updates", Value::map({{"channel", "stable"}, {"autoCheck", true}})},
-        {"supervisor", Value::map({{"primary", ""}})},
+        {"supervisor", Value::map({{"primary", ""}, {"agent", "claude"}, {"model", ""}})},
     });
 }
 
@@ -323,6 +330,21 @@ bool setKey(const std::string &target, Value &doc, const std::string &dottedKey,
             return false;
         }
         normalized = Value(trimmed(value.toString()));
+    } else if (dottedKey == "supervisor.agent") {
+        const std::string canonical = value.isString() ? canonicalSupervisorAgent(value.toString()) : std::string();
+        if (canonical.empty()) {
+            if (error)
+                *error = "supervisor.agent must be 'claude', 'codex', or 'agy'";
+            return false;
+        }
+        normalized = Value(canonical);
+    } else if (dottedKey == "supervisor.model") {
+        if (!value.isString() || trimmed(value.toString()).size() > 128) {
+            if (error)
+                *error = "supervisor.model must be a model name (up to 128 chars) or empty for CLI default";
+            return false;
+        }
+        normalized = Value(trimmed(value.toString()));
     } else if (dottedKey == "voice.bargeIn") {
         bool flag = false;
         if (!parseBoolValue(value, &flag)) {
@@ -407,6 +429,8 @@ Value schema() {
                 {"updates.channel", Value::map({{"type", "string"}, {"enum", Value::strings({"stable", "edge"})}, {"default", "stable"}})},
                 {"updates.autoCheck", Value::map({{"type", "boolean"}, {"default", true}})},
                 {"supervisor.primary", Value::map({{"type", "string"}, {"default", ""}, {"description", "Id of the computer that keeps the Supervisor's history, or empty for this computer"}})},
+                {"supervisor.agent", Value::map({{"type", "string"}, {"enum", Value::strings({"claude", "codex", "agy"})}, {"default", "claude"}, {"description", "CLI running the headless Supervisor on the primary computer"}})},
+                {"supervisor.model", Value::map({{"type", "string"}, {"default", ""}, {"description", "Optional model override for the Supervisor CLI, or empty for CLI default"}})},
             })},
         })},
         {"ios", Value::map({
@@ -416,6 +440,8 @@ Value schema() {
                 {"voice.voice", Value::map({{"type", "string"}, {"enum", Value::strings(voices())}, {"default", "Puck"}})},
                 {"voice.language", Value::map({{"type", "string"}, {"default", ""}, {"description", "Empty for automatic, or BCP-47 like en-US or da-DK"}})},
                 {"supervisor.primary", Value::map({{"type", "string"}, {"default", ""}, {"description", "Id of the computer that keeps the Supervisor's history, or empty for the first computer"}})},
+                {"supervisor.agent", Value::map({{"type", "string"}, {"enum", Value::strings({"claude", "codex", "agy"})}, {"default", "claude"}, {"description", "CLI running the headless Supervisor on the primary computer"}})},
+                {"supervisor.model", Value::map({{"type", "string"}, {"default", ""}, {"description", "Optional model override for the Supervisor CLI, or empty for CLI default"}})},
             })},
         })},
     });
@@ -518,10 +544,14 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | `desktop` | `updates.channel` | string | `stable` or `edge` (default `stable`) |
 | `desktop` | `updates.autoCheck` | boolean | `true` or `false` (default `true`) |
 | `desktop` | `supervisor.primary` | string | Id of the computer that keeps the Supervisor's history; `""` for this computer |
+| `desktop` | `supervisor.agent` | string | `claude`, `codex`, or `agy` (default `claude`) — CLI running the headless Supervisor on the primary |
+| `desktop` | `supervisor.model` | string | Optional model override for the Supervisor CLI; `""` for CLI default |
 | `ios` | `display.fontSize` | integer | `8`–`22` (default `13`) |
 | `ios` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `ios` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
 | `ios` | `supervisor.primary` | string | Id of the computer that keeps the Supervisor's history; `""` for the first computer |
+| `ios` | `supervisor.agent` | string | `claude`, `codex`, or `agy` (default `claude`) — CLI running the headless Supervisor on the primary |
+| `ios` | `supervisor.model` | string | Optional model override for the Supervisor CLI; `""` for CLI default |
 
 Secrets (`gemini.env`, `sync.json`, `id`) are intentionally stored separately and are never part of synced config files.
 )";

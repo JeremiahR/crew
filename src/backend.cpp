@@ -305,7 +305,15 @@ void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::agentSendRequest, this, [this, host](const QCborMap &message) {
         handleAgentSend(host, message);
     });
-    connect(host, &Host::stateChanged, this, [this, host] { sendMessagePolicy(host); });
+    host->setHandlesActions(true);
+    connect(host, &Host::fleetActionRequest, this, [this, host](const QCborMap &message) {
+        handleFleetAction(host, message);
+    });
+    connect(host, &Host::stateChanged, this, [this, host] {
+        sendMessagePolicy(host);
+        syncSupervisorConfig();
+    });
+    connect(host, &Host::supervisorStatusChanged, this, &Backend::historyChanged);
     connect(host, &Host::messagesChanged, this, &Backend::approvalsChanged);
     connect(host, &Host::sessionMetaUpdated, this, &Backend::notePhase);
     connect(host, &Host::sessionMetaUpdated, this, &Backend::approvalsChanged);
