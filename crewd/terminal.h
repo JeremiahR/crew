@@ -119,6 +119,9 @@ public:
     void paste(const std::string &text);
     int64_t inputRevision() const { return m_inputRevision; }
     bool delegate(int64_t revision, const std::string &text);
+    // Types a message from another agent and presses Enter, if the agent is
+    // idle with nothing half typed and no question pending. One line.
+    bool sendMessage(const std::string &text);
     void mouseMove(int row, int col, VTermModifier mod);
     void mouseButton(int button, bool pressed, VTermModifier mod);
     int mouseMode() const { return m_mouseMode; }
@@ -157,6 +160,7 @@ private:
             event();
     }
     void readOutput();
+    bool readyForMessage() const;
     void flushInput();
     void reap();
     void finish(int status);

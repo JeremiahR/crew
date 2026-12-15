@@ -849,6 +849,72 @@ int runAgentsCli(const std::string &socketPath, const std::vector<std::string> &
     return 0;
 }
 
+int runSendCli(const std::string &socketPath, const std::vector<std::string> &args) {
+    const auto printUsage = [](FILE *out) {
+        std::fprintf(out,
+                     "Usage: crewd --send [--computer NAME] AGENT [MESSAGE...]\n"
+                     "Ask another Crew agent to do something. AGENT is its name or id from\n"
+                     "`crewd --agents`. Without MESSAGE, the message is read from stdin.\n"
+                     "It's typed into that agent once it's idle, as one line, after the person\n"
+                     "approves it if they asked to approve messages.\n\n"
+                     "  --computer NAME    The computer the agent is on, when names repeat.\n");
+    };
+    std::string computer, to, text;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &a = args[i];
+        if (a == "--help" || a == "-h") {
+            printUsage(stdout);
+            return 0;
+        } else if (a == "--computer" || a == "--host") {
+            if (i + 1 >= args.size()) {
+                printUsage(stderr);
+                return 2;
+            }
+            computer = args[++i];
+        } else if (startsWith(a, "--computer=")) {
+            computer = a.substr(11);
+        } else if (to.empty()) {
+            to = a;
+        } else {
+            text += (text.empty() ? "" : " ") + a;
+        }
+    }
+    if (to.empty()) {
+        printUsage(stderr);
+        return 2;
+    }
+    if (text.empty()) {
+        char chunk[4096];
+        size_t n;
+        while ((n = std::fread(chunk, 1, sizeof chunk, stdin)) > 0 && text.size() < 65536)
+            text.append(chunk, n);
+    }
+    const std::string from = env("CREW_SESSION");
+    if (from.empty()) {
+        std::fprintf(stderr, "crewd --send: only an agent running in Crew can send messages ($CREW_SESSION isn't set)\n");
+        return 1;
+    }
+    Value reply;
+    const Value request = Value::map({{"t", "agent_send"}, {"r", int64_t(1)}, {"from", from}, {"to", to},
+                                      {"computer", computer}, {"text", text}});
+    if (!oneShotRequest(socketPath, request, &reply, 15000) || reply["t"].toString() != "agent_sent") {
+        std::fprintf(stderr, "crewd --send: couldn't reach crewd at %s\n", socketPath.c_str());
+        return 1;
+    }
+    if (!reply["ok"].toBool()) {
+        std::fprintf(stderr, "crewd --send: %s\n", reply["error"].toString().c_str());
+        return 1;
+    }
+    const std::string name = reply["to"]["name"].toString(), where = reply["to"]["computer"].toString();
+    const std::string &status = reply["status"].toString();
+    std::printf("%s\n", (status == "delivered" ? "Sent to " + name + " on " + where + "."
+                         : status == "queued"  ? "Queued for " + name + " on " + where +
+                                                   ": Crew types it in once " + name + " is idle."
+                                               : "Waiting for the user to approve it in Crew, then it goes to " +
+                                                   name + " on " + where + ".").c_str());
+    return 0;
+}
+
 int runEventsCli(const std::string &socketPath, const std::vector<std::string> &args) {
     const auto printUsage = [](FILE *out) {
         std::fprintf(out,
@@ -1041,6 +1107,7 @@ void usage(FILE *out) {
                  "Usage: crewd [--stdio | --stop] [--socket PATH] [--state FOLDER]\n"
                  "       crewd --agents [OPTIONS]    Print JSON snapshot of all agents (local & remote).\n"
                  "       crewd --events [OPTIONS]    Stream live NDJSON agent state-change events.\n"
+                 "       crewd --send AGENT MESSAGE  Ask another agent to do something.\n"
                  "       crewd --observe             Print recent activity without terminal content.\n"
                  "       crewd --capture-prompt ID   Print a redacted prompt layout for tests.\n"
                  "       crewd --hook STATE [KIND]\n"
@@ -1074,7 +1141,8 @@ int main(int argc, char *argv[]) {
         return runSupervisorMcp([&](const Value &request, Value *reply) {
             return oneShotRequest(socket, request, reply, 55000);
         });
-    bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false;
+    bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false,
+         sendMode = false;
     std::string capture;
     std::vector<std::string> subArgs;
     for (int i = 1; i < argc; ++i) {
@@ -1086,10 +1154,11 @@ int main(int argc, char *argv[]) {
             }
             *into = argv[++i];
         };
-        if (arg == "--config" || arg == "--agents" || arg == "--events") {
+        if (arg == "--config" || arg == "--agents" || arg == "--events" || arg == "--send") {
             configMode = arg == "--config";
             agentsMode = arg == "--agents";
             eventsMode = arg == "--events";
+            sendMode = arg == "--send";
             for (int j = i + 1; j < argc; ++j) {
                 const std::string sub = argv[j];
                 if (sub == "--socket" && j + 1 < argc) {
@@ -1161,6 +1230,8 @@ int main(int argc, char *argv[]) {
         return runAgentsCli(socket, subArgs);
     if (eventsMode)
         return runEventsCli(socket, subArgs);
+    if (sendMode)
+        return runSendCli(socket, subArgs);
     if (stdio)
         return relay(executablePath(argv[0]), socket, state);
     if (stopping)

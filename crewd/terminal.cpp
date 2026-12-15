@@ -406,9 +406,23 @@ bool Terminal::delegate(int64_t revision, const std::string &text) {
         if (c < 32 || c == 127)
             return false;
     readOutput();
-    if (!running() || revision != m_inputRevision || m_possibleDraft ||
-        m_activity == "working" || m_activity == "blocked" || busy() ||
-        m_observer.pending() || !m_pending.empty() || skipPermissions())
+    if (revision != m_inputRevision || skipPermissions() || !readyForMessage())
+        return false;
+    paste(text);
+    key(VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    return true;
+}
+
+bool Terminal::readyForMessage() const {
+    return running() && !m_possibleDraft && m_activity != "working" && m_activity != "blocked" && !busy() &&
+           !m_observer.pending() && m_pending.empty();
+}
+
+bool Terminal::sendMessage(const std::string &text) {
+    if (text.empty() || text.find_first_of("\r\n") != std::string::npos)
+        return false;
+    readOutput();
+    if (!readyForMessage())
         return false;
     paste(text);
     key(VTERM_KEY_ENTER, VTERM_MOD_NONE);

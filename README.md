@@ -58,6 +58,12 @@ The desktop app reads `GEMINI_API_KEY` from its environment or `~/.config/crew/g
 
 </details>
 
+### Agents asking each other
+
+Agents can ask each other to do things: `crewd --send website "The API returns cards now; update the layout"`. Crew teaches them the command, finds the agent on any connected computer, and types the message in once that agent is idle, saying who it's from so the agent can reply the same way.
+
+By default each message waits for your approval. To let them through without asking, choose **Send without asking** in **Settings → Agents**. A burst of messages from one agent, or a message for an agent running without permission prompts, still waits for you.
+
 ### Codex Supervisor
 
 Choose **Open Codex…** in the desktop Supervisor panel for this computer. To use another connected computer, open the command palette with **Ctrl+Shift+K** or **⌘K** and choose **Open Codex Supervisor on …**. Pick a computer you trust that already has a signed-in Codex CLI and the updated `crewd`. Your Codex account covers inference. No Gemini key, separate server or additional machine is required.

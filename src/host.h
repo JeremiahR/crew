@@ -88,6 +88,13 @@ public:
     bool supportsSupervisor() const { return m_supportsSupervisor; }
     bool supportsPeek() const { return m_supportsPeek; }
     bool supportsPasteImage() const { return m_supportsPasteImage; }
+    // Its crewd keeps messages between agents (`crewd --send`).
+    bool supportsMessages() const { return m_supportsMessages; }
+    // Messages for its agents waiting for approval or for their agent to be
+    // idle, as crewd last listed them.
+    const QCborArray &messages() const { return m_messages; }
+    // This window finds the agent a `crewd --send` there is for.
+    void setHandlesMessages(bool handles) { m_handlesMessages = handles; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
     // Saves a pasted screenshot on this computer (locally, via crewd pasteImage,
     // or via ssh fallback on older remote crewd) and pastes its path into the session.
@@ -123,6 +130,8 @@ public:
 
 signals:
     void supervisorRequest(const QCborMap &message);
+    void agentSendRequest(const QCborMap &message);
+    void messagesChanged();
     void nameChanged();
     void crewdIdChanged();
     void addressChanged();
@@ -158,6 +167,9 @@ private:
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
     bool m_supportsSupervisor = false;
+    bool m_supportsMessages = false;
+    bool m_handlesMessages = false;
+    QCborArray m_messages;
     bool m_supportsPeek = false;
     bool m_supportsPasteImage = false;
     // ssh found no crewd there.

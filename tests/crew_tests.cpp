@@ -3443,6 +3443,14 @@ private slots:
         QVERIFY(keyFile.open(QIODevice::ReadOnly));
         QCOMPARE(keyFile.readAll(), QByteArray("GEMINI_API_KEY=test-key-123\n"));
         QCOMPARE(keyFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+        // Whether agents' messages to each other wait for approval.
+        click("settingsTab:agents");
+        QVERIFY(item(window->contentItem(), "settingsPanel:agents")->isVisible());
+        QVERIFY(backend.askBeforeAgentMessages());
+        click("agentMessagesSend");
+        QVERIFY(!backend.askBeforeAgentMessages());
+        click("agentMessagesAsk");
+        QVERIFY(backend.askBeforeAgentMessages());
         // Switch to the Display tab for terminal font size controls.
         click("settingsTab:display");
         QVERIFY(item(window->contentItem(), "settingsPanel:display")->isVisible());
@@ -4885,6 +4893,163 @@ JSON
         const auto command = rig.crewd().commandFor(rig.crewd().terminal(1)).back();
         QVERIFY(command.find("--supervisor-mcp") != std::string::npos);
         QVERIFY(command.find("--sandbox read-only") != std::string::npos);
+    }
+
+    void agentsMessageEachOther() {
+        // `crewd --send` from one agent's environment, through the window,
+        // to another agent's terminal: `cat` shows what was typed into it.
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'ready\\n'; cat"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "api"), QString());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "website"), QString());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "yolo", true), QString());
+        Session *api = nullptr, *website = nullptr, *yolo = nullptr;
+        for (auto *s : rig.local()->sessions())
+            (s->name() == "api" ? api : s->name() == "website" ? website : yolo) = s;
+        QVERIFY(api && website && yolo);
+        for (auto *s : {api, website, yolo}) {
+            s->attach(10, 200);
+            QTRY_VERIFY(screen(s).contains("ready"));
+        }
+        const auto send = [&](const QStringList &args, const QString &from) {
+            QProcess p;
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.remove("CREW_SESSION");
+            if (!from.isEmpty())
+                env.insert("CREW_SESSION", from);
+            p.setProcessEnvironment(env);
+            p.start(CREWD_PROGRAM, QStringList{"--send", "--socket", rig.socket()} + args);
+            // The window answers on this thread: wait without blocking it.
+            QElapsedTimer timer;
+            timer.start();
+            while (p.state() != QProcess::NotRunning && timer.elapsed() < 20000)
+                QTest::qWait(10);
+            return qMakePair(p.exitCode(), QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()));
+        };
+        const auto waiting = [&] {
+            QList<QCborMap> out;
+            for (const auto &m : rig.local()->messages())
+                out << m.toMap();
+            return out;
+        };
+
+        // Asking first, the default: it waits, then goes once approved.
+        QVERIFY(rig.backend->askBeforeAgentMessages());
+        auto [code, said] = send({"website", "Fix", "the\nlayout"}, api->id());
+        QCOMPARE(code, 0);
+        QVERIFY2(said.contains("Waiting for the user to approve"), qPrintable(said));
+        QTRY_COMPARE(waiting().size(), 1);
+        QCOMPARE(waiting().first().value("text").toString(), QString("Fix the layout"));
+        QCOMPARE(waiting().first().value("from").toMap().value("name").toString(), QString("api"));
+        QCOMPARE(waiting().first().value("to").toMap().value("name").toString(), QString("website"));
+        QVERIFY(!waiting().first().value("approved").toBool());
+        QTest::qWait(1200);
+        QVERIFY(!screen(website).contains("Fix the layout"));
+        rig.local()->send({{"t", "approve_message"}, {"id", waiting().first().value("id")}, {"ok", true}});
+        QTRY_VERIFY(screen(website).contains("[Crew] Message from agent \"api\""));
+        QVERIFY(screen(website).contains("crewd --send " + api->id()));
+        QTRY_VERIFY(screen(website).contains("Fix the layout"));
+        QTRY_VERIFY(waiting().isEmpty());
+
+        // Declined: never typed.
+        std::tie(code, said) = send({"WEBSITE", "Delete everything"}, api->id());
+        QCOMPARE(code, 0);
+        QTRY_COMPARE(waiting().size(), 1);
+        rig.local()->send({{"t", "approve_message"}, {"id", waiting().first().value("id")}, {"ok", false}});
+        QTRY_VERIFY(waiting().isEmpty());
+        QTest::qWait(1200);
+        QVERIFY(!screen(website).contains("Delete everything"));
+
+        // Who it's for, and who's asking, have to make sense.
+        std::tie(code, said) = send({"nobody", "Hello"}, api->id());
+        QCOMPARE(code, 1);
+        QVERIFY2(said.contains("No agent called \"nobody\""), qPrintable(said));
+        std::tie(code, said) = send({"website", "Hello"}, QString());
+        QCOMPARE(code, 1);
+        QVERIFY(said.contains("only an agent running in Crew"));
+        std::tie(code, said) = send({"website", "Hello"}, "not-an-agent");
+        QCOMPARE(code, 1);
+
+        // Sending without asking, which the window tells crewd.
+        rig.backend->setAskBeforeAgentMessages(false);
+        QTest::qWait(100);
+        std::tie(code, said) = send({"website", "Run the tests"}, api->id());
+        QCOMPARE(code, 0);
+        QVERIFY2(said.contains("website on"), qPrintable(said));
+        QTRY_VERIFY(screen(website).contains("Run the tests"));
+        // Except to an agent that runs without permission prompts.
+        std::tie(code, said) = send({"yolo", "Deploy"}, api->id());
+        QVERIFY2(said.contains("Waiting for the user"), qPrintable(said));
+        QTRY_COMPARE(waiting().size(), 1);
+        QCOMPARE(waiting().first().value("reason").toString(), QString("unprompted"));
+        rig.local()->send({{"t", "approve_message"}, {"id", waiting().first().value("id")}, {"ok", false}});
+        QTRY_VERIFY(waiting().isEmpty());
+
+        // A burst from one agent waits for the person: api has sent 4 in
+        // these few minutes (those that failed don't count); the 9th waits.
+        for (int i = 0; i < 4; ++i) {
+            std::tie(code, said) = send({"website", QString("Ping %1").arg(i)}, api->id());
+            QVERIFY2(!said.contains("Waiting"), qPrintable(said));
+        }
+        std::tie(code, said) = send({"website", "One too many"}, api->id());
+        QVERIFY2(said.contains("Waiting for the user"), qPrintable(said));
+        QTRY_COMPARE(waiting().size(), 1);
+        QCOMPARE(waiting().first().value("reason").toString(), QString("many"));
+        // Another agent isn't held back by it.
+        std::tie(code, said) = send({"api", "Thanks"}, website->id());
+        QVERIFY2(!said.contains("Waiting"), qPrintable(said));
+        QTRY_VERIFY(screen(api).contains("Thanks"));
+
+        // Another computer's agent, through the window.
+        QTemporaryDir far;
+        const auto oldSsh = qgetenv("CREW_SSH");
+        qputenv("CREW_SSH", fakeSsh(far.path(),
+            "export CREW_PROGRAM_CLAUDE='echo remote-ready; cat'\n"
+            "exec '" CREWD_PROGRAM "' --stdio --socket '" + far.path() + "/remote.sock' --state '"
+            + far.path() + "/remote'\n").toUtf8());
+        const auto restoreSsh = qScopeGuard([&] {
+            if (oldSsh.isEmpty()) qunsetenv("CREW_SSH");
+            else qputenv("CREW_SSH", oldSsh);
+            stopCrewd(far.path() + "/remote.sock");
+        });
+        QCOMPARE(rig.backend->addHost("remotebox"), QString());
+        auto *remote = qobject_cast<Host *>(rig.backend->host("remotebox"));
+        QTRY_VERIFY(remote && remote->connected());
+        QVERIFY(remote->supportsMessages());
+        QCOMPARE(create(*rig.backend, "remotebox", "claude", far.path(), "worker"), QString());
+        auto *worker = remote->sessions().first();
+        worker->attach(10, 200);
+        QTRY_VERIFY(screen(worker).contains("remote-ready"));
+        std::tie(code, said) = send({"--computer", "remotebox", "worker", "Build", "it"}, website->id());
+        QCOMPARE(code, 0);
+        QVERIFY2(said.contains("worker on remotebox"), qPrintable(said));
+        QTRY_VERIFY(screen(worker).contains("[Crew] Message from agent \"website\" on "));
+        QTRY_VERIFY(screen(worker).contains("Build it"));
+
+        // With no window, crewd finds this computer's agents itself, and
+        // remembers not to ask.
+        const QString websiteId = website->id();
+        rig.backend.reset();
+        QTest::qWait(100);
+        std::tie(code, said) = send({"api", "Still", "here"}, websiteId);
+        QCOMPARE(code, 0);
+        QVERIFY2(!said.contains("Waiting"), qPrintable(said));
+        QTRY_VERIFY(screen(rig.crewd().terminal(0)).contains("Still here"));
+        std::tie(code, said) = send({"--computer", "remotebox", "worker", "Hi"}, websiteId);
+        QCOMPARE(code, 1);
+        QVERIFY(said.contains("Crew isn't open"));
+
+        // crewd remembers the setting and what's still waiting.
+        rig.daemon.reset();
+        rig.startDaemon({{"claude", {"/bin/sh", "-c", "cat"}}});
+        rig.daemon.reset();
+        QFile file(rig.dir.path() + "/crewd/sessions.json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QJsonObject state = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(state["askBeforeMessages"].toBool(true), false);
+        const QJsonArray kept = state["messages"].toArray();
+        QCOMPARE(kept.size(), 1);
+        QCOMPARE(kept.first().toObject()["text"].toString(), QString("One too many"));
     }
 
     void fleetAgentsAndEventsSpanLocalAndRemoteHosts() {

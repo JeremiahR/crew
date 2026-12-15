@@ -268,6 +268,11 @@ void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::supervisorRequest, this, [this, host](const QCborMap &message) {
         handleSupervisor(host, message);
     });
+    host->setHandlesMessages(true);
+    connect(host, &Host::agentSendRequest, this, [this, host](const QCborMap &message) {
+        handleAgentSend(host, message);
+    });
+    connect(host, &Host::stateChanged, this, [this, host] { sendMessagePolicy(host); });
     connect(host, &Host::stateChanged, this, [this, host] {
         if (!host->connected() && m_codexSupervisor && m_codexSupervisor->host() == host) {
             m_codexSupervisor.clear();
@@ -1154,6 +1159,7 @@ void Backend::load() {
         if (const QString k = val.toString(); !k.isEmpty())
             m_tabOrder << k;
     m_supervisorOpen = state.value("supervisorOpen").toBool(false);
+    m_askBeforeAgentMessages = state.value("askBeforeAgentMessages").toBool(true);
 }
 
 void Backend::save() {
@@ -1184,7 +1190,8 @@ void Backend::save() {
         }
     }
     QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
-                      {"hosts", remotes}, {"seen", seen}, {"supervisorOpen", m_supervisorOpen}};
+                      {"hosts", remotes}, {"seen", seen}, {"supervisorOpen", m_supervisorOpen},
+                      {"askBeforeAgentMessages", m_askBeforeAgentMessages}};
     if (!m_tabOrder.isEmpty())
         state.insert("tabOrder", QJsonArray::fromStringList(m_tabOrder));
     if (Session *shown = m_sessions.value(m_current); shown && shown->host())

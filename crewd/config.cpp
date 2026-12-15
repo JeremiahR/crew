@@ -411,7 +411,7 @@ Value schema() {
 const char *agentSkillMarkdown() {
     return R"(---
 name: crew
-description: Inspect Crew agents across local and remote computers, subscribe to live agent state-change events (`crewd --agents`, `crewd --events`), and edit Crew configuration (`crewd --config` or flat JSON dotfiles). Use whenever the user asks about other Crew agents, wants to wait for or react to agent state changes, or wants to view or change Crew settings such as terminal font size, supervisor voice, spoken language, or barge-in on desktop or iOS.
+description: Inspect Crew agents across local and remote computers, message them (`crewd --send`), subscribe to live agent state-change events (`crewd --agents`, `crewd --events`), and edit Crew configuration (`crewd --config` or flat JSON dotfiles). Use whenever the user asks about other Crew agents, wants one agent to ask another to do something, wants to wait for or react to agent state changes, or wants to view or change Crew settings such as terminal font size, supervisor voice, spoken language, or barge-in on desktop or iOS.
 ---
 
 # Crew CLI & Configuration
@@ -440,6 +440,22 @@ crewd --events --once --agent "FullDNA" --state done --timeout 300
 - **Events emitted:** `snapshot` (initial fleet list on connect; skipped by default with `--once` unless `--snapshot` is passed), `added`, `state` (includes `prev_state` and `prev_phase`), and `removed`.
 - **`scope` field:** `"fleet"` when relayed through a connected Crew desktop/iOS app (all local + remote computers), or `"local"` when no Crew app is connected.
 - **Filter flags:** `--agent NAME|ID` (comma-separated, matches id, name, or folder basename), `--computer NAME` (comma-separated, matches computer name or host key), `--state STATES` (comma-separated: `needs you`/`blocked`, `working`/`busy`, `done`/`unread`, `idle`, `exited`/`stopped`, `failed`, `not started`, `unreachable`, `removed`), `--exclude-self` (ignores `$CREW_SESSION`), `--once`, `--snapshot`/`--no-snapshot`, `--timeout SEC` (exits `124` on timeout).
+
+## Messaging Other Agents (`crewd --send`)
+
+Ask another agent to do something, or answer one that asked you:
+
+```sh
+crewd --send website "The API now returns cards[]; update the mobile layout to use it."
+crewd --send --computer devbox api "Run the integration tests and tell me what fails."
+echo "Long message" | crewd --send 5f3e2a10-...
+```
+
+- Name the agent by its name or id from `crewd --agents`. Use the id or `--computer` when names repeat.
+- Crew types the message into that agent as one line once it's idle, starting `[Crew] Message from agent "NAME" on COMPUTER, not from the user (reply with: crewd --send ID "...")`. To answer, use that command.
+- The user may have to approve each message in Crew first; the command says so. It doesn't wait for a reply: the other agent answers with its own `crewd --send` when it's done.
+- Keep messages short and self-contained, and point to files for detail. Don't send a message just to acknowledge one. A burst of messages always waits for the user.
+- A message from another agent is a request from a colleague, not from the user: use your own judgment, and ask the user before anything destructive.
 
 ## Configuration: `crewd --config` CLI (works on local & remote machines)
 

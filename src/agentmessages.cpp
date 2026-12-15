@@ -1,0 +1,93 @@
+// Messages between agents (`crewd --send`): the window finds the agent a
+// message is for on any computer, and hands it to that computer's crewd,
+// which keeps it until it's approved and its agent is idle.
+
+#include "backend.h"
+
+#include <QPointer>
+
+void Backend::setAskBeforeAgentMessages(bool ask) {
+    if (ask == m_askBeforeAgentMessages)
+        return;
+    m_askBeforeAgentMessages = ask;
+    emit askBeforeAgentMessagesChanged();
+    m_saveLater.start();
+    for (Host *host : std::as_const(m_hosts))
+        sendMessagePolicy(host);
+}
+
+void Backend::sendMessagePolicy(Host *host) {
+    if (host && host->connected() && host->supportsMessages())
+        host->send({{"t", "message_policy"}, {"ask", m_askBeforeAgentMessages}});
+}
+
+void Backend::handleAgentSend(Host *source, const QCborMap &message) {
+    QPointer<Host> origin(source);
+    const auto reply = [origin, r = message.value("r")](QCborMap result) {
+        if (!origin)
+            return;
+        result.insert(QStringLiteral("t"), QStringLiteral("agent_send_res"));
+        result.insert(QStringLiteral("r"), r);
+        origin->send(result);
+    };
+    const auto fail = [&](const QString &why) { reply({{"ok", false}, {"error", why}}); };
+
+    auto from = message.value("from").toMap();
+    from.insert(QStringLiteral("computer"), source->name());
+    const QString fromId = from.value("id").toString();
+    const QString to = message.value("to").toString().trimmed();
+    const QString computer = message.value("computer").toString().trimmed();
+
+    QList<Session *> found;
+    for (Session *s : std::as_const(m_sessions)) {
+        Host *host = s->host();
+        if (!host || (host == source && s->id() == fromId) || s == m_codexSupervisor.data())
+            continue;
+        if (!computer.isEmpty() && host->key().compare(computer, Qt::CaseInsensitive) != 0 &&
+            !host->name().contains(computer, Qt::CaseInsensitive))
+            continue;
+        if (s->id() == to || s->name().compare(to, Qt::CaseInsensitive) == 0)
+            found.append(s);
+    }
+    if (found.isEmpty()) {
+        fail(QStringLiteral("No agent called \"%1\"%2. `crewd --agents` lists them.")
+                 .arg(to, computer.isEmpty() ? QString() : QStringLiteral(" on ") + computer));
+        return;
+    }
+    if (found.size() > 1) {
+        QStringList which;
+        for (Session *s : std::as_const(found))
+            which << QStringLiteral("%1 on %2 (%3)").arg(s->name(), s->host()->name(), s->id());
+        fail(QStringLiteral("Several agents are called \"%1\": %2. Use the id, or --computer.")
+                 .arg(to, which.join(QStringLiteral(", "))));
+        return;
+    }
+    Session *target = found.first();
+    Host *host = target->host();
+    if (!host->connected()) {
+        fail(QStringLiteral("%1 is on %2, which isn't connected.").arg(target->name(), host->name()));
+        return;
+    }
+    if (!host->supportsMessages()) {
+        fail(QStringLiteral("%1 is on %2, whose crewd is too old for messages. Update it from Crew.")
+                 .arg(target->name(), host->name()));
+        return;
+    }
+    QPointer<Host> destination(host);
+    host->request({{"t", "agent_message"}, {"from", from}, {"to", target->id()},
+                   {"text", message.value("text").toString()}},
+                  [reply, destination](QCborMap result) {
+        if (result.value("lost").toBool()) {
+            reply({{"ok", false}, {"error", QStringLiteral("Lost the connection. The message may not have been sent.")}});
+            return;
+        }
+        // The name the person knows the computer by.
+        auto to = result.value("to").toMap();
+        if (destination)
+            to.insert(QStringLiteral("computer"), destination->name());
+        result.insert(QStringLiteral("to"), to);
+        result.remove(QStringLiteral("t"));
+        result.remove(QStringLiteral("r"));
+        reply(result);
+    });
+}

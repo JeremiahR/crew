@@ -31,6 +31,10 @@ class Backend : public QObject {
     Q_PROPERTY(QString tabLayout READ tabLayout WRITE setTabLayout NOTIFY tabLayoutChanged)
     Q_PROPERTY(bool supervisorOpen READ supervisorOpen WRITE setSupervisorOpen NOTIFY supervisorOpenChanged)
     Q_PROPERTY(QString lastAgent READ lastAgent NOTIFY lastAgentChanged)
+    // Whether a message one agent sends another (`crewd --send`) waits for
+    // the person to approve it. It's told to every computer's crewd.
+    Q_PROPERTY(bool askBeforeAgentMessages READ askBeforeAgentMessages WRITE setAskBeforeAgentMessages
+                   NOTIFY askBeforeAgentMessagesChanged)
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
     // The computer the last agent was started on.
     Q_PROPERTY(QString lastHost READ lastHost NOTIFY lastHostChanged)
@@ -64,6 +68,8 @@ public:
     bool supervisorOpen() const { return m_supervisorOpen; }
     void setSupervisorOpen(bool open);
     QString lastAgent() const { return m_lastAgent; }
+    bool askBeforeAgentMessages() const { return m_askBeforeAgentMessages; }
+    void setAskBeforeAgentMessages(bool ask);
     QList<QObject *> hosts() const;
     QString lastHost() const { return m_lastHost; }
     SyncClient *sync() const { return m_sync; }
@@ -128,6 +134,7 @@ signals:
     void tabLayoutChanged();
     void supervisorOpenChanged();
     void lastAgentChanged();
+    void askBeforeAgentMessagesChanged();
     void hostsChanged();
     void lastHostChanged();
     void syncStateChanged();
@@ -139,6 +146,8 @@ signals:
 
 private:
     void handleSupervisor(Host *source, const QCborMap &message);
+    void handleAgentSend(Host *source, const QCborMap &message);
+    void sendMessagePolicy(Host *host);
     QPointer<Session> m_codexSupervisor;
     std::function<void(bool)> m_review;
     QTimer m_reviewTimeout;
@@ -185,6 +194,7 @@ private:
     qreal m_scrollSpeed = 1.0;
     QString m_tabLayout = QStringLiteral("vertical");
     bool m_supervisorOpen = false;
+    bool m_askBeforeAgentMessages = true;
     QString m_lastAgent = QStringLiteral("claude");
     QString m_lastHost = QStringLiteral("local");
     // Other computers' agents as last seen, by computer: from window.json.

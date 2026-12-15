@@ -217,6 +217,7 @@ Rectangle {
                         model: [
                             { id: "sync", label: qsTr("Sync") },
                             { id: "voice", label: qsTr("Voice") },
+                            { id: "agents", label: qsTr("Agents") },
                             { id: "display", label: qsTr("Display") },
                             { id: "updates", label: qsTr("Updates") }
                         ]
@@ -757,6 +758,36 @@ Rectangle {
                             visible: settings.syncMessage.length > 0 || sync.error.length > 0
                             text: settings.syncMessage.length > 0 ? settings.syncMessage : sync.error
                             color: (settings.syncFailed || sync.error.length > 0) ? win.amber : win.dim
+                        }
+                    }
+
+                    // ── Agents tab ────────────────────────────────────────────
+                    ColumnLayout {
+                        id: agentsTab
+                        objectName: "settingsPanel:agents"
+                        Layout.fillWidth: true
+                        visible: settings.activeTab === "agents"
+                        spacing: 0
+
+                        FieldLabel { Layout.topMargin: 0; text: qsTr("Messages between agents") }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            FlatButton {
+                                objectName: "agentMessagesAsk"
+                                label: qsTr("Ask me first")
+                                checked: backend.askBeforeAgentMessages
+                                onClicked: backend.askBeforeAgentMessages = true
+                            }
+                            FlatButton {
+                                objectName: "agentMessagesSend"
+                                label: qsTr("Send without asking")
+                                checked: !backend.askBeforeAgentMessages
+                                onClicked: backend.askBeforeAgentMessages = false
+                            }
+                        }
+                        Hint {
+                            text: qsTr("Agents can ask each other to do things with crewd --send. A burst of messages from one agent, or one for an agent running without permission prompts, always waits for you.")
                         }
                     }
 

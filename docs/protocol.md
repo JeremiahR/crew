@@ -244,6 +244,43 @@ state transitions across **every** computer connected to Crew:
   connected, `crewd` streams local terminal events (`scope: "local"`) and
   automatically upgrades to `scope: "fleet"` if a client connects.
 
+### Messages between agents (`crewd --send`)
+
+An agent runs `crewd --send AGENT TEXT`, which sends
+`{t: "agent_send", r, from: $CREW_SESSION, to, computer?, text}` (no
+`hello`). `from` must be one of this crewd's agents. The reply is
+`{t: "agent_sent", r, ok, status?, to?: {id, name, computer}, error?}`, where
+`status` is `delivered`, `queued` (approved, waiting for the agent to be idle)
+or `approval` (waiting for the person).
+
+If a client said `messages: true` in its hello, crewd asks it to find the
+agent, on any computer: `{t: "agent_send_req", r, from: {id, name,
+computer}, to, computer, text}`, answered with `{t: "agent_send_res", r, ok,
+status?, to?, error?}`. The window passes the message to the crewd where
+that agent runs: `{t: "agent_message", r, from, to: id, text}`, which
+replies like `agent_sent`. Without such a client, crewd looks only at its own
+agents, by id or exact name.
+
+The crewd where the agent runs keeps the message. Text is one line of at
+most 4000 bytes. A message needs approval when the person asked for it, when
+the sender sent more than 8 in 5 minutes (`reason: "many"`), or when the
+agent runs without permission prompts (`reason: "unprompted"`). An approved
+message is typed in with a header naming the sender, then Enter, when the
+agent is idle with no draft and no pending question; one at a time, in
+order. Messages for an agent that's closed are dropped.
+
+```
+← {t: "messages", list: [{id, from, to: {id, name}, text, created, approved, reason}], ask}
+→ {t: "approve_message", id, ok}      // ok false declines (or cancels) it
+→ {t: "message_policy", ask}          // the window's setting; crewd remembers it
+```
+
+crewd sends `messages` after the welcome and whenever the list changes. The
+welcome says `messages: true` when crewd supports all of this. Like
+everything on the socket, this is a convention between cooperating
+programs, not a sandbox: anything running as the user can type into an
+agent directly.
+
 ### Commands
 
 None of these has a reply; what they change comes back as `sessions` or
