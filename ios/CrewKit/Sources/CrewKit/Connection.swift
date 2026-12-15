@@ -43,6 +43,10 @@ public final class Connection {
     /// and with `false` if the connection closes while active.
     public var onFleetWatch: ((_ active: Bool) -> Void)?
     public private(set) var isFleetWatchActive = false
+    /// Entries of the Supervisor's stream this crewd keeps: all of it when
+    /// `reset`, else what changed; `seen` are keys of posts it already had.
+    /// Set before `connect()` so `hello` asks for it.
+    public var onStream: ((_ entries: [JSON], _ reset: Bool, _ seen: [String]) -> Void)?
 
     private let makeTransport: () -> Transport
     private var transport: Transport?
@@ -97,6 +101,9 @@ public final class Connection {
         }
         if onFleetRequest != nil || onFleetWatch != nil {
             hello["fleet"] = .bool(true)
+        }
+        if onStream != nil {
+            hello["stream"] = .bool(true)
         }
         transport.send(Frame.encode(.map(hello)))
     }
@@ -243,6 +250,8 @@ public final class Connection {
                 map["ok"] = .bool(true)
                 send(.map(map))
             }
+        case "stream":
+            onStream?(message["list"].array.map(\.json), message["reset"].bool, message["seen"].array.map(\.string))
         case "fleet_watch":
             let active = message["active"].bool
             isFleetWatchActive = active
@@ -297,6 +306,18 @@ public final class Connection {
     }
 
     public func close(_ id: String) { send(["t": "close", "id": CBOR(id)]) }
+
+    // MARK: The Supervisor's stream (docs/protocol.md)
+
+    public func postToStream(_ entries: [JSON]) {
+        send(["t": "stream_post", "entries": .array(entries.map(CBOR.init(json:)))])
+    }
+    public func getStream() { send(["t": "stream_get"]) }
+    public func clearStream() { send(["t": "stream_clear"]) }
+    /// Sends, or declines, a message one agent wrote to another.
+    public func approveMessage(_ id: String, ok: Bool) {
+        send(["t": "approve_message", "id": CBOR(id), "ok": .bool(ok)])
+    }
     public func restart(_ id: String) { send(["t": "restart", "id": CBOR(id)]) }
     public func rename(_ id: String, to name: String) { send(["t": "rename", "id": CBOR(id), "name": CBOR(name)]) }
     public func move(_ id: String, to index: Int) { send(["t": "move", "id": CBOR(id), "to": CBOR(index)]) }

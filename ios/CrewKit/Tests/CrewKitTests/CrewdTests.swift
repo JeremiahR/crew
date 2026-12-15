@@ -8,6 +8,7 @@ final class CrewdTests: XCTestCase {
     private var folder: URL!
     private var queue: DispatchQueue!
     private var connection: Connection!
+    private var environment: [String: String] = [:]
 
     /// Stands in for Claude Code: says hello, then echoes each line typed.
     static let fakeClaude = #"printf 'hello from the fake agent\n'; while IFS= read -r line; do printf 'got: %s\n' "$line"; done"#
@@ -26,6 +27,7 @@ final class CrewdTests: XCTestCase {
         environment["CREW_SCOPE"] = "0"
         environment["CREW_PROGRAM_CLAUDE"] = CrewdTests.fakeClaude
         queue = DispatchQueue(label: "crewkit-test")
+        self.environment = environment
         connection = Connection(queue: queue) { ProcessTransport(executable: crewd, environment: environment) }
     }
 
@@ -93,6 +95,37 @@ final class CrewdTests: XCTestCase {
 
         on { connection.close(id) }
         wait("it to go") { connection.agent(id) == nil && connection.screens[id] == nil }
+    }
+
+    func testKeepsTheSupervisorsStream() throws {
+        // This crewd as the primary: what the phone posts comes back to it,
+        // reaches every other client, and is all there for a new one.
+        var stream = SupervisorStream()
+        on {
+            connection.onStream = { entries, reset, seen in stream.arrived(entries, reset: reset, seen: seen) }
+            connection.connect()
+        }
+        wait("the welcome and the stream") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsStream }, true)
+        on {
+            if let posted = stream.post(["kind": "you", "text": "from the phone"], device: "phone") {
+                connection.postToStream([posted])
+            }
+        }
+        wait("the post to come back") { stream.outbox.isEmpty && stream.entries.count == 1 }
+
+        var other = SupervisorStream()
+        let crewd = ProcessInfo.processInfo.environment["CREWD"]!
+        let environment = self.environment
+        let second = Connection(queue: queue) { ProcessTransport(executable: crewd, environment: environment) }
+        on {
+            second.onStream = { entries, reset, seen in other.arrived(entries, reset: reset, seen: seen) }
+            second.connect()
+        }
+        wait("the stream on another client") { other.entries.first?["text"] == "from the phone" }
+        on { connection.clearStream() }
+        wait("it cleared everywhere") { other.entries.isEmpty && stream.entries.isEmpty }
+        on { second.disconnect() }
     }
 
     func testCatchesUpAfterReconnecting() throws {

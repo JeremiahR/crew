@@ -48,6 +48,30 @@ public struct VoiceLine: Identifiable, Equatable, Sendable {
     public var text: String
     /// More may be added (transcription comes in pieces).
     var open: Bool
+    /// When it was said, in milliseconds since 1970.
+    public var at: Double = (Date().timeIntervalSince1970 * 1000).rounded()
+    /// Its key in the Supervisor's stream, once it's there.
+    public var key: String?
+
+    /// Its kind in the stream, the same as the window's (src/voice.cpp).
+    public var kind: String {
+        switch role {
+        case .you: return "you"
+        case .supervisor: return "crew"
+        case .action: return "action"
+        case .notice: return "note"
+        }
+    }
+
+    static func role(_ kind: String) -> Role? {
+        switch kind {
+        case "you": return .you
+        case "crew": return .supervisor
+        case "action": return .action
+        case "note": return .notice
+        default: return nil
+        }
+    }
 }
 
 /// The spoken conversation with Gemini Live: setup, audio both ways, tools,
@@ -85,6 +109,9 @@ public final class VoiceSession {
 
     public var onState: ((VoiceState) -> Void)?
     public var onTranscript: (() -> Void)?
+    /// A line of the conversation is finished: for the Supervisor's stream.
+    /// Crew's own notices stay here.
+    public var onLine: ((VoiceLine) -> Void)?
     /// 24 kHz mono s16le PCM to play, in order.
     public var onAudio: ((Data) -> Void)?
     /// The person talked over the supervisor: stop playing, and drop what's
@@ -128,6 +155,8 @@ public final class VoiceSession {
     private var announcements = AnnouncementQueue()
     private var outbox: [String] = []
     private var nextLine = 0
+    /// Lines from the stream keep their ids, so the list doesn't redraw.
+    private var lineIDs: [String: Int] = [:]
     public private(set) var panelOpen = false
     private var noticedWaiting: Set<String> = []
     /// Agent ids whose screen changed and should be pushed silently once output settles.
@@ -1072,28 +1101,69 @@ public final class VoiceSession {
     }
 
     private func append(_ role: VoiceLine.Role, _ text: String, open: Bool = true) {
+        var finished: [VoiceLine] = []
         if open, let last = transcript.indices.last, transcript[last].open, transcript[last].role == role {
             transcript[last].text += text
         } else {
             // A new line from the other side closes the one before.
-            if let last = transcript.indices.last { transcript[last].open = false }
+            if let last = transcript.indices.last, transcript[last].open {
+                transcript[last].open = false
+                finished.append(transcript[last])
+            }
             let trimmed = open ? text.drop(while: { $0 == " " }) : Substring(text)
-            transcript.append(VoiceLine(id: nextLine, role: role, text: String(trimmed), open: open))
+            let line = VoiceLine(id: nextLine, role: role, text: String(trimmed), open: open)
+            transcript.append(line)
             nextLine += 1
             if transcript.count > 500 { transcript.removeFirst(transcript.count - 500) }
+            if !open { finished.append(line) }
         }
         onTranscript?()
+        finish(finished)
     }
 
     private func closeLines() {
         if let last = transcript.indices.last, transcript[last].open {
             transcript[last].open = false
             onTranscript?()
+            finish([transcript[last]])
+        }
+    }
+
+    private func finish(_ lines: [VoiceLine]) {
+        for line in lines where line.role != .notice && line.key == nil
+            && !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onLine?(line)
         }
     }
 
     public func clearTranscript() {
         transcript.removeAll()
+        onTranscript?()
+    }
+
+    /// The conversation as the Supervisor's stream has it, whichever device
+    /// it was on; what's still being said here stays at the end, and so do
+    /// Crew's own notices since the stream's last line.
+    public func adoptTranscript(_ entries: [JSON]) {
+        var lines: [VoiceLine] = []
+        for entry in entries {
+            guard let role = VoiceLine.role(entry["kind"].string ?? ""), let key = entry["key"].string else { continue }
+            let id = lineIDs[key] ?? {
+                defer { nextLine += 1 }
+                return nextLine
+            }()
+            lineIDs[key] = id
+            var line = VoiceLine(id: id, role: role, text: entry["text"].string ?? "", open: false)
+            line.at = entry["at"].number ?? line.at
+            line.key = key
+            lines.append(line)
+        }
+        let newest = lines.last?.at ?? 0
+        let local = transcript.filter { $0.key == nil && ($0.open || ($0.role == .notice && $0.at >= newest)) }
+        lines.append(contentsOf: local)
+        if lines.count > 500 { lines.removeFirst(lines.count - 500) }
+        guard lines != transcript else { return }
+        transcript = lines
         onTranscript?()
     }
 }

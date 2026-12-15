@@ -28,6 +28,8 @@ final class AppModel {
     @ObservationIgnored var onFocusChanged: (() -> Void)?
     /// Relayed `crewd --config` request from any connected host.
     @ObservationIgnored var onConfigRequest: ((JSON) -> JSON)?
+    /// The Supervisor's stream, from a computer's crewd, by computer id.
+    @ObservationIgnored var onStream: ((String, [JSON], Bool, [String]) -> Void)?
     /// Computers currently subscribing to fleet-wide agent events (`crewd --events`).
     @ObservationIgnored private var fleetWatchers: Set<String> = []
     @ObservationIgnored private var fleetTracked: [String: JSON] = [:]
@@ -61,6 +63,9 @@ final class AppModel {
         }
         host.onFleetWatch = { [weak self] active in
             self?.setHostFleetWatch(computer.id, active: active)
+        }
+        host.onStream = { [weak self] entries, reset, seen in
+            self?.onStream?(computer.id, entries, reset, seen)
         }
         hosts[computer.id] = host
     }

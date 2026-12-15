@@ -11,6 +11,8 @@ public struct Welcome: Equatable, Sendable {
     public var supportsPeek: Bool
     /// True when crewd supports fleet-wide agent event subscriptions (`crewd --events`).
     public var supportsEvents: Bool
+    /// True when crewd can keep the Supervisor's stream, as the primary computer.
+    public var supportsStream: Bool
     public var host: String
     public var home: String
 
@@ -20,6 +22,7 @@ public struct Welcome: Equatable, Sendable {
         id = message["id"].string
         supportsPeek = message["peek"].bool
         supportsEvents = message["events"].bool
+        supportsStream = message["stream"].bool
         host = message["host"].string
         home = message["home"].string
     }
