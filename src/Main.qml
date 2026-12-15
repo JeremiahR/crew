@@ -13,6 +13,12 @@ ApplicationWindow {
     visible: true
     title: session ? qsTr("%1 · Crew").arg(session.name) : "Crew"
     color: macBridge.vibrancy ? "transparent" : bg
+    // Keep the unified macOS titlebar flush with the window controls instead of
+    // letting Qt::ExpandedClientAreaHint's SafeArea inset push contentItem down.
+    topPadding: 0
+    leftPadding: 0
+    rightPadding: 0
+    bottomPadding: 0
 
     MacBridge { id: macBridge }
 

@@ -4404,6 +4404,8 @@ JSON
         QVERIFY(tabsHorizontal->property("checked").toBool());
         QVERIFY(!tabsVertical->property("checked").toBool());
         QTRY_VERIFY(tabBar->isVisible());
+        QCOMPARE(window->property("topPadding").toDouble(), 0.0);
+        QCOMPARE(tabBar->mapToScene(QPointF(0, 0)).y(), 0.0);
         QVERIFY(!sessionList->isVisible());
         QVERIFY(!sidebarToggle->isVisible());
         QVERIFY(!topBarSupervisor->isVisible());
