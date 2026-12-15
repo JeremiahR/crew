@@ -199,7 +199,7 @@ Value buildEventFrame(const std::string &eventType, const std::string &scope, co
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
                std::map<std::string, Strings> programs)
     : m_stateDirectory(stateDirectory), m_stateFile(stateDirectory + "/sessions.json"),
-      m_idFile(stateDirectory + "/id"), m_streamFile(stateDirectory + "/supervisor.json"), m_socketPath(socketPath),
+      m_idFile(stateDirectory + "/id"), m_streamFile(stateDirectory + "/supervisor-stream.json"), m_socketPath(socketPath),
       m_programs(std::move(programs)) {
     // Saving waits for a quiet moment, so dragging through a rename or a
     // reorder writes the file once.

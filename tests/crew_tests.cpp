@@ -4869,7 +4869,7 @@ JSON
         QTRY_VERIFY(has(voiceB.transcript(), "hello from the laptop"));
         voiceB.send("and from the phone");
         QTRY_VERIFY(has(voiceA.transcript(), "and from the phone"));
-        QTRY_VERIFY(QFile(rig.dir.path() + "/crewd/supervisor.json").size() > 0);
+        QTRY_VERIFY(QFile(rig.dir.path() + "/crewd/supervisor-stream.json").size() > 0);
 
         // Kept somewhere that isn't there: what's new waits, the rest is gone
         // from view until it's back.

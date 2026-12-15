@@ -286,7 +286,7 @@ agent directly.
 One computer's crewd, the primary (the synced setting `supervisor.primary`),
 keeps the Supervisor's stream for every window and phone: what you and the
 Supervisor said, what agents did, and decisions with how they ended. crewd
-doesn't read the entries. It keeps the last 2000 in `supervisor.json` beside
+doesn't read the entries. It keeps the last 2000 in `supervisor-stream.json` beside
 `sessions.json`, in order, by key. The welcome says `stream: true`; a client
 that says `stream: true` in its hello gets the whole stream after the
 welcome, and each change after.
