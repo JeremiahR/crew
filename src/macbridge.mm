@@ -1,11 +1,42 @@
 #include "macbridge.h"
 
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 
 #include <QGuiApplication>
 #include <QPointer>
 
 namespace {
+
+static const void *kDisableWindowMoveKey = &kDisableWindowMoveKey;
+static BOOL (*gOrigCanMove)(id, SEL) = nullptr;
+
+// Qt's translucent QNSView inherits NSView's default mouseDownCanMoveWindow=YES,
+// which causes NSThemeFrame to hijack drags on interactive QML controls (like
+// tabs) inside the 40pt unified titlebar. Returning NO lets QML decide: tabs
+// receive drags to reorder, while empty titlebar space calls startSystemMove().
+static BOOL crewMouseDownCanMoveWindow(id self, SEL _cmd) {
+    NSView *view = (NSView *)self;
+    if (view.window && objc_getAssociatedObject(view.window, kDisableWindowMoveKey))
+        return NO;
+    return gOrigCanMove ? gOrigCanMove(self, _cmd) : NO;
+}
+
+void disableNativeTitlebarDrag(NSWindow *nsWin, NSView *view) {
+    if (!nsWin || !view)
+        return;
+    objc_setAssociatedObject(nsWin, kDisableWindowMoveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = [view class];
+        SEL sel = @selector(mouseDownCanMoveWindow);
+        Method m = class_getInstanceMethod(cls, sel);
+        gOrigCanMove = m ? reinterpret_cast<BOOL (*)(id, SEL)>(method_getImplementation(m)) : nullptr;
+        const char *types = m ? method_getTypeEncoding(m) : "B@:";
+        if (!class_addMethod(cls, sel, reinterpret_cast<IMP>(crewMouseDownCanMoveWindow), types) && m)
+            method_setImplementation(m, reinterpret_cast<IMP>(crewMouseDownCanMoveWindow));
+    });
+}
 
 bool isCocoaPlatform() {
     return QGuiApplication::platformName() == QLatin1String("cocoa");
@@ -62,6 +93,7 @@ bool applyUnifiedTitlebar(QWindow *window, NSWindow *nsWin, bool light, const QC
 
     bool hasVibrancy = false;
     NSView *contentView = nsWin.contentView;
+    disableNativeTitlebarDrag(nsWin, contentView);
     NSView *frameView = contentView ? contentView.superview : nil;
     if (contentView && frameView) {
         NSVisualEffectView *effectView = nil;

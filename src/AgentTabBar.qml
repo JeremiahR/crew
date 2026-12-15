@@ -138,14 +138,18 @@ Rectangle {
     }
 
     // On macOS with the unified titlebar, empty space in the tab strip moves
-    // the window and double-clicking zooms it.
+    // the window and double-clicking zooms it (never while dragging/renaming a tab).
     Item {
+        objectName: "tabBarDragArea"
         anchors.fill: parent
         visible: macBridge.active && !macBridge.fullScreen
         DragHandler {
+            target: null
+            enabled: tabBar.dragFrom < 0 && tabBar.renaming < 0
             onActiveChanged: if (active) win.startSystemMove()
         }
         TapHandler {
+            enabled: tabBar.dragFrom < 0 && tabBar.renaming < 0
             onDoubleTapped: macBridge.zoomWindow(win)
         }
     }
@@ -196,8 +200,11 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
+            // Always reserve a guaranteed window-drag runway between "+" and
+            // the right-side buttons on windowed macOS, even when tabs overflow.
+            readonly property real minDragGap: macBridge.active && !macBridge.fullScreen ? 48 : 0
             readonly property real trailingWidth: trailingRow.implicitWidth + (backend.sessions.length > 0 ? 4 : 0)
-            readonly property real availableForTabs: Math.max(0, width - trailingWidth)
+            readonly property real availableForTabs: Math.max(0, width - trailingWidth - minDragGap)
             readonly property real tabWidth: backend.sessions.length > 0
                 ? Math.max(130, Math.min(220, availableForTabs / backend.sessions.length))
                 : 0
@@ -358,11 +365,13 @@ Rectangle {
                         color: win.line
                     }
 
-                    // Click to select, drag horizontally to reorder anywhere,
-                    // double-click to rename, middle-click to close, right-click for menu.
+                    // Click to select, drag horizontally to reorder anywhere on
+                    // the tab pill, double-click to rename, middle-click to
+                    // close, right-click for menu. Anchored to tabBg so the 6px
+                    // top rim above the pill stays a window-drag surface too.
                     MouseArea {
                         id: tabMouse
-                        anchors.fill: parent
+                        anchors.fill: tabBg
                         enabled: !tab.editing
                         hoverEnabled: true
                         preventStealing: true
@@ -375,7 +384,7 @@ Rectangle {
                                 pressedLeft = true
                                 win.hostPage = null
                                 backend.current = tab.index
-                                const stripX = tab.mapToItem(tabList, mouse.x, 0).x
+                                const stripX = tabMouse.mapToItem(tabList, mouse.x, 0).x
                                 tabBar.dragPressContentX = stripX + tabList.contentX
                                 tabBar.dragOriginX = tab.x
                                 tabBar.dragPointerStripX = stripX
@@ -389,7 +398,7 @@ Rectangle {
                         onPositionChanged: (mouse) => {
                             if (!pressedLeft || !(mouse.buttons & Qt.LeftButton))
                                 return
-                            const stripX = tab.mapToItem(tabList, mouse.x, 0).x
+                            const stripX = tabMouse.mapToItem(tabList, mouse.x, 0).x
                             if (tabBar.dragFrom < 0
                                     && Math.abs(stripX + tabList.contentX - tabBar.dragPressContentX) >= 5) {
                                 tabBar.dragFrom = tab.index
