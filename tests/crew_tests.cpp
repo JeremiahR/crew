@@ -5020,7 +5020,7 @@ JSON
         QVERIFY(remote->supportsMessages());
         QCOMPARE(create(*rig.backend, "remotebox", "claude", far.path(), "worker"), QString());
         auto *worker = remote->sessions().first();
-        worker->attach(10, 200);
+        worker->attach(10, 400);
         QTRY_VERIFY(screen(worker).contains("remote-ready"));
         std::tie(code, said) = send({"--computer", "remotebox", "worker", "Build", "it"}, website->id());
         QCOMPARE(code, 0);
