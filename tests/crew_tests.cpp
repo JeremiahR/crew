@@ -1903,6 +1903,7 @@ private slots:
         MacBridge bridge;
         QVERIFY(!bridge.active());
         QVERIFY(!bridge.vibrancy());
+        QVERIFY(!bridge.fullScreen());
         QCOMPARE(bridge.trafficLightWidth(), 0);
         QCOMPARE(bridge.titleBarHeight(), 0);
         bridge.attachWindow(nullptr, false, QColor("#1c1c1e"));

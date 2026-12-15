@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 
 #include <QGuiApplication>
+#include <QPointer>
 
 namespace {
 
@@ -29,9 +30,86 @@ NSAppearance *appearanceFor(bool light) {
 
 static NSString *const kCrewVibrancyId = @"crew.vibrancy";
 
+bool applyUnifiedTitlebar(QWindow *window, NSWindow *nsWin, bool light, const QColor &background) {
+    if (!window || !nsWin)
+        return false;
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    // Tell Qt's Cocoa QPA about the full-size transparent titlebar so fullscreen
+    // transitions preserve NSWindowStyleMaskFullSizeContentView instead of
+    // resetting styleMask and pushing the content view below the window controls.
+    const Qt::WindowFlags unifiedFlags = Qt::ExpandedClientAreaHint | Qt::NoTitleBarBackgroundHint;
+    if ((window->flags() & unifiedFlags) != unifiedFlags)
+        window->setFlags(window->flags() | unifiedFlags);
+#endif
+
+    if ((nsWin.styleMask & NSWindowStyleMaskFullSizeContentView) == 0)
+        nsWin.styleMask |= NSWindowStyleMaskFullSizeContentView;
+    nsWin.titlebarAppearsTransparent = YES;
+    nsWin.titleVisibility = NSWindowTitleHidden;
+    nsWin.movableByWindowBackground = NO;
+    nsWin.appearance = appearanceFor(light);
+
+    bool hasVibrancy = false;
+    NSView *contentView = nsWin.contentView;
+    NSView *frameView = contentView ? contentView.superview : nil;
+    if (contentView && frameView) {
+        NSVisualEffectView *effectView = nil;
+        for (NSView *sub in frameView.subviews) {
+            if ([sub isKindOfClass:[NSVisualEffectView class]]
+                && [sub.identifier isEqualToString:kCrewVibrancyId]) {
+                effectView = static_cast<NSVisualEffectView *>(sub);
+                break;
+            }
+        }
+        if (!effectView) {
+            effectView = [[NSVisualEffectView alloc] initWithFrame:frameView.bounds];
+            effectView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            effectView.material = NSVisualEffectMaterialSidebar;
+            effectView.state = NSVisualEffectStateFollowsWindowActiveState;
+            effectView.identifier = kCrewVibrancyId;
+            [frameView addSubview:effectView positioned:NSWindowBelow relativeTo:contentView];
+        }
+        nsWin.opaque = NO;
+        nsWin.backgroundColor = [NSColor clearColor];
+        hasVibrancy = true;
+    } else {
+        nsWin.backgroundColor = nsColorFromQColor(background);
+    }
+
+    return hasVibrancy;
+}
+
 } // namespace
 
+struct MacBridge::Impl {
+    QPointer<QWindow> window;
+    __weak NSWindow *observedWindow = nil;
+    NSMutableArray<id> *observers = nil;
+    bool light = false;
+    QColor background;
+
+    ~Impl() { clearObservers(); }
+
+    void clearObservers() {
+        if (!observers)
+            return;
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        for (id token in observers)
+            [nc removeObserver:token];
+        [observers removeAllObjects];
+        observedWindow = nil;
+    }
+};
+
 MacBridge::MacBridge(QObject *parent) : QObject(parent) {}
+
+MacBridge::~MacBridge() {
+    @autoreleasepool {
+        m_impl.reset();
+    }
+}
 
 int MacBridge::trafficLightWidth() const { return isCocoaPlatform() ? 78 : 0; }
 
@@ -45,45 +123,72 @@ void MacBridge::attachWindow(QWindow *window, bool light, const QColor &backgrou
         if (!nsWin)
             return;
 
-        nsWin.styleMask |= NSWindowStyleMaskFullSizeContentView;
-        nsWin.titlebarAppearsTransparent = YES;
-        nsWin.titleVisibility = NSWindowTitleHidden;
-        nsWin.movableByWindowBackground = NO;
-        nsWin.appearance = appearanceFor(light);
+        if (!m_impl)
+            m_impl = std::make_unique<Impl>();
+        m_impl->window = window;
+        m_impl->light = light;
+        m_impl->background = background;
 
-        bool hasVibrancy = false;
-        NSView *contentView = nsWin.contentView;
-        NSView *frameView = contentView ? contentView.superview : nil;
-        if (contentView && frameView) {
-            NSVisualEffectView *effectView = nil;
-            for (NSView *sub in frameView.subviews) {
-                if ([sub isKindOfClass:[NSVisualEffectView class]]
-                    && [sub.identifier isEqualToString:kCrewVibrancyId]) {
-                    effectView = static_cast<NSVisualEffectView *>(sub);
-                    break;
-                }
-            }
-            if (!effectView) {
-                effectView = [[NSVisualEffectView alloc] initWithFrame:frameView.bounds];
-                effectView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-                effectView.material = NSVisualEffectMaterialSidebar;
-                effectView.state = NSVisualEffectStateFollowsWindowActiveState;
-                effectView.identifier = kCrewVibrancyId;
-                [frameView addSubview:effectView positioned:NSWindowBelow relativeTo:contentView];
-            }
-            nsWin.opaque = NO;
-            nsWin.backgroundColor = [NSColor clearColor];
-            hasVibrancy = true;
-        } else {
-            nsWin.backgroundColor = nsColorFromQColor(background);
+        const bool hasVibrancy = applyUnifiedTitlebar(window, nsWin, light, background);
+
+        if (m_impl->observedWindow != nsWin) {
+            m_impl->clearObservers();
+            m_impl->observers = [NSMutableArray array];
+            m_impl->observedWindow = nsWin;
+
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            NSOperationQueue *mainQueue = [NSOperationQueue mainQueue];
+            QPointer<MacBridge> self(this);
+            QPointer<QWindow> qwin(window);
+            __weak NSWindow *weakWin = nsWin;
+
+            auto addObserver = [&](NSNotificationName name, void (^handler)(NSNotification *)) {
+                id token = [nc addObserverForName:name object:nsWin queue:mainQueue usingBlock:handler];
+                [m_impl->observers addObject:token];
+            };
+
+            addObserver(NSWindowWillEnterFullScreenNotification, ^(NSNotification *) {
+                if (!self || self->m_fullScreen)
+                    return;
+                self->m_fullScreen = true;
+                emit self->changed();
+            });
+
+            addObserver(NSWindowWillExitFullScreenNotification, ^(NSNotification *) {
+                if (!self || !self->m_fullScreen)
+                    return;
+                self->m_fullScreen = false;
+                emit self->changed();
+            });
+
+            auto syncAfterTransition = ^(NSNotification *) {
+                NSWindow *win = weakWin;
+                if (!self || !self->m_impl || !qwin || !win)
+                    return;
+                const bool vibrancyNow = applyUnifiedTitlebar(qwin, win, self->m_impl->light, self->m_impl->background);
+                const bool fullScreenNow = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+                const bool dirty = (self->m_vibrancy != vibrancyNow || self->m_fullScreen != fullScreenNow);
+                self->m_vibrancy = vibrancyNow;
+                self->m_fullScreen = fullScreenNow;
+                if (dirty)
+                    emit self->changed();
+            };
+
+            addObserver(NSWindowDidEnterFullScreenNotification, syncAfterTransition);
+            addObserver(NSWindowDidExitFullScreenNotification, syncAfterTransition);
+
+            addObserver(NSWindowWillCloseNotification, ^(NSNotification *) {
+                if (self && self->m_impl)
+                    self->m_impl->clearObservers();
+            });
         }
 
-        const bool wasActive = m_active;
-        const bool wasVibrancy = m_vibrancy;
+        const bool isFullScreen = (nsWin.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        const bool dirty = (!m_active || m_vibrancy != hasVibrancy || m_fullScreen != isFullScreen);
         m_active = true;
         m_vibrancy = hasVibrancy;
-        if (m_active != wasActive || m_vibrancy != wasVibrancy)
+        m_fullScreen = isFullScreen;
+        if (dirty)
             emit changed();
     }
 }
@@ -92,6 +197,10 @@ void MacBridge::updateAppearance(QWindow *window, bool light, const QColor &back
     if (!isCocoaPlatform())
         return;
     @autoreleasepool {
+        if (m_impl) {
+            m_impl->light = light;
+            m_impl->background = background;
+        }
         NSWindow *nsWin = nsWindowFor(window);
         if (!nsWin)
             return;

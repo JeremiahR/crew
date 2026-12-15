@@ -16,7 +16,7 @@ Rectangle {
     // moves the window and double-clicking zooms it.
     Item {
         anchors.fill: parent
-        visible: macBridge.active
+        visible: macBridge.active && !macBridge.fullScreen
         DragHandler {
             onActiveChanged: if (active) win.startSystemMove()
         }
@@ -27,7 +27,7 @@ Rectangle {
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: macBridge.active && !win.showSidebar && !win.horizontalTabs
+        anchors.leftMargin: macBridge.active && !macBridge.fullScreen && !win.showSidebar && !win.horizontalTabs
             ? macBridge.trafficLightWidth + 8 : 12
         anchors.rightMargin: 12
         spacing: 8

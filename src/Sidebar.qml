@@ -79,7 +79,7 @@ Rectangle {
 
         // macOS unified titlebar space above the header for the traffic lights.
         Item {
-            visible: macBridge.active
+            visible: macBridge.active && !macBridge.fullScreen
             Layout.fillWidth: true
             Layout.preferredHeight: macBridge.titleBarHeight
             DragHandler {
@@ -93,7 +93,7 @@ Rectangle {
 
         RowLayout {
             Layout.margins: 14
-            Layout.topMargin: macBridge.active ? 4 : 14
+            Layout.topMargin: macBridge.active && !macBridge.fullScreen ? 4 : 14
             Layout.bottomMargin: 10
             spacing: 10
             Rectangle {

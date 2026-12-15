@@ -140,7 +140,7 @@ Rectangle {
     // the window and double-clicking zooms it.
     Item {
         anchors.fill: parent
-        visible: macBridge.active
+        visible: macBridge.active && !macBridge.fullScreen
         DragHandler {
             onActiveChanged: if (active) win.startSystemMove()
         }
@@ -151,7 +151,7 @@ Rectangle {
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: macBridge.active ? macBridge.trafficLightWidth + 6 : 10
+        anchors.leftMargin: macBridge.active && !macBridge.fullScreen ? macBridge.trafficLightWidth + 6 : 10
         anchors.rightMargin: 10
         spacing: 8
 

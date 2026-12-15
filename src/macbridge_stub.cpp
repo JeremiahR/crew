@@ -1,6 +1,9 @@
 #include "macbridge.h"
 
+struct MacBridge::Impl {};
+
 MacBridge::MacBridge(QObject *parent) : QObject(parent) {}
+MacBridge::~MacBridge() = default;
 
 int MacBridge::trafficLightWidth() const { return 0; }
 int MacBridge::titleBarHeight() const { return 0; }

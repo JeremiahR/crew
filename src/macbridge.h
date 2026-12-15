@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QWindow>
 
+#include <memory>
+
 // Native macOS AppKit integration (unified transparent titlebar, sidebar
 // vibrancy, window appearance sync, Dock badge, and standard window actions).
 // Safely no-ops on non-macOS platforms and when Qt runs offscreen (tests).
@@ -11,15 +13,17 @@ class MacBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool active READ active NOTIFY changed)
     Q_PROPERTY(bool vibrancy READ vibrancy NOTIFY changed)
+    Q_PROPERTY(bool fullScreen READ fullScreen NOTIFY changed)
     Q_PROPERTY(int trafficLightWidth READ trafficLightWidth CONSTANT)
     Q_PROPERTY(int titleBarHeight READ titleBarHeight CONSTANT)
 
 public:
     explicit MacBridge(QObject *parent = nullptr);
-    ~MacBridge() override = default;
+    ~MacBridge() override;
 
     bool active() const { return m_active; }
     bool vibrancy() const { return m_vibrancy; }
+    bool fullScreen() const { return m_fullScreen; }
     int trafficLightWidth() const;
     int titleBarHeight() const;
 
@@ -35,6 +39,9 @@ signals:
     void changed();
 
 private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
     bool m_active = false;
     bool m_vibrancy = false;
+    bool m_fullScreen = false;
 };

@@ -69,11 +69,11 @@ Rectangle {
             Layout.preferredHeight: 52
 
             DragHandler {
-                enabled: macBridge.active
+                enabled: macBridge.active && !macBridge.fullScreen
                 onActiveChanged: if (active) win.startSystemMove()
             }
             TapHandler {
-                enabled: macBridge.active
+                enabled: macBridge.active && !macBridge.fullScreen
                 onDoubleTapped: macBridge.zoomWindow(win)
             }
 
