@@ -13,6 +13,7 @@
 #include "config.h"
 #include "host.h"
 #include "session.h"
+#include "streammodel.h"
 #include "sync.h"
 
 class QProcess;
@@ -44,6 +45,9 @@ class Backend : public QObject {
     // (`kind` "decision", with `state` open, queued, or how it ended), each
     // with `at`, when it happened, in Unix milliseconds. Oldest first.
     Q_PROPERTY(QVariantList feed READ feed NOTIFY feedChanged)
+    // What the panel shows: the feed and what's still being said here, as
+    // rows kept by who they are (see StreamModel).
+    Q_PROPERTY(StreamModel *stream READ streamModel CONSTANT)
     // How wide the Supervisor panel is, in pixels; remembered.
     Q_PROPERTY(int supervisorWidth READ supervisorWidth WRITE setSupervisorWidth NOTIFY supervisorWidthChanged)
     // Where the Supervisor's history is kept: a computer's id from the synced
@@ -94,6 +98,7 @@ public:
     bool askBeforeAgentMessages() const { return m_askBeforeAgentMessages; }
     QVariantList approvals() const;
     QVariantList feed() const { return m_feed; }
+    StreamModel *streamModel() { return &m_stream; }
     int supervisorWidth() const { return m_supervisorWidth; }
     QString supervisorPrimary() const;
     void setSupervisorPrimary(const QString &id);
@@ -213,6 +218,7 @@ private:
     void loadStreamCache();
     void saveStreamCache();
     void streamChanged();
+    void rebuildStream();
     QString crewdOf(const QString &hostKey) const;
     void resolve(const QString &key, const QString &state, const QString &detail = {});
     Host *addHostObject(Host *host);
@@ -267,6 +273,8 @@ private:
     QString m_streamPrimary;
     QTimer m_saveStreamCache;
     QPointer<Voice> m_voice;
+    StreamModel m_stream;
+    QTimer m_rebuildStream;
     QHash<QString, std::function<void(const QString &)>> m_pendingReplies;
     QHash<Host *, qint64> m_connectedAt;
     qint64 m_nextPost = 0;

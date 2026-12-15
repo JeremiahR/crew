@@ -13,6 +13,7 @@
 #include "voice.h"
 
 #include <QCborValue>
+#include <algorithm>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -259,6 +260,7 @@ void Backend::sendOutbox() {
 void Backend::streamChanged() {
     emit feedChanged();
     m_saveStreamCache.start();
+    m_rebuildStream.start();
     if (!m_voice)
         return;
     QVariantList said;
@@ -266,6 +268,41 @@ void Backend::streamChanged() {
         if (talk(v.toMap().value("kind").toString()))
             said.append(v);
     m_voice->adoptTranscript(said);
+}
+
+// The panel's rows: the stream, and what's being said here that isn't in it
+// yet, by when each began. Once the feed and the transcript have both
+// changed, so a line on its way from one to the other is one row throughout.
+void Backend::rebuildStream() {
+    struct Item {
+        QVariantMap entry;
+        qint64 at;
+        qint64 order;
+    };
+    QList<Item> all;
+    if (m_voice) {
+        const QVariantList transcript = m_voice->transcript();
+        for (qsizetype i = 0; i < transcript.size(); ++i) {
+            QVariantMap e = transcript.at(i).toMap();
+            const QString who = e.value("who").toString();
+            if (!e.value("key").toString().isEmpty() || who == QLatin1String("status"))
+                continue;
+            e.insert("kind", who);
+            all.append({e, e.value("at").toLongLong(), 1000000 + i});
+        }
+    }
+    for (qsizetype i = 0; i < m_feed.size(); ++i) {
+        const QVariantMap e = m_feed.at(i).toMap();
+        all.append({e, e.value("at").toLongLong(), i});
+    }
+    std::stable_sort(all.begin(), all.end(), [](const Item &a, const Item &b) {
+        return a.at != b.at ? a.at < b.at : a.order < b.order;
+    });
+    QVariantList entries;
+    entries.reserve(all.size());
+    for (const Item &item : std::as_const(all))
+        entries.append(item.entry);
+    m_stream.setEntries(entries);
 }
 
 QString Backend::postSupervisorPrompt(const QString &text, std::function<void(const QString &)> onReply) {
@@ -283,6 +320,7 @@ QString Backend::postSupervisorPrompt(const QString &text, std::function<void(co
 
 void Backend::attachVoice(Voice *voice) {
     m_voice = voice;
+    connect(voice, &Voice::transcriptChanged, &m_rebuildStream, qOverload<>(&QTimer::start));
     connect(voice, &Voice::said, this, [this](const QString &who, const QString &text, qint64 at) {
         post(QVariantMap{{"kind", who}, {"text", text}, {"at", at}});
     });

@@ -40,6 +40,7 @@
 #include "../crewd/config.h"
 #include "../crewd/mcp.h"
 #include "rows.h"
+#include "streammodel.h"
 #include "sync.h"
 #include "tailscale.h"
 #include "wire.h"
@@ -4948,6 +4949,190 @@ JSON
         QTRY_COMPARE(rig.backend->feed().size(), 2);
         Backend other(rig.dir.path() + "/other", rig.socket());
         QTRY_COMPARE(other.feed().size(), 2);
+    }
+
+    // The panel's rows are kept by who they are: a row that changes changes
+    // in place, and a line said here is the same row once it's back from the
+    // primary.
+    void streamRowsChangeInPlace() {
+        StreamModel model;
+        QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy moved(&model, &QAbstractItemModel::rowsMoved);
+        QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+        QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        const auto entry = [](const QString &kind, qint64 at, const QString &text, const QString &key = {}) {
+            QVariantMap e{{"kind", kind}, {"at", at}, {"text", text}};
+            if (!key.isEmpty())
+                e.insert("key", key);
+            return e;
+        };
+        const auto texts = [&] {
+            QStringList out;
+            for (int i = 0; i < model.count(); ++i)
+                out << model.entry(i).value("text").toString();
+            return out;
+        };
+
+        model.setEntries({entry("you", 1, "hi", "p/a/1"), entry("event", 2, "done", "e/1")});
+        QCOMPARE(texts(), QStringList({"hi", "done"}));
+        QCOMPARE(inserted.size(), 1);
+
+        // A reply being said, here, with no key yet: one more row.
+        model.setEntries({entry("you", 1, "hi", "p/a/1"), entry("event", 2, "done", "e/1"), entry("crew", 3, "Sure")});
+        QCOMPARE(inserted.size(), 2);
+        // It grows: the same row.
+        model.setEntries({entry("you", 1, "hi", "p/a/1"), entry("event", 2, "done", "e/1"), entry("crew", 3, "Sure, here")});
+        QCOMPARE(inserted.size(), 2);
+        QCOMPARE(changed.size(), 1);
+        QCOMPARE(changed.last().at(0).value<QModelIndex>().row(), 2);
+        // Back from the primary, with a key: still the same row.
+        model.setEntries({entry("you", 1, "hi", "p/a/1"), entry("event", 2, "done", "e/1"),
+                          entry("crew", 3, "Sure, here it is", "p/a/2")});
+        QCOMPARE(inserted.size(), 2);
+        QCOMPARE(removed.size(), 0);
+        QCOMPARE(changed.size(), 2);
+        // A decision decided changes in place; nothing else is touched.
+        QVariantMap open = entry("decision", 4, "ask", "m/x/1");
+        open.insert("state", "open");
+        model.setEntries({entry("you", 1, "hi", "p/a/1"), entry("event", 2, "done", "e/1"),
+                          entry("crew", 3, "Sure, here it is", "p/a/2"), open});
+        QCOMPARE(model.firstOpenDecision(), 3);
+        open.insert("state", "approved");
+        model.setEntries({entry("you", 1, "hi", "p/a/1"), entry("event", 2, "done", "e/1"),
+                          entry("crew", 3, "Sure, here it is", "p/a/2"), open});
+        QCOMPARE(model.firstOpenDecision(), -1);
+        QCOMPARE(changed.last().at(0).value<QModelIndex>().row(), 3);
+        // The oldest goes, one arrives out of order, one comes in between.
+        model.setEntries({entry("crew", 3, "Sure, here it is", "p/a/2"), entry("event", 2, "done", "e/1"),
+                          entry("note", 5, "new"), open});
+        QCOMPARE(texts(), QStringList({"Sure, here it is", "done", "new", "ask"}));
+        QCOMPARE(removed.size(), 1);
+        QCOMPARE(moved.size(), 1);
+        // Two that look the same are two rows.
+        model.setEntries({entry("note", 5, "new"), entry("note", 5, "new")});
+        QCOMPARE(texts(), QStringList({"new", "new"}));
+        model.setEntries({});
+        QCOMPARE(model.count(), 0);
+        QCOMPARE(reset.size(), 0);
+    }
+
+    // The Supervisor panel stays at the newest as a long reply comes in a
+    // piece at a time, and leaves you where you scrolled to read.
+    void supervisorPanelFollowsTheNewest() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Rig rig;
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+        QTRY_COMPARE(backend.historyState(), QString("connected"));
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.keyFile = dir.path() + "/gemini.env";
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+        backend.attachVoice(&voice);
+
+        QQmlApplicationEngine engine;
+        Updater::Options updaterOpts;
+        updaterOpts.config = backend.config();
+        updaterOpts.autoSchedule = false;
+        auto *updater = new Updater(updaterOpts, &voice);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", updater);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1100, 600);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        backend.setSupervisorOpen(true);
+        auto *list = item(window->contentItem(), "transcriptList");
+        QTRY_VERIFY(list && list->isVisible());
+
+        const auto atEnd = [&] {
+            const qreal bottom = list->property("contentY").toReal() + list->height();
+            const qreal end = list->property("originY").toReal() + list->property("contentHeight").toReal()
+                + list->property("bottomMargin").toReal();
+            return bottom >= end - 4;
+        };
+        const auto arrive = [&](const QVariantMap &e) {
+            emit rig.local()->streamReceived(QCborArray{QCborValue::fromVariant(e)}, false, {});
+        };
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+        // Enough to scroll.
+        for (int i = 0; i < 30; ++i)
+            arrive({{"key", QString("e/%1").arg(i)}, {"kind", "note"}, {"at", now + i}, {"text", QString("Line %1").arg(i)}});
+        QTRY_COMPARE(list->property("count").toInt(), 30);
+        QTRY_VERIFY(atEnd());
+
+        // A long reply, said a piece at a time: one row that grows, and the
+        // list keeps up with it.
+        QString reply = "Here's where everything stands:\n";
+        QVariantMap growing{{"key", "p/primary/reply"}, {"kind", "crew"}, {"at", now + 100}, {"text", reply}};
+        arrive(growing);
+        QTRY_COMPARE(list->property("count").toInt(), 31);
+        QQuickItem *row = nullptr;
+        QTRY_VERIFY(QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, 30)) && row);
+        const qreal small = row->height();
+        for (int i = 0; i < 12; ++i) {
+            reply += QString("- Agent %1 is working through the second half of its task and should be done soon.\n").arg(i);
+            growing["text"] = reply;
+            arrive(growing);
+            QTest::qWait(10);
+        }
+        QTRY_VERIFY(row->height() > small * 4);
+        QQuickItem *same = nullptr;
+        QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, same), Q_ARG(int, 30));
+        QCOMPARE(same, row);
+        QTRY_VERIFY2(atEnd(), qPrintable(QString("contentY %1 height %2 originY %3 contentHeight %4 following %5")
+                                             .arg(list->property("contentY").toReal()).arg(list->height())
+                                             .arg(list->property("originY").toReal())
+                                             .arg(list->property("contentHeight").toReal())
+                                             .arg(list->property("following").toBool())));
+
+        // Scrolled up to read: more comes, and the list stays put.
+        const QPointF inside = list->mapToScene(QPointF(list->width() / 2, list->height() / 2));
+        const auto wheel = [&](int dy) {
+            QWheelEvent begin(inside, inside, QPoint(0, dy), QPoint(0, dy), Qt::NoButton, Qt::NoModifier, Qt::ScrollBegin, false);
+            QCoreApplication::sendEvent(window, &begin);
+            QWheelEvent update(inside, inside, QPoint(0, dy), QPoint(0, dy), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+            QCoreApplication::sendEvent(window, &update);
+            QWheelEvent end(inside, inside, QPoint(), QPoint(), Qt::NoButton, Qt::NoModifier, Qt::ScrollEnd, false);
+            QCoreApplication::sendEvent(window, &end);
+        };
+        wheel(300);
+        QTRY_VERIFY(!atEnd());
+        QTRY_VERIFY(!list->property("following").toBool());
+        const qreal reading = list->property("contentY").toReal();
+        reply += "- One more thing.\n";
+        growing["text"] = reply;
+        arrive(growing);
+        arrive({{"key", "e/late"}, {"kind", "note"}, {"at", now + 200}, {"text", "Later"}});
+        QTRY_COMPARE(list->property("count").toInt(), 32);
+        QTest::qWait(100);
+        QCOMPARE(list->property("contentY").toReal(), reading);
+
+        // Back at the bottom, it follows again.
+        for (int i = 0; i < 20 && !atEnd(); ++i) {
+            wheel(-400);
+            QTest::qWait(30);
+        }
+        QTRY_VERIFY(atEnd());
+        QTRY_VERIFY(list->property("following").toBool());
+        reply += "- And a last line that makes the reply longer still, so the list has to keep up.\n";
+        growing["text"] = reply;
+        arrive(growing);
+        arrive({{"key", "e/last"}, {"kind", "note"}, {"at", now + 300}, {"text", "Last"}});
+        QTRY_COMPARE(list->property("count").toInt(), 33);
+        QTRY_VERIFY(atEnd());
     }
 
     void feedPostsWhatAgentsDid() {

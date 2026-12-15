@@ -19,18 +19,6 @@ Rectangle {
 
     function focusInput() { input.forceActiveFocus() }
 
-    // What was said and what happened, oldest first.
-    readonly property var stream: {
-        // The stream, kept on the primary computer, and what's still being
-        // said here. Agents' changes reach the Supervisor as status lines;
-        // here, their own posts say it.
-        const said = voice.transcript.filter(e => !e.key && e.who !== "status")
-                                     .map((e, i) => Object.assign({ kind: e.who, order: 1000000 + i }, e))
-        const happened = backend.feed.map((e, i) => Object.assign({ order: i }, e))
-        const all = said.concat(happened)
-        all.sort((a, b) => ((a.at || 0) - (b.at || 0)) || (a.order - b.order))
-        return all
-    }
     readonly property int waiting: backend.feed.filter(e => e.kind === "decision" && e.state === "open").length
 
     function time(ms) { return ms ? Qt.formatTime(new Date(ms), "HH:mm") : "" }
@@ -517,9 +505,11 @@ Rectangle {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
-                    const at = panel.stream.findIndex(e => e.kind === "decision" && e.state === "open")
-                    if (at >= 0)
+                    const at = backend.stream.firstOpenDecision()
+                    if (at >= 0) {
+                        list.following = false
                         list.positionViewAtIndex(at, ListView.Beginning)
+                    }
                 }
             }
         }
@@ -533,12 +523,41 @@ Rectangle {
                 objectName: "transcriptList"
                 anchors.fill: parent
                 clip: true
-                model: panel.stream
+                model: backend.stream
                 spacing: 14
                 topMargin: 14
                 bottomMargin: 14
-                onCountChanged: Qt.callLater(positionViewAtEnd)
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                // Rows are laid out ahead of the view, so what's just above
+                // it has its real height when it scrolls into view.
+                cacheBuffer: 2000
+
+                // At the bottom, it stays at the bottom: as rows come, as a
+                // reply grows while it's said, and as the panel is resized.
+                // Scrolling up to read stops that; back at the bottom, or
+                // sending something, starts it again.
+                property bool following: true
+                readonly property bool userScrolling: moving || dragging || scrollBar.pressed
+                function nearEnd() {
+                    return contentY + height >= originY + contentHeight + bottomMargin - 4
+                }
+                function follow() {
+                    if (!following || userScrolling)
+                        return
+                    // Lays out the last rows, but leaves out the margin
+                    // below them.
+                    positionViewAtEnd()
+                    contentY = Math.max(originY - topMargin, originY + contentHeight + bottomMargin - height)
+                }
+                onContentHeightChanged: Qt.callLater(follow)
+                onHeightChanged: Qt.callLater(follow)
+                onCountChanged: Qt.callLater(follow)
+                onContentYChanged: if (userScrolling) following = nearEnd()
+                onMovementEnded: following = nearEnd()
+                ScrollBar.vertical: ScrollBar {
+                    id: scrollBar
+                    policy: ScrollBar.AsNeeded
+                    onPressedChanged: if (!pressed) list.following = list.nearEnd()
+                }
 
                 header: Item {
                     width: list.width
@@ -557,22 +576,22 @@ Rectangle {
 
                 delegate: Item {
                     id: row
-                    required property var modelData
+                    required property var entry
                     width: list.width
                     height: piece.height
                     Loader {
                         id: piece
                         x: 16
                         width: parent.width - 32
-                        sourceComponent: row.modelData.kind === "you" || row.modelData.kind === "crew" ? said
-                            : row.modelData.kind === "event" ? happened
-                            : row.modelData.kind === "decision" ? decided
+                        sourceComponent: row.entry.kind === "you" || row.entry.kind === "crew" ? said
+                            : row.entry.kind === "event" ? happened
+                            : row.entry.kind === "decision" ? decided
                             : done
                     }
-                    Component { id: said; Said { entry: row.modelData } }
-                    Component { id: done; Done { entry: row.modelData } }
-                    Component { id: happened; Happened { entry: row.modelData } }
-                    Component { id: decided; Decision { entry: row.modelData } }
+                    Component { id: said; Said { entry: row.entry } }
+                    Component { id: done; Done { entry: row.entry } }
+                    Component { id: happened; Happened { entry: row.entry } }
+                    Component { id: decided; Decision { entry: row.entry } }
                 }
 
                 // No key yet, or something else in the way: the newest thing
@@ -774,6 +793,7 @@ Rectangle {
                     function submit() {
                         if (!text.trim().length)
                             return
+                        list.following = true
                         voice.send(text)
                         text = ""
                     }

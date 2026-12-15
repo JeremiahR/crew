@@ -181,6 +181,9 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     m_saveStreamCache.setSingleShot(true);
     m_saveStreamCache.setInterval(1000);
     connect(&m_saveStreamCache, &QTimer::timeout, this, &Backend::saveStreamCache);
+    m_rebuildStream.setSingleShot(true);
+    m_rebuildStream.setInterval(0);
+    connect(&m_rebuildStream, &QTimer::timeout, this, &Backend::rebuildStream);
     loadStreamCache();
     for (Host *host : std::as_const(m_hosts))
         host->start();
