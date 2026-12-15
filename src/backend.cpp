@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QGuiApplication>
 #include <QDir>
 #include <QFile>
@@ -67,6 +68,15 @@ QString crewdProgram() {
 } // namespace
 
 Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObject *parent) : QObject(parent) {
+    // Many changes at once make one pass over what's waiting.
+    connect(this, &Backend::approvalsChanged, this, [this] {
+        if (std::exchange(m_decisionsPending, true))
+            return;
+        QTimer::singleShot(0, this, [this] {
+            m_decisionsPending = false;
+            syncDecisions();
+        });
+    });
     const QString directory = stateDirectory.isEmpty()
         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/crew"
         : stateDirectory;
@@ -75,8 +85,6 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     // its agents in.
     m_legacyFile = directory + "/sessions.json";
 
-    m_reviewTimeout.setSingleShot(true);
-    connect(&m_reviewTimeout, &QTimer::timeout, this, [this] { reviewInstruction(false); });
     m_saveLater.setSingleShot(true);
     m_saveLater.setInterval(200);
     connect(&m_saveLater, &QTimer::timeout, this, &Backend::save);
@@ -119,6 +127,7 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
             emit tabLayoutChanged();
             rebuild();
         }
+        primaryMayHaveChanged();
     });
     connect(m_sync, &SyncClient::directoryChanged, this, &Backend::reconcileDirectory);
     connect(m_sync, &SyncClient::stateChanged, this, &Backend::updateSyncFlags);
@@ -165,6 +174,14 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
                 addHostObject(new Host(key, sshCommand(key), ssh(key), this));
     }
     load();
+    if (m_deviceId.isEmpty()) {
+        m_deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+        m_saveLater.start();
+    }
+    m_saveStreamCache.setSingleShot(true);
+    m_saveStreamCache.setInterval(1000);
+    connect(&m_saveStreamCache, &QTimer::timeout, this, &Backend::saveStreamCache);
+    loadStreamCache();
     for (Host *host : std::as_const(m_hosts))
         host->start();
     // Another computer's agents as last seen, until it's reached and says
@@ -182,6 +199,8 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
 }
 
 Backend::~Backend() {
+    if (m_saveStreamCache.isActive())
+        saveStreamCache();
     if (m_tailscaleProcess) {
         m_tailscaleProcess->disconnect(this);
         if (m_tailscaleProcess->state() != QProcess::NotRunning) {
@@ -252,7 +271,24 @@ void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::stateChanged, this, &Backend::publishFleetDiff);
     connect(host, &Host::nameChanged, this, &Backend::publishFleetDiff);
     connect(host, &Host::sessionBlocked, this, &Backend::blocked);
+    connect(host, &Host::streamReceived, this,
+            [this, host](const QCborArray &entries, bool reset, const QStringList &seen) {
+                streamArrived(host, entries, reset, seen);
+            });
+    connect(host, &Host::stateChanged, this, [this, host] {
+        if (host->connected() && !m_connectedAt.contains(host))
+            m_connectedAt.insert(host, QDateTime::currentMSecsSinceEpoch());
+        else if (!host->connected())
+            m_connectedAt.remove(host);
+        if (host == primaryHost()) {
+            sendOutbox();
+            emit historyChanged();
+        }
+    });
+    connect(host, &Host::crewdIdChanged, this, &Backend::primaryMayHaveChanged);
+    connect(host, &Host::directoryIdChanged, this, &Backend::primaryMayHaveChanged);
     connect(host, &QObject::destroyed, this, [this, host] {
+        m_connectedAt.remove(host);
         m_fleetWatchers.remove(host);
         if (m_fleetWatchers.isEmpty())
             m_fleetTracked.clear();
@@ -265,20 +301,16 @@ void Backend::connectHostSignals(Host *host) {
             req.value(QStringLiteral("value")).toJsonValue());
         return QCborValue::fromJsonValue(res).toMap();
     });
-    connect(host, &Host::supervisorRequest, this, [this, host](const QCborMap &message) {
-        handleSupervisor(host, message);
-    });
     host->setHandlesMessages(true);
     connect(host, &Host::agentSendRequest, this, [this, host](const QCborMap &message) {
         handleAgentSend(host, message);
     });
     connect(host, &Host::stateChanged, this, [this, host] { sendMessagePolicy(host); });
-    connect(host, &Host::stateChanged, this, [this, host] {
-        if (!host->connected() && m_codexSupervisor && m_codexSupervisor->host() == host) {
-            m_codexSupervisor.clear();
-            reviewInstruction(false);
-        }
-    });
+    connect(host, &Host::messagesChanged, this, &Backend::approvalsChanged);
+    connect(host, &Host::sessionMetaUpdated, this, &Backend::notePhase);
+    connect(host, &Host::sessionMetaUpdated, this, &Backend::approvalsChanged);
+    connect(host, &Host::sessionsChanged, this, &Backend::approvalsChanged);
+    connect(host, &Host::stateChanged, this, &Backend::approvalsChanged);
     host->setFleetHandler([this] {
         return QCborMap{{QStringLiteral("scope"), QStringLiteral("fleet")},
                         {QStringLiteral("agents"), fleetAgentsCbor()}};
@@ -398,7 +430,8 @@ Host *Backend::hostByKey(const QString &key) const {
             return host;
     for (Host *host : m_hosts)
         if ((!host->directoryId().isEmpty() && host->directoryId() == key)
-            || (!host->address().isEmpty() && host->address() == key))
+            || (!host->address().isEmpty() && host->address() == key)
+            || (!host->crewdId().isEmpty() && host->crewdId() == key))
             return host;
     return nullptr;
 }
@@ -1160,6 +1193,8 @@ void Backend::load() {
             m_tabOrder << k;
     m_supervisorOpen = state.value("supervisorOpen").toBool(false);
     m_askBeforeAgentMessages = state.value("askBeforeAgentMessages").toBool(true);
+    m_supervisorWidth = qBound(260, state.value("supervisorWidth").toInt(340), 1000);
+    m_deviceId = state.value("deviceId").toString();
 }
 
 void Backend::save() {
@@ -1191,7 +1226,9 @@ void Backend::save() {
     }
     QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
                       {"hosts", remotes}, {"seen", seen}, {"supervisorOpen", m_supervisorOpen},
-                      {"askBeforeAgentMessages", m_askBeforeAgentMessages}};
+                      {"askBeforeAgentMessages", m_askBeforeAgentMessages},
+                      {"supervisorWidth", m_supervisorWidth},
+                      {"deviceId", m_deviceId}};
     if (!m_tabOrder.isEmpty())
         state.insert("tabOrder", QJsonArray::fromStringList(m_tabOrder));
     if (Session *shown = m_sessions.value(m_current); shown && shown->host())

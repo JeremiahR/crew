@@ -85,7 +85,6 @@ public:
     QString directoryId() const { return m_directoryId; }
     void setDirectoryId(const QString &id);
     void answer(const QString &id, const QString &requestId, const QString &choice, std::function<void(bool)> done);
-    bool supportsSupervisor() const { return m_supportsSupervisor; }
     bool supportsPeek() const { return m_supportsPeek; }
     bool supportsPasteImage() const { return m_supportsPasteImage; }
     // Its crewd keeps messages between agents (`crewd --send`).
@@ -95,6 +94,8 @@ public:
     const QCborArray &messages() const { return m_messages; }
     // This window finds the agent a `crewd --send` there is for.
     void setHandlesMessages(bool handles) { m_handlesMessages = handles; }
+    // Its crewd can keep the Supervisor's stream, as the primary computer.
+    bool supportsStream() const { return m_supportsStream; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
     // Saves a pasted screenshot on this computer (locally, via crewd pasteImage,
     // or via ssh fallback on older remote crewd) and pastes its path into the session.
@@ -129,9 +130,11 @@ public:
     bool fleetWatchActive() const { return m_fleetWatchActive; }
 
 signals:
-    void supervisorRequest(const QCborMap &message);
     void agentSendRequest(const QCborMap &message);
     void messagesChanged();
+    // Entries of the Supervisor's stream; `reset` when they're all of it.
+    // `seen`: keys of posts it already had.
+    void streamReceived(const QCborArray &entries, bool reset, const QStringList &seen);
     void nameChanged();
     void crewdIdChanged();
     void addressChanged();
@@ -166,9 +169,9 @@ private:
     QString m_status = QStringLiteral("connecting");
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
-    bool m_supportsSupervisor = false;
     bool m_supportsMessages = false;
     bool m_handlesMessages = false;
+    bool m_supportsStream = false;
     QCborArray m_messages;
     bool m_supportsPeek = false;
     bool m_supportsPasteImage = false;

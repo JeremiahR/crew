@@ -39,7 +39,7 @@ public:
 
     // crewd's own program, which Claude Code's hooks run as `crewd --hook`
     // to say what the agent is doing. Without it, they aren't set up.
-    void setHookProgram(const std::string &path);
+    void setHookProgram(const std::string &path) { m_hookProgram = path; }
 
     // What windows are told about an agent.
     Value meta(const Terminal *terminal) const;
@@ -105,6 +105,8 @@ private:
         bool handlesFleet = false;
         // A window that resolves `crewd --send` across every computer.
         bool handlesMessages = false;
+        // A window or phone showing the Supervisor's stream from here.
+        bool handlesStream = false;
         bool subscribedEvents = false;
         bool awaitingFleetSnapshot = false;
         bool gone = false;
@@ -144,10 +146,6 @@ private:
                   const std::string &name, bool skipPermissions);
     Terminal *byId(const std::string &id) const;
     void handle(Client *client, const Value &message);
-    void openSupervisor(Client *client, const Value &request);
-    void supervisorCall(Client *client, const Value &message);
-    void finishSupervisor(int64_t id, const Value &result);
-    void detachSupervisor(Client *client);
     void agentSend(Client *client, const Value &message);
     void finishSend(int64_t id, const Value &result);
     Terminal *findAgent(const std::string &spec, const Terminal *except, std::string *problem) const;
@@ -157,6 +155,13 @@ private:
     void deliverMessages();
     Value messageList() const;
     void broadcastMessages();
+    // The Supervisor's stream, kept here when this is the primary computer:
+    // what was said, what agents did, and decisions with how they ended.
+    void postToStream(Client *client, const Value &entries);
+    void clearStream();
+    void broadcastStream(const Value &entries, bool reset);
+    void loadStream();
+    void saveStream();
     void handleConfigRequest(Client *client, const Value &message);
     Value handleLocalConfig(const Value &message);
     void handleFleetList(Client *client, const Value &message);
@@ -201,10 +206,10 @@ private:
     std::string m_id;
     std::string m_socketPath;
     std::string m_hookProgram;
-    std::string m_supervisorId, m_supervisorKey;
-    Client *m_supervisorWindow = nullptr;
-    std::map<int64_t, PendingRelay> m_supervisorCalls;
     std::vector<AgentMessage> m_messages;
+    std::string m_streamFile;
+    std::vector<Value> m_stream;
+    Timer m_saveStream;
     std::map<int64_t, PendingRelay> m_pendingSends;
     // When each sender's recent messages were sent, for the loop guard.
     std::map<std::string, std::deque<int64_t>> m_recentSends;

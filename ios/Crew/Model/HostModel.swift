@@ -38,6 +38,8 @@ final class HostModel {
     @ObservationIgnored var onFleetRequest: (() -> JSON)?
     /// Called when crewd toggles fleet event streaming on or off.
     @ObservationIgnored var onFleetWatch: ((Bool) -> Void)?
+    /// The Supervisor's stream, from this computer's crewd.
+    @ObservationIgnored var onStream: (([JSON], Bool, [String]) -> Void)?
     /// Terminals a view has attached, and ones the voice supervisor is
     /// reading: each is detached only when neither wants it.
     @ObservationIgnored private var viewAttached: Set<String> = []
@@ -85,6 +87,11 @@ final class HostModel {
         connection.onFleetWatch = { [weak self] active in
             MainActor.assumeIsolated {
                 self?.onFleetWatch?(active)
+            }
+        }
+        connection.onStream = { [weak self] entries, reset, seen in
+            MainActor.assumeIsolated {
+                self?.onStream?(entries, reset, seen)
             }
         }
     }

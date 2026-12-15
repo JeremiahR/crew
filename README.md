@@ -29,7 +29,7 @@ The desktop app is native to **macOS and Linux**. You can run everything locally
 
 A small background service called `crewd` watches each terminal on the computer where it runs. It keeps recent activity in memory, even when no window is open. You can see which agents need you without sending their output to a model.
 
-When Crew recognizes a yes/no prompt or a numbered menu, you can answer through Supervisor or tap **Review** on iPhone. Crew checks the prompt again just before sending the key. If the choices changed or someone already answered from another device, the old reply won’t go through. You can always type directly into the terminal.
+When Crew recognizes a yes/no prompt or a numbered menu, it shows the question with its choices as buttons in the desktop Supervisor panel. You can also answer through Supervisor or tap **Review** on iPhone. Crew checks the prompt again just before sending the key. If the choices changed or someone already answered from another device, the old reply won’t go through. You can always type directly into the terminal.
 
 [How Crew recognizes prompts and handles stale replies](docs/observer.md)
 
@@ -44,6 +44,10 @@ When Crew recognizes a yes/no prompt or a numbered menu, you can answer through 
 > @website split the table into cards on mobile. Keep the desktop layout.
 
 > Start a new Claude Code agent in `~/work/api` on devbox and call it review.
+
+On desktop the Supervisor panel is one stream: what you and the Supervisor said, what it did, agents that finished, need you or failed, and decisions waiting for you. Decisions arrive as cards with buttons, and once decided, they become a line saying how they ended. Drag the panel's left edge to make it wider.
+
+**History on every device.** The stream is kept by one computer, the primary, so every window and phone shows the same one, and it outlives them. Choose it in **Settings → Supervisor**; an always-on computer is best. While it can't be reached, each window shows what it last saw and saves what's new until it's back.
 
 Supervisor can read live terminal screens, brief you on recent activity, start agents, give them instructions and answer recognized prompts. It can also bring an agent to the foreground or close it. It asks for confirmation before closing an agent or carrying out actions it recognizes as destructive. Check the terminal before approving a sensitive operation.
 
@@ -62,19 +66,7 @@ The desktop app reads `GEMINI_API_KEY` from its environment or `~/.config/crew/g
 
 Agents can ask each other to do things: `crewd --send website "The API returns cards now; update the layout"`. Crew teaches them the command, finds the agent on any connected computer, and types the message in once that agent is idle, saying who it's from so the agent can reply the same way.
 
-By default each message waits for your approval. To let them through without asking, choose **Send without asking** in **Settings → Agents**. A burst of messages from one agent, or a message for an agent running without permission prompts, still waits for you.
-
-### Codex Supervisor
-
-Choose **Open Codex…** in the desktop Supervisor panel for this computer. To use another connected computer, open the command palette with **Ctrl+Shift+K** or **⌘K** and choose **Open Codex Supervisor on …**. Pick a computer you trust that already has a signed-in Codex CLI and the updated `crewd`. Your Codex account covers inference. No Gemini key, separate server or additional machine is required.
-
-Try asking *“What changed since we last spoke? Check the failing build and draft a handoff to the website agent.”*
-
-- Crew opens one persistent Codex terminal per chosen computer. Reopen it from the palette to reconnect your desktop and its connected computers to the same conversation.
-- Codex can read recent activity and terminal text, which may include sensitive information. Your normal Codex provider and settings apply. Crew runs no background model loop.
-- Crew shows you the target and proposed instruction or answer before sending it. Actions require an updated target daemon and an agent with permissions enabled. Review expires after 40 seconds. Check the terminal to verify the outcome.
-- With the desktop disconnected, the tools can only read the host computer’s agents. The Codex conversation is separate from Gemini voice and chat.
-
+By default each message waits for you in the Supervisor panel: **Send** or **Decline** it there. To let them through without asking, choose **Send without asking** in **Settings → Agents**. A burst of messages from one agent, or a message for an agent running without permission prompts, still waits for you.
 
 ## Install
 

@@ -37,9 +37,8 @@ target_compile_options(vterm PRIVATE -w)
 set(crewd_sources
   crewd/config.cpp crewd/config.h
   crewd/daemon.cpp crewd/daemon.h
-  crewd/supervisor.cpp crewd/supervisor.h
   crewd/loop.cpp crewd/loop.h
-  crewd/messages.cpp
+  crewd/messages.cpp crewd/stream.cpp
   crewd/observer.cpp crewd/observer.h
   crewd/protocol.h
   crewd/rows.cpp crewd/rows.h

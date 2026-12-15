@@ -269,6 +269,7 @@ void Host::attachDevice(QIODevice *device) {
         hello.insert(QStringLiteral("fleet"), true);
     if (m_handlesMessages)
         hello.insert(QStringLiteral("messages"), true);
+    hello.insert(QStringLiteral("stream"), true);
     m_channel->send(hello);
 }
 
@@ -504,8 +505,8 @@ void Host::received(const QCborMap &message) {
     if (type == "welcome") {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
-        m_supportsSupervisor = message.value("codexSupervisor").toBool();
         m_supportsMessages = message.value("messages").toBool();
+        m_supportsStream = message.value("stream").toBool();
         m_supportsPeek = message.value("peek").toBool();
         m_supportsPasteImage = message.value("pasteImage").toBool();
         const QString crewdId = message.value("id").toString();
@@ -560,10 +561,13 @@ void Host::received(const QCborMap &message) {
         res.insert(QStringLiteral("t"), QStringLiteral("config_res"));
         res.insert(QStringLiteral("r"), message.value("r"));
         send(res);
-    } else if (type == "supervisor_req") {
-        emit supervisorRequest(message);
     } else if (type == "agent_send_req") {
         emit agentSendRequest(message);
+    } else if (type == "stream") {
+        QStringList seen;
+        for (const QCborValue &key : message.value("seen").toArray())
+            seen << key.toString();
+        emit streamReceived(message.value("list").toArray(), message.value("reset").toBool(), seen);
     } else if (type == "messages") {
         m_messages = message.value("list").toArray();
         emit messagesChanged();

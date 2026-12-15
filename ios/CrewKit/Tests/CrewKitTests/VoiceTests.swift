@@ -508,6 +508,39 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertTrue(sockets.isEmpty)
     }
 
+    func testTheConversationGoesToTheStreamAndComesBack() throws {
+        // Finished lines go to the Supervisor's stream; the stream's lines,
+        // from any device, become the conversation, with what's still being
+        // said here at the end.
+        var finished: [VoiceLine] = []
+        session.onLine = { finished.append($0) }
+        session.start(configuration)
+        socket.server(#"{"setupComplete": {}}"#)
+        session.sendText("status?")
+        XCTAssertEqual(finished.map(\.kind), ["you"])
+        XCTAssertEqual(finished.last?.text, "status?")
+        socket.server(#"{"serverContent": {"outputTranscription": {"text": "All quiet."}}}"#)
+        XCTAssertEqual(finished.count, 1)
+        socket.server(#"{"serverContent": {"turnComplete": true}}"#)
+        XCTAssertEqual(finished.map(\.kind), ["you", "crew"])
+        XCTAssertEqual(finished.last?.text, "All quiet.")
+
+        socket.server(#"{"serverContent": {"outputTranscription": {"text": "One more"}}}"#)
+        session.adoptTranscript([
+            ["key": "a", "kind": "you", "text": "from the laptop", "at": 1],
+            ["key": "b", "kind": "crew", "text": "Hello, laptop.", "at": 2],
+            ["key": "e", "kind": "event", "event": "finished", "at": 3],
+        ])
+        XCTAssertEqual(session.transcript.map(\.text), ["from the laptop", "Hello, laptop.", "One more"])
+        XCTAssertEqual(session.transcript.map(\.key), ["a", "b", nil])
+        let ids = session.transcript.prefix(2).map(\.id)
+        session.adoptTranscript([
+            ["key": "a", "kind": "you", "text": "from the laptop", "at": 1],
+            ["key": "b", "kind": "crew", "text": "Hello, laptop.", "at": 2],
+        ])
+        XCTAssertEqual(session.transcript.prefix(2).map(\.id), ids)
+    }
+
     func testTheWholeLoop() throws {
         session.start(configuration)
         XCTAssertEqual(session.state, .connecting)

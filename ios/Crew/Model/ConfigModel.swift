@@ -54,6 +54,20 @@ final class ConfigModel {
         }
     }
 
+    /// The computer that keeps the Supervisor's history: its id in the
+    /// synced list, or empty for the first one.
+    var supervisorPrimary: String {
+        get { iosConfig["supervisor"]["primary"].string ?? "" }
+        set {
+            guard newValue != supervisorPrimary else { return }
+            _ = handleRequest(action: "set", target: "ios", key: "supervisor.primary", value: .string(newValue))
+            // The computers' windows keep theirs on the same one.
+            if !newValue.isEmpty {
+                _ = handleRequest(action: "set", target: "desktop", key: "supervisor.primary", value: .string(newValue))
+            }
+        }
+    }
+
     var voiceLanguage: String {
         get {
             let code = iosConfig["voice"]["language"].string ?? ""

@@ -1,7 +1,6 @@
 #include "daemon.h"
 
 #include "config.h"
-#include "supervisor.h"
 #include "protocol.h"
 #include "system.h"
 
@@ -200,13 +199,16 @@ Value buildEventFrame(const std::string &eventType, const std::string &scope, co
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
                std::map<std::string, Strings> programs)
     : m_stateDirectory(stateDirectory), m_stateFile(stateDirectory + "/sessions.json"),
-      m_idFile(stateDirectory + "/id"), m_socketPath(socketPath),
+      m_idFile(stateDirectory + "/id"), m_streamFile(stateDirectory + "/supervisor-stream.json"), m_socketPath(socketPath),
       m_programs(std::move(programs)) {
     // Saving waits for a quiet moment, so dragging through a rename or a
     // reorder writes the file once.
     m_saveLater.setSingleShot(true);
     m_saveLater.setInterval(200);
     m_saveLater.setCallback([this] { save(); });
+    m_saveStream.setSingleShot(true);
+    m_saveStream.setInterval(1000);
+    m_saveStream.setCallback([this] { saveStream(); });
 
     // What changed is sent at most once a frame.
     m_frame.setSingleShot(true);
@@ -229,14 +231,16 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     // Messages between agents wait for their agent to be idle.
     m_deliver.setInterval(1000);
     m_deliver.setCallback([this] { deliverMessages(); });
-    m_supervisorKey = newUuid();
     loadId();
     load();
+    loadStream();
 }
 
 Daemon::~Daemon() {
     if (m_saveLater.active())
         save();
+    if (m_saveStream.active())
+        saveStream();
     for (const auto &client : m_clients) {
         if (!client->gone) {
             Loop::instance().unwatch(client->watch);
@@ -400,7 +404,6 @@ void Daemon::drop(Client *client) {
     if (client->gone)
         return;
     client->gone = true;
-    detachSupervisor(client);
     Loop::instance().unwatch(client->watch);
     ::close(client->fd);
     client->fd = -1;
@@ -529,10 +532,6 @@ void Daemon::handle(Client *client, const Value &message) {
         handleConfigRequest(client, message);
         return;
     }
-    if (type == "supervisor_call") {
-        supervisorCall(client, message);
-        return;
-    }
     if (type == "fleet_list") {
         handleFleetList(client, message);
         return;
@@ -577,22 +576,25 @@ void Daemon::handle(Client *client, const Value &message) {
         client->handlesConfig = message["config"].toBool();
         client->handlesFleet = message["fleet"].toBool();
         client->handlesMessages = message["messages"].toBool();
+        client->handlesStream = message["stream"].toBool();
         send(client, Value::map({{"t", "welcome"},
                                  {"v", protocolVersion},
                                  {"version", version},
                                  {"id", m_id},
                                  {"peek", true},
-                                 {"codexSupervisor", true},
                                  {"pasteImage", true},
                                  {"observer", true},
                                  {"config", true},
                                  {"events", true},
                                  {"messages", true},
+                                 {"stream", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
         send(client, list());
         send(client, Value::map({{"t", "messages"}, {"list", messageList()}, {"ask", m_askBeforeMessages}}));
+        if (client->handlesStream)
+            send(client, Value::map({{"t", "stream"}, {"list", Value::array(m_stream)}, {"reset", true}}));
         if (client->handlesFleet && hasEventSubscribers() && !m_fleetProvider)
             syncFleetWatch();
         return;
@@ -648,6 +650,18 @@ void Daemon::handle(Client *client, const Value &message) {
         send(client, result);
         return;
     }
+    if (type == "stream_post") {
+        postToStream(client, message["entries"]);
+        return;
+    }
+    if (type == "stream_get") {
+        send(client, Value::map({{"t", "stream"}, {"list", Value::array(m_stream)}, {"reset", true}}));
+        return;
+    }
+    if (type == "stream_clear") {
+        clearStream();
+        return;
+    }
     if (type == "approve_message") {
         approveMessage(message["id"].toString(), message["ok"].toBool());
         return;
@@ -675,14 +689,7 @@ void Daemon::handle(Client *client, const Value &message) {
     Terminal *terminal = byId(message["id"].toString());
     const auto number = [&](const char *key) { return int(message[key].toInt()); };
 
-    if (type == "supervisor_open") {
-        openSupervisor(client, request);
-    } else if (type == "supervisor_detach") {
-        detachSupervisor(client);
-    } else if (type == "supervisor_result") {
-        if (client == m_supervisorWindow)
-            finishSupervisor(request.toInt(), message["result"]);
-    } else if (type == "create") {
+    if (type == "create") {
         Value problem;
         Terminal *made = create(message["agent"].toString(), message["dir"].toString(), message["name"].toString(),
                                 message["skip"].toBool(), &problem);
@@ -695,17 +702,11 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"r", request},
                                  {"list", Value::strings(completions(message["partial"].toString()))}}));
     } else if (type == "answer") {
-        const bool reviewed = message.contains("revision");
-        const bool ok = terminal && (!reviewed || (!terminal->skipPermissions() && terminal->kind() != "auth" &&
-            message["revision"].toInt(-1) == terminal->inputRevision())) && terminal->answer(message["request"].toString(), message["choice"].toString());
+        const bool ok = terminal && terminal->answer(message["request"].toString(), message["choice"].toString());
         send(client, Value::map({{"t", "reply"}, {"r", request}, {"ok", ok}}));
     } else if (type == "history") {
         send(client, Value::map({{"t", "reply"}, {"r", request},
                                  {"events", terminal ? terminal->observer().history() : Value::array()}}));
-    } else if (type == "delegate") {
-        const bool sent = terminal && terminal->id() != m_supervisorId &&
-            terminal->delegate(message["revision"].toInt(-1), message["text"].toString());
-        send(client, Value::map({{"t", "reply"}, {"r", request}, {"ok", sent}}));
     } else if (type == "peek") {
         Strings out;
         if (terminal && terminal->started()) {
@@ -724,8 +725,6 @@ void Daemon::handle(Client *client, const Value &message) {
             }
         }
         Value result = Value::map({{"t", "reply"}, {"r", request}, {"lines", Value::strings(out)}});
-        if (terminal)
-            result.insert("revision", terminal->inputRevision());
         if (terminal && message["history"].toBool())
             result.insert("history", terminal->observer().history());
         send(client, result);
@@ -1371,8 +1370,6 @@ Terminal *Daemon::add(const std::string &id, const std::string &agent, const std
     // What `crewd --hook` and `crewd --config` need to reach this crewd and its config.
     Strings environment = {"CREW_SESSION=" + id, "CREW_SOCKET=" + m_socketPath,
                            "CREW_CONFIG_DIR=" + m_stateDirectory};
-    if (id == m_supervisorId)
-        environment.push_back("CREW_SUPERVISOR_KEY=" + m_supervisorKey);
     if (!m_hookProgram.empty()) {
         environment.push_back("CREW_HOOK=" + m_hookProgram);
         environment.push_back("CREW_CONFIG=" + m_hookProgram + " --config");
@@ -1451,10 +1448,7 @@ Strings Daemon::commandFor(const Terminal *terminal) const {
         : terminal->agent() == "codex"                     ? " --dangerously-bypass-approvals-and-sandbox"
                                                            : " --dangerously-skip-permissions";
     std::string script;
-    if (terminal->id() == m_supervisorId) {
-        const auto &id = terminal->conversation();
-        script = supervisorCommand(m_hookProgram, !id.empty() && codexConversationExists(id) ? id : "");
-    } else if (terminal->agent() == "claude") {
+    if (terminal->agent() == "claude") {
         // Its hooks tell crewd what it's doing, as a fallback for when it
         // doesn't report that itself; they add to the user's own hooks.
         const std::string settings = m_hookProgram.empty() ? "" : " --settings " + shellQuote(claudeHookSettings());
@@ -1520,12 +1514,6 @@ void Daemon::close(Terminal *terminal) {
     auto it = std::find(m_terminals.begin(), m_terminals.end(), terminal);
     if (it == m_terminals.end())
         return;
-    if (terminal->id() == m_supervisorId) {
-        if (m_supervisorWindow)
-            detachSupervisor(m_supervisorWindow);
-        m_supervisorId.clear();
-        m_supervisorKey = newUuid();
-    }
     m_terminals.erase(it);
     terminal->stop();
     m_restartPending.erase(terminal);
@@ -1658,8 +1646,9 @@ void Daemon::load() {
         if (!knownAgent(agent) || directory.empty())
             continue;
         const std::string &id = entry["id"].toString();
-        if (agent == "codex" && entry["supervisor"].toBool() && isValidUuid(id) && m_supervisorId.empty())
-            m_supervisorId = id;
+        // The Codex Supervisor of an earlier crewd, which Crew no longer has.
+        if (entry["supervisor"].toBool())
+            continue;
         Terminal *terminal = add(id.empty() ? newUuid() : id, agent, directory, entry["name"].toString(),
                                  entry["skipPermissions"].toBool());
         terminal->restoreHistory(entry["history"]);
@@ -1699,7 +1688,6 @@ void Daemon::save() {
                                        {"directory", terminal->directory()},
                                        {"name", terminal->name()},
                                        {"skipPermissions", terminal->skipPermissions()},
-                                       {"supervisor", terminal->id() == m_supervisorId},
                                        {"history", terminal->observer().history()},
                                        {"conversation", terminal->conversation()}}));
     }
