@@ -78,6 +78,8 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | `peek` | `true` when this crewd supports the `peek` request. Optional. |
 | `config` | `true` when this crewd supports relaying `crewd --config` requests. Optional. |
 | `events` | `true` when this crewd supports fleet snapshots (`crewd --agents`) and event subscriptions (`crewd --events`). Optional. |
+| `actions` | `true` when this crewd supports fleet action relays (`fleet_action_req`) and `crewd --mcp`. Optional. |
+| `supervisor` | `true` when this crewd can run the headless Supervisor CLI agent on the primary computer. Optional. |
 | `host` | The computer's hostname, to show. |
 | `home` | The user's home folder there, to show paths as `~/…`. |
 | `pid` | crewd's process id. Informational. |
@@ -335,6 +337,29 @@ pending action, posts a decision card (`key: "a/<crewdId>/<id>"`,
 any desktop window or iPhone sends `approve_action`; on approval `crewd`
 re-issues the action with `confirmed: true` and updates the decision card in
 the stream. `approve_action` and `approve_message` are never exposed via MCP.
+
+### Headless Supervisor (`supervisor_config`, `supervisor_status`)
+
+When `welcome.supervisor` is `true`, the primary computer's `crewd` runs the
+Supervisor as a headless CLI agent (`claude`, `codex`, or `agy`) using the
+user's installed CLI and sign-in, restricted to Crew's fleet tools via
+`crewd --mcp` (no arbitrary host shell or filesystem tools).
+
+```
+client → crewd: {t: "supervisor_config", primary: true, agent: "claude", model: ""}
+crewd → client: {t: "supervisor_status", active: true, state: "idle", agent: "claude", model: "", error?: "..."}
+```
+
+- Only the computer configured with `primary: true` starts the CLI when a
+  user turn (`kind: "you"`) arrives on `supervisor-stream.json`.
+- Tool calls and replies are written back to `supervisor-stream.json` as
+  `t/<turnKey>/<n>` (`kind: "action"`) and `r/<turnKey>` (`kind: "crew"`,
+  `replyTo: "<turnKey>"`, `status: "streaming"|"done"|"error"`, with monotonic
+  `rank` so streaming deltas update in place on every connected device).
+- Conversation state (session/thread ID, active CLI and model) is stored in
+  `supervisor-agent.json` beside `supervisor-stream.json` and cleared on
+  `stream_clear`.
+- `state` is `"off"` (not primary), `"idle"`, `"thinking"`, or `"error"`.
 
 ### Commands
 

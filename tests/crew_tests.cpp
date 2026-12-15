@@ -5983,6 +5983,143 @@ JSON
         QCOMPARE(toolResp.value("response").toObject().value("reply").toString(), QString("All agents are green."));
         liveVoice.stop();
     }
+
+    void endToEndVoiceThroughHeadlessSupervisorApprovesRemoteDestructiveAction() {
+        // Full-stack E2E: Voice ask_supervisor -> primary stream -> headless `agy` CLI ->
+        // real `crewd --mcp` close_agent on remote host -> decision card on stream ->
+        // reply back through Gemini Live -> human approves -> remote agent closes.
+        QTemporaryDir remoteDir;
+        const QString remoteSock = remoteDir.path() + "/remote.sock";
+        const QString remoteState = remoteDir.path() + "/remote";
+        const QString sshScript = remoteDir.path() + "/ssh";
+        write(sshScript,
+              "#!/bin/sh\n"
+              "export CREW_SCOPE=0\n"
+              "export CREW_PROGRAM_CLAUDE='printf \"worker-ready\\n\"; sleep 60'\n"
+              "exec '" CREWD_PROGRAM "' --stdio --socket '" + remoteSock.toUtf8() + "' --state '"
+                  + remoteState.toUtf8() + "'\n");
+        QFile::setPermissions(sshScript, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QByteArray oldSsh = qgetenv("CREW_SSH");
+        qputenv("CREW_SSH", sshScript.toUtf8());
+        const auto restoreEnv = qScopeGuard([&] {
+            if (oldSsh.isEmpty())
+                qunsetenv("CREW_SSH");
+            else
+                qputenv("CREW_SSH", oldSsh);
+            QProcess::execute(CREWD_PROGRAM, {"--stop", "--socket", remoteSock});
+        });
+
+        const QString fakeAgy = remoteDir.path() + "/fake-agy.sh";
+        write(fakeAgy,
+              "#!/bin/sh\n"
+              "while IFS= read -r line; do\n"
+              "  mcp_out=$(printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"close_agent\",\"arguments\":{\"agent\":\"worker\",\"computer\":\"remotebox\"}}}\\n' | '" CREWD_PROGRAM "' --mcp --socket \"$CREW_SOCKET\")\n"
+              "  printf '{\"type\":\"system\",\"session_id\":\"agy-conv-7\"}\\n'\n"
+              "  printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"mcp__crew__close_agent\",\"input\":{\"agent\":\"worker\"}}]}}\\n'\n"
+              "  if printf '%s' \"$mcp_out\" | grep -q 'approval'; then\n"
+              "    printf '{\"type\":\"result\",\"session_id\":\"agy-conv-7\",\"result\":\"Closing worker needs your confirmation in the stream.\"}\\n'\n"
+              "  else\n"
+              "    printf '{\"type\":\"result\",\"session_id\":\"agy-conv-7\",\"result\":\"Unexpected MCP response.\"}\\n'\n"
+              "  fi\n"
+              "done\n");
+        QFile::setPermissions(fakeAgy, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        rig.daemon->daemon().setHookProgram(CREWD_PROGRAM);
+        rig.daemon->daemon().supervisor()->setProgramOverride("agy", {fakeAgy.toStdString()});
+        rig.daemon->daemon().supervisor()->setProgramOverride("codex", {}); // Simulates uninstalled CLI
+
+        QCOMPARE(rig.backend->addHost("remotebox"), QString());
+        Host *remote = qobject_cast<Host *>(rig.backend->host("remotebox"));
+        QVERIFY(remote);
+        QTRY_VERIFY_WITH_TIMEOUT(remote->connected(), 5000);
+
+        QTemporaryDir work;
+        QCOMPARE(create(*rig.backend, "remotebox", "claude", work.path(), "worker"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(remote->sessions().size(), 1, 5000);
+        Session *worker = remote->sessions().first();
+        const QString workerId = worker->id();
+        worker->attach(24, 80);
+        QTRY_VERIFY_WITH_TIMEOUT(worker->running(), 5000);
+
+        // Select Antigravity CLI via synced settings so primary crewd uses fake-agy.
+        rig.backend->setSupervisorAgent("agy");
+        QTRY_COMPARE_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().agent, std::string("agy"), 5000);
+
+        // Start thin Gemini Live bridge and issue an ask_supervisor voice tool call.
+        QWebSocketServer server("e2e-gemini", QWebSocketServer::NonSecureMode);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QPointer<QWebSocket> peer;
+        QList<QJsonObject> received;
+        connect(&server, &QWebSocketServer::newConnection, this, [&] {
+            peer = server.nextPendingConnection();
+            connect(peer, &QWebSocket::textMessageReceived, this, [&](const QString &msg) {
+                const QJsonObject obj = QJsonDocument::fromJson(msg.toUtf8()).object();
+                received << obj;
+                if (obj.contains("setup")) {
+                    peer->sendTextMessage(R"({"setupComplete":{}})");
+                    peer->sendTextMessage(R"({"toolCall":{"functionCalls":[{"id":"e2e-1","name":"ask_supervisor","args":{"message":"close worker on remotebox"}}]}})");
+                }
+            });
+        });
+
+        BackendAgents agents(rig.backend.get());
+        Voice::Options opts;
+        opts.audio = false;
+        opts.key = "test-key";
+        opts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
+        Voice voice(&agents, opts);
+        rig.backend->attachVoice(&voice);
+        voice.start();
+
+        // Voice gets the Supervisor's reply mentioning confirmation.
+        QTRY_VERIFY_WITH_TIMEOUT(received.size() >= 2, 10000);
+        const QJsonObject toolResp = received[1].value("toolResponse").toObject()
+            .value("functionResponses").toArray().first().toObject();
+        QCOMPARE(toolResp.value("response").toObject().value("reply").toString(),
+                 QString("Closing worker needs your confirmation in the stream."));
+        voice.stop();
+
+        // Decision card is open in the stream and remote worker is STILL running.
+        auto findActionCard = [&]() -> QVariantMap {
+            const QVariantList list = rig.backend->feed();
+            for (const QVariant &v : list) {
+                const QVariantMap m = v.toMap();
+                if (m.value("kind").toString() == "decision"
+                    && m.value("item").toMap().value("kind").toString() == "action")
+                    return m;
+            }
+            return {};
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(findActionCard().value("state").toString(), QString("open"), 5000);
+        const QVariantMap card = findActionCard();
+        const QString actionId = card.value("item").toMap().value("id").toString();
+        const QString hostId = card.value("item").toMap().value("host").toString();
+        QVERIFY(!actionId.isEmpty());
+        QVERIFY(remote->session(workerId) != nullptr);
+
+        // Approving the decision card closes the remote worker and marks the card approved.
+        rig.backend->approveAction(hostId, actionId, true);
+        QTRY_COMPARE_WITH_TIMEOUT(findActionCard().value("state").toString(), QString("approved"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(remote->session(workerId) == nullptr, 5000);
+
+        // Missing/uninstalled CLI posts a clean error entry on the stream without crashing.
+        rig.backend->setSupervisorAgent("codex");
+        QTRY_COMPARE_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().agent, std::string("codex"), 5000);
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/missing"}, {"kind", "you"}, {"text", "hello"}}}}});
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QVariantList list = rig.backend->feed();
+            return std::any_of(list.begin(), list.end(), [](const QVariant &v) {
+                const QVariantMap m = v.toMap();
+                return m.value("key").toString() == "r/u/missing"
+                    && m.value("status").toString() == "error"
+                    && m.value("text").toString().contains("isn't installed");
+            });
+        })(), 5000);
+    }
 };
 
 QTEST_MAIN(CrewTests)

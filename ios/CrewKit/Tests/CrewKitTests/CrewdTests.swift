@@ -442,5 +442,41 @@ final class CrewdTests: XCTestCase {
         }
         XCTAssertEqual(on { confirmedActions }, ["close:api-1"])
     }
+
+    func testSupervisorConfigAndStatusRoundTrip() throws {
+        // Config validation for supervisor.agent & supervisor.model.
+        let base = CrewConfig.defaults(for: "ios")
+        XCTAssertEqual(CrewConfig.getKey(base, key: "supervisor.agent")?.string, "claude")
+        XCTAssertEqual(CrewConfig.getKey(base, key: "supervisor.model")?.string, "")
+        switch CrewConfig.setKey(target: "ios", doc: base, key: "supervisor.agent", value: .string("codex")) {
+        case .success(let updated):
+            XCTAssertEqual(CrewConfig.getKey(updated, key: "supervisor.agent")?.string, "codex")
+        case .failure(let err):
+            XCTFail("Expected codex to validate: \(err.message)")
+        }
+        switch CrewConfig.setKey(target: "ios", doc: base, key: "supervisor.agent", value: .string("invalid")) {
+        case .success:
+            XCTFail("Expected invalid supervisor.agent to fail validation")
+        case .failure:
+            break
+        }
+
+        // Live crewd welcome.supervisor + supervisor_config -> supervisor_status round-trip.
+        var lastStatus: JSON?
+        on {
+            connection.onSupervisorStatus = { status in lastStatus = status }
+            connection.connect()
+        }
+        wait("the welcome") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsSupervisor }, true)
+
+        on { connection.configureSupervisor(primary: true, agent: "codex", model: "gpt-5") }
+        wait("supervisor status updated") {
+            lastStatus?["active"].bool == true
+                && lastStatus?["agent"].string == "codex"
+                && lastStatus?["model"].string == "gpt-5"
+                && lastStatus?["state"].string == "idle"
+        }
+    }
 }
 #endif
