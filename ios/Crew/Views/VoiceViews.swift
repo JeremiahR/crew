@@ -53,7 +53,7 @@ struct VoiceButton: View {
                    systemImage: voice.voiceOn ? "waveform.slash" : "waveform") {
                 voice.toggle()
             }
-            Button("Voice settings", systemImage: "gearshape") { voice.openSettings() }
+            Button("Supervisor settings", systemImage: "gearshape") { voice.openSettings() }
         }
     }
 }
@@ -123,20 +123,61 @@ struct TranscriptView: View {
     @Environment(VoiceModel.self) private var voice
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
+    @State private var confirmingClear = false
     @FocusState private var inputFocused: Bool
+
+    /// What was said, and what agents did and asked, oldest first.
+    private var rows: [StreamRow] {
+        let said = voice.transcript.map { StreamRow.line($0) }
+        let happened = voice.stream.entries.compactMap { entry -> StreamRow? in
+            switch entry["kind"].string {
+            case "event": return .event(entry)
+            case "decision": return .decision(entry)
+            default: return nil
+            }
+        }
+        return (said + happened).enumerated()
+            .sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }
+            .map(\.element)
+    }
+
+    private var waiting: Int {
+        voice.stream.entries.filter { $0["kind"] == "decision" && $0["state"] == "open" }.count
+    }
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { reader in
                 List {
-                    if voice.transcript.isEmpty {
-                        Text("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to mention an agent, or tap the waveform to talk.")
+                    if voice.stream.place != .connected {
+                        Text(voice.stream.place == .old
+                             ? "History is kept on \(voice.stream.computerName), whose crewd is too old to keep it. Update it to see the same history everywhere."
+                             : "History is kept on \(voice.stream.computerName), which isn't connected. What's new is saved here until it's back.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .listRowSeparator(.hidden)
                     }
-                    ForEach(voice.transcript) { line in
-                        TranscriptRow(line: line).id(line.id)
+                    if waiting > 0 {
+                        Label(waiting == 1 ? "1 waiting for you" : "\(waiting) waiting for you", systemImage: "exclamationmark.circle.fill")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.orange)
                             .listRowSeparator(.hidden)
+                    }
+                    if rows.isEmpty {
+                        Text("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to mention an agent, or tap the waveform to talk. Agents finishing, needing you or failing show up here too.")
+                            .foregroundStyle(.secondary)
+                            .listRowSeparator(.hidden)
+                    }
+                    ForEach(rows) { row in
+                        Group {
+                            switch row {
+                            case .line(let line): TranscriptRow(line: line)
+                            case .event(let entry): EventRow(entry: entry)
+                            case .decision(let entry): DecisionRow(entry: entry)
+                            }
+                        }
+                        .id(row.id)
+                        .listRowSeparator(.hidden)
                     }
                     if showThinking {
                         HStack(spacing: 8) {
@@ -156,7 +197,7 @@ struct TranscriptView: View {
                     scrollToBottom(reader, animated: false)
                 }
                 .onDisappear { voice.panelClosed() }
-                .onChange(of: voice.transcript.last?.id) { _, _ in scrollToBottom(reader, animated: true) }
+                .onChange(of: rows.last?.id) { _, _ in scrollToBottom(reader, animated: true) }
                 .onChange(of: voice.transcript.last?.text) { _, _ in scrollToBottom(reader, animated: false) }
                 .onChange(of: showThinking) { _, _ in scrollToBottom(reader, animated: true) }
             }
@@ -182,18 +223,22 @@ struct TranscriptView: View {
                         if voice.isOn {
                             Button("End conversation", systemImage: "stop.circle") { voice.stop() }
                         }
-                        Button("Clear", systemImage: "trash", role: .destructive) { voice.clearTranscript() }
+                        Button("Clear history", systemImage: "trash", role: .destructive) { confirmingClear = true }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     NavigationLink { VoiceSettingsView() } label: { Image(systemName: "gearshape") }
-                        .accessibilityLabel("Voice settings")
+                        .accessibilityLabel("Supervisor settings")
                 }
             }
         }
         .presentationDetents([.large, .medium])
+        .confirmationDialog("Clear the Supervisor's history on every device?", isPresented: $confirmingClear,
+                            titleVisibility: .visible) {
+            Button("Clear history", role: .destructive) { voice.clearTranscript() }
+        }
     }
 
     private var showThinking: Bool {
@@ -205,7 +250,7 @@ struct TranscriptView: View {
     }
 
     private func scrollToBottom(_ reader: ScrollViewProxy, animated: Bool) {
-        let target: AnyHashable? = showThinking ? AnyHashable("supervisor-thinking") : voice.transcript.last.map { AnyHashable($0.id) }
+        let target: AnyHashable? = showThinking ? AnyHashable("supervisor-thinking") : rows.last.map { AnyHashable($0.id) }
         guard let target else { return }
         if animated {
             withAnimation { reader.scrollTo(target, anchor: .bottom) }
@@ -353,6 +398,142 @@ private struct TranscriptRow: View {
     }
 }
 
+/// One thing in the Supervisor's stream.
+enum StreamRow: Identifiable {
+    case line(VoiceLine)
+    case event(JSON)
+    case decision(JSON)
+
+    var id: String {
+        switch self {
+        case .line(let line): return line.key ?? "line-\(line.id)"
+        case .event(let entry), .decision(let entry): return entry["key"].string ?? ""
+        }
+    }
+
+    var at: Double {
+        switch self {
+        case .line(let line): return line.at
+        case .event(let entry), .decision(let entry): return entry["at"].number ?? 0
+        }
+    }
+}
+
+private func clock(_ ms: Double?) -> String {
+    guard let ms, ms > 0 else { return "" }
+    return Date(timeIntervalSince1970: ms / 1000).formatted(date: .omitted, time: .shortened)
+}
+
+private func route(_ item: JSON) -> String {
+    "\(item["from"].string ?? "") → \(item["to"].string ?? "")"
+}
+
+/// An agent finished, needs you, or failed.
+private struct EventRow: View {
+    @Environment(VoiceModel.self) private var voice
+    let entry: JSON
+
+    var body: some View {
+        let event = entry["event"].string ?? ""
+        let agent = entry["agent"].string ?? ""
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle()
+                .fill(event == "failed" ? Color.red : event == "needsYou" ? Color.orange : Color.green)
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(event == "failed" ? "\(agent) stopped with a problem"
+                         : event == "needsYou" ? "\(agent) needs you" : "\(agent) finished")
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Text(clock(entry["at"].number)).font(.caption).foregroundStyle(.secondary)
+                }
+                if let detail = entry["detail"].string, !detail.isEmpty {
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                }
+                if event != "finished", voice.stream.canAnswer(entry) {
+                    Button("Show") { voice.stream.show(entry); voice.showingTranscript = false }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+}
+
+/// A decision: a card with buttons while it's open, then a line saying how
+/// it ended.
+private struct DecisionRow: View {
+    @Environment(VoiceModel.self) private var voice
+    let entry: JSON
+
+    var body: some View {
+        let item = entry["item"]
+        let state = entry["state"].string ?? ""
+        let message = item["kind"] == "message"
+        if state == "open" || state == "queued" {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(message ? route(item) : "\(item["agent"].string ?? "") asks")
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Text(clock(entry["at"].number)).font(.caption).foregroundStyle(.secondary)
+                }
+                Text((message ? item["text"].string : item["question"].string) ?? "")
+                    .lineLimit(10)
+                if state == "queued" {
+                    Text("Approved. Waiting until \(item["to"].string ?? "it") is idle.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if voice.stream.canAnswer(item) {
+                    HStack {
+                        if message {
+                            if state == "open" {
+                                Button("Send") { voice.stream.approve(entry, ok: true) }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            Button(state == "open" ? "Decline" : "Cancel") { voice.stream.approve(entry, ok: false) }
+                                .buttonStyle(.bordered)
+                        } else {
+                            ForEach(Array(item["choices"].array.enumerated()), id: \.offset) { _, choice in
+                                Button(choice["label"].string ?? "") { voice.stream.answer(entry, choice: choice) }
+                                    .buttonStyle(.bordered)
+                            }
+                            Button("Show") { voice.stream.show(item); voice.showingTranscript = false }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .font(.callout)
+                } else {
+                    Text("Answer it from a computer, or connect to \(item["computer"].string ?? "its computer").")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(state == "open" ? Color.orange.opacity(0.7) : Color.secondary.opacity(0.2)))
+        } else {
+            let what = message ? route(item) : ""
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: state == "declined" || state == "cancelled" ? "xmark" : "checkmark")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(state == "declined" ? "Declined \(what)"
+                     : state == "cancelled" ? "Cancelled \(what)"
+                     : state == "delivered" ? "Delivered \(what)"
+                     : state == "answered" ? "Answered “\(entry["detail"].string ?? "")” to \(item["agent"].string ?? "")"
+                     : message ? "\(what): no longer waiting"
+                     : "\(item["agent"].string ?? "")'s question was answered elsewhere")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text(clock(entry["ended"].number)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 /// Voice settings, as a sheet of its own.
 struct VoiceSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -378,8 +559,34 @@ struct VoiceSettingsView: View {
     @State private var saveFailed = false
     @FocusState private var keyFocused: Bool
 
+    @Environment(AppModel.self) private var app
+    @State private var confirmingClear = false
+
     var body: some View {
             Form {
+                Section {
+                    Picker("Kept on", selection: Binding(get: { config.supervisorPrimary }, set: { config.supervisorPrimary = $0 })) {
+                        Text("The first computer").tag("")
+                        ForEach(app.computers, id: \.id) { Text($0.name).tag($0.id) }
+                    }
+                    Button("Clear history…", role: .destructive) { confirmingClear = true }
+                } header: {
+                    Text("History")
+                } footer: {
+                    switch voice.stream.place {
+                    case .connected:
+                        Text("Every phone and window shows the same Supervisor history, kept on \(voice.stream.computerName). Pick a computer that's always on.")
+                    case .old:
+                        Text("\(voice.stream.computerName)'s crewd is too old to keep history. Update Crew there.")
+                    case .offline:
+                        Text("\(voice.stream.computerName) isn't connected. What's new is saved on this phone until it's back.")
+                    }
+                }
+                .confirmationDialog("Clear the Supervisor's history on every device?", isPresented: $confirmingClear,
+                                    titleVisibility: .visible) {
+                    Button("Clear history", role: .destructive) { voice.clearTranscript() }
+                }
+
                 Section {
                     if voice.hasKey && !replacing {
                         LabeledContent("Saved key", value: voice.keyHint ?? "")
@@ -432,7 +639,7 @@ struct VoiceSettingsView: View {
                 }
                 .font(.callout)
             }
-            .navigationTitle("Voice settings")
+            .navigationTitle("Supervisor settings")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { if !voice.hasKey { keyFocused = true } }
     }

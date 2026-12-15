@@ -18,6 +18,8 @@ final class VoiceModel {
     private(set) var diagnostics = ""
     var showingTranscript = false
     var showingSettings = false
+    /// The Supervisor's stream, kept on the primary computer.
+    let stream: StreamModel
 
     @ObservationIgnored private let app: AppModel
     @ObservationIgnored private let config: ConfigModel
@@ -30,6 +32,7 @@ final class VoiceModel {
     init(app: AppModel, config: ConfigModel) {
         self.app = app
         self.config = config
+        stream = StreamModel(app: app, config: config)
         source = AppAgents(app: app, config: config)
         session = VoiceSession(tools: VoiceTools(source: source), textClient: GeminiTextClient()) { key in
             GeminiSocket(apiKey: key)
@@ -44,6 +47,18 @@ final class VoiceModel {
                 self.transcript = self.session.transcript
             }
         }
+        // The conversation is the stream's: said here, it goes there; said
+        // on any device, it comes back.
+        session.onLine = { [weak self] line in
+            MainActor.assumeIsolated { self?.stream.post(line) }
+        }
+        stream.onChange = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.session.adoptTranscript(self.stream.entries)
+            }
+        }
+        session.adoptTranscript(stream.entries)
         session.onAudio = { [weak self] pcm in
             MainActor.assumeIsolated { self?.audio.play(pcm) }
         }
@@ -66,7 +81,10 @@ final class VoiceModel {
             MainActor.assumeIsolated { self?.state = .error(problem) }
         }
         app.onAgentsChanged = { [weak self] in
-            MainActor.assumeIsolated { self?.session.agentsChanged() }
+            MainActor.assumeIsolated {
+                self?.session.agentsChanged()
+                self?.stream.checkPrimary()
+            }
         }
         app.onScreenChanged = { [weak self] id in
             MainActor.assumeIsolated { self?.session.screenChanged(id) }
@@ -230,7 +248,11 @@ final class VoiceModel {
         }
     }
 
-    func clearTranscript() { session.clearTranscript() }
+    /// Clears the history for every device, on the computer that keeps it.
+    func clearTranscript() {
+        stream.clear()
+        session.clearTranscript()
+    }
 
     /// Opens Voice settings, closing the transcript first if it's open
     /// (one sheet at a time).

@@ -28,11 +28,13 @@ public enum CrewConfig {
             return [
                 "display": ["fontSize": 13],
                 "voice": ["voice": "Puck", "language": ""],
+                "supervisor": ["primary": ""],
             ]
         }
         return [
             "display": ["fontSize": 14, "scrollSpeed": 1.0],
             "voice": ["voice": "Puck", "language": "", "bargeIn": false],
+            "supervisor": ["primary": ""],
         ]
     }
 
