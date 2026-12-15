@@ -109,17 +109,17 @@ Value allTools() {
                {"agent", "name"})));
     list.append(toolSpec(
         "get_config",
-        "Read Crew desktop/iOS/supervisor configuration.",
+        "Read Crew desktop/iOS/supervisor configuration. Keys: display.tabs, display.fontSize, display.scrollSpeed, updates.channel, updates.autoCheck, supervisor.primary, supervisor.agent, supervisor.model, voice.voice, voice.language, voice.bargeIn, agents.askBeforeMessages.",
         schema(Value::map({
-            {"target", prop("string", "Optional platform target: desktop or ios.")},
-            {"key", prop("string", "Optional dotted setting key (e.g. display.fontSize, supervisor.primary).")},
+            {"target", prop("string", "Optional platform target: desktop or ios (omit for both).")},
+            {"key", prop("string", "Optional dotted setting key (e.g. display.tabs, supervisor.agent, agents.askBeforeMessages).")},
         }))));
     list.append(toolSpec(
         "set_config",
-        "Update a Crew configuration setting (validated and synced across devices).",
+        "Update any Crew preference (validated, applied live, and synced across devices). Keys: display.tabs (vertical|horizontal), display.fontSize (9-32 desktop / 8-22 ios), display.scrollSpeed (0.25-5.0), updates.channel (stable|edge), updates.autoCheck (bool), supervisor.primary (computer id or empty), supervisor.agent (claude|codex|agy), supervisor.model (string), voice.voice (Puck|Charon|Kore|Fenrir|Aoede|Leda|Orus|Zephyr), voice.language (empty or BCP-47), voice.bargeIn (bool), agents.askBeforeMessages (bool).",
         schema(Value::map({
                    {"target", prop("string", "Platform target: desktop or ios.")},
-                   {"key", prop("string", "Dotted setting key (e.g. display.fontSize, display.tabs, voice.voice).")},
+                   {"key", prop("string", "Dotted setting key (e.g. display.tabs, display.fontSize, updates.channel, supervisor.agent, voice.voice, agents.askBeforeMessages).")},
                    {"value", prop("string", "New value (numbers and booleans are parsed automatically).")},
                }),
                {"target", "key", "value"})));

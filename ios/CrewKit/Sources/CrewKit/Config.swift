@@ -29,12 +29,15 @@ public enum CrewConfig {
                 "display": ["fontSize": 13],
                 "voice": ["voice": "Puck", "language": ""],
                 "supervisor": ["primary": "", "agent": "claude", "model": ""],
+                "agents": ["askBeforeMessages": true],
             ]
         }
         return [
-            "display": ["fontSize": 14, "scrollSpeed": 1.0],
+            "display": ["fontSize": 14, "scrollSpeed": 1.0, "tabs": "vertical"],
             "voice": ["voice": "Puck", "language": "", "bargeIn": false],
+            "updates": ["channel": "stable", "autoCheck": true],
             "supervisor": ["primary": "", "agent": "claude", "model": ""],
+            "agents": ["askBeforeMessages": true],
         ]
     }
 
@@ -128,6 +131,37 @@ public enum CrewConfig {
                 return .failure(ConfigError("display.scrollSpeed must be a number between 0.25 and 5.0"))
             }
             normalized = .number(speed)
+        case "display.tabs":
+            guard target == "desktop" else {
+                return .failure(ConfigError("display.tabs is only valid for desktop config"))
+            }
+            let raw = (value.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard raw == "vertical" || raw == "horizontal" else {
+                return .failure(ConfigError("display.tabs must be 'vertical' or 'horizontal'"))
+            }
+            normalized = .string(raw)
+        case "updates.channel":
+            guard target == "desktop" else {
+                return .failure(ConfigError("updates.channel is only valid for desktop config"))
+            }
+            let raw = (value.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard raw == "stable" || raw == "edge" else {
+                return .failure(ConfigError("updates.channel must be 'stable' or 'edge'"))
+            }
+            normalized = .string(raw)
+        case "updates.autoCheck":
+            guard target == "desktop" else {
+                return .failure(ConfigError("updates.autoCheck is only valid for desktop config"))
+            }
+            guard let flag = parseBool(value) else {
+                return .failure(ConfigError("updates.autoCheck must be true or false"))
+            }
+            normalized = .bool(flag)
+        case "agents.askBeforeMessages":
+            guard let flag = parseBool(value) else {
+                return .failure(ConfigError("agents.askBeforeMessages must be true or false"))
+            }
+            normalized = .bool(flag)
         case "voice.voice":
             guard let raw = value.string, let canonical = canonicalVoice(raw) else {
                 return .failure(ConfigError("voice.voice must be one of: \(GeminiLive.voices.joined(separator: ", "))"))

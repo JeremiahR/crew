@@ -41,6 +41,7 @@ public:
     QString supervisorModel() const;
     QString updateChannel() const;
     bool autoCheckUpdates() const;
+    bool askBeforeAgentMessages() const;
 
     void setFontSize(int size);
     void setScrollSpeed(qreal speed);
@@ -53,6 +54,7 @@ public:
     void setSupervisorModel(const QString &model);
     void setUpdateChannel(const QString &channel);
     void setAutoCheckUpdates(bool enabled);
+    void setAskBeforeAgentMessages(bool ask);
 
     // Unified get/set entrypoint for CLI relay (`crewd --config`) and Supervisor tool.
     // Returns {ok, config?, value?, error?}.

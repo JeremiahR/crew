@@ -3,6 +3,7 @@
 // which keeps it until it's approved and its agent is idle.
 
 #include "backend.h"
+#include "config.h"
 
 #include <QPointer>
 
@@ -10,6 +11,8 @@ void Backend::setAskBeforeAgentMessages(bool ask) {
     if (ask == m_askBeforeAgentMessages)
         return;
     m_askBeforeAgentMessages = ask;
+    if (m_config)
+        m_config->setAskBeforeAgentMessages(ask);
     emit askBeforeAgentMessagesChanged();
     m_saveLater.start();
     for (Host *host : std::as_const(m_hosts))

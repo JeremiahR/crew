@@ -3460,21 +3460,36 @@ private slots:
             QTest::mouseClick(window, Qt::LeftButton, {},
                               target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
         };
-        // Sync is the first/default tab.
+        // General is the first/default tab (Workspace + Updates).
+        QVERIFY(item(window->contentItem(), "settingsPanel:general")->isVisible());
+        QVERIFY(!item(window->contentItem(), "settingsPanel:sync")->isVisible());
+        const int size = backend.fontSize();
+        click("larger");
+        QCOMPARE(backend.fontSize(), size + 1);
+        click("smaller");
+        QCOMPARE(backend.fontSize(), size);
+
+        // Sync tab shows Hub URL sign-in form when signed out.
+        click("settingsTab:sync");
         QVERIFY(item(window->contentItem(), "settingsPanel:sync")->isVisible());
-        QVERIFY(!item(window->contentItem(), "settingsPanel:voice")->isVisible());
+        QVERIFY(!item(window->contentItem(), "settingsPanel:general")->isVisible());
         QVERIFY(item(window->contentItem(), "hubUrlField")->isVisible());
+
+        // Supervisor tab shows primary computer picker, CLI controls, and Clear history.
+        click("settingsTab:supervisor");
+        QVERIFY(item(window->contentItem(), "settingsPanel:supervisor")->isVisible());
+        QVERIFY(item(window->contentItem(), "primaryComputerButton")->isVisible());
+        QVERIFY(item(window->contentItem(), "historyClear")->isVisible());
+
+        // Voice tab: voice grid, headphones toggle, language menu, and Gemini key.
         click("settingsTab:voice");
         QVERIFY(item(window->contentItem(), "settingsPanel:voice")->isVisible());
-        QVERIFY(!item(window->contentItem(), "settingsPanel:sync")->isVisible());
-        // The Supervisor tab says where its history is kept.
-        QVERIFY(item(window->contentItem(), "historyOn:")->property("checked").toBool());
-        QVERIFY(item(window->contentItem(), "historyClear")->isVisible());
+        QVERIFY(!item(window->contentItem(), "settingsPanel:supervisor")->isVisible());
         click("voice:Kore");
         QCOMPARE(voice.voiceName(), QString("Kore"));
-        click("bargeInOn");
+        click("bargeInToggle");
         QVERIFY(voice.bargeIn());
-        click("bargeInOff");
+        click("bargeInToggle");
         QVERIFY(!voice.bargeIn());
         // A language from the menu, then back to the computer's.
         QObject *languageMenu = window->findChild<QObject *>("languageMenu");
@@ -3503,14 +3518,8 @@ private slots:
         QVERIFY(voice.language().isEmpty());
         QCOMPARE(voice.speaks(), voice.automaticLanguage());
         // A key pasted in is kept for the person alone, and clears the error
-        // that asked for one. Scroll down first so keyField sits inside the
-        // Flickable viewport regardless of system font metrics.
+        // that asked for one.
         QCOMPARE(voice.keySource(), QString());
-        if (auto *flick = item(window->contentItem(), "settingsFlick")) {
-            const qreal overflow = flick->property("contentHeight").toReal() - flick->height();
-            if (overflow > 0)
-                flick->setProperty("contentY", overflow);
-        }
         click("keyField");
         for (const char c : QByteArray("test-key-123"))
             QTest::keyClick(window, c);
@@ -3522,23 +3531,14 @@ private slots:
         QVERIFY(keyFile.open(QIODevice::ReadOnly));
         QCOMPARE(keyFile.readAll(), QByteArray("GEMINI_API_KEY=test-key-123\n"));
         QCOMPARE(keyFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
-        // Whether agents' messages to each other wait for approval.
+        // Agents tab: toggle whether agents' messages to each other wait for approval.
         click("settingsTab:agents");
         QVERIFY(item(window->contentItem(), "settingsPanel:agents")->isVisible());
         QVERIFY(backend.askBeforeAgentMessages());
-        click("agentMessagesSend");
+        click("agentMessagesToggle");
         QVERIFY(!backend.askBeforeAgentMessages());
-        click("agentMessagesAsk");
+        click("agentMessagesToggle");
         QVERIFY(backend.askBeforeAgentMessages());
-        // Switch to the Display tab for terminal font size controls.
-        click("settingsTab:display");
-        QVERIFY(item(window->contentItem(), "settingsPanel:display")->isVisible());
-        QVERIFY(!item(window->contentItem(), "settingsPanel:voice")->isVisible());
-        const int size = backend.fontSize();
-        click("larger");
-        QCOMPARE(backend.fontSize(), size + 1);
-        click("smaller");
-        QCOMPARE(backend.fontSize(), size);
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!settings->isVisible());
         if (!savedKey.isEmpty())
@@ -4381,13 +4381,13 @@ JSON
         QVERIFY(!tabBarSupervisor->isVisible());
         QVERIFY(!tabBarHelp->isVisible());
 
-        // Open Settings → Display tab: Tabs setting sits above Terminal text size.
+        // Open Settings → General tab (default): Tabs setting sits above Terminal text size.
         QMetaObject::invokeMethod(window, "openSettings");
         auto *settings = item(window->contentItem(), "settings");
         QTRY_VERIFY(settings->isVisible());
-        auto *displayTabBtn = item(window->contentItem(), "settingsTab:display");
-        QVERIFY(displayTabBtn);
-        QMetaObject::invokeMethod(settings, "selectTab", Q_ARG(QVariant, QString("display")));
+        auto *generalTabBtn = item(window->contentItem(), "settingsTab:general");
+        QVERIFY(generalTabBtn);
+        QMetaObject::invokeMethod(settings, "selectTab", Q_ARG(QVariant, QString("general")));
         auto *tabsVertical = item(window->contentItem(), "tabsVertical");
         auto *tabsHorizontal = item(window->contentItem(), "tabsHorizontal");
         auto *fontSizeText = item(window->contentItem(), "fontSize");
@@ -5755,15 +5755,15 @@ JSON
         QTRY_VERIFY(!topBarPill->isVisible());
         QTRY_VERIFY(tabBarPill->isVisible());
 
-        // Clicking Update pill opens Settings directly on the Updates tab.
+        // Clicking Update pill opens Settings directly on General (where Updates live).
         QMetaObject::invokeMethod(tabBarPill, "clicked");
         auto *settings = item(window->contentItem(), "settings");
-        auto *updatesPanel = item(window->contentItem(), "settingsPanel:updates");
+        auto *generalPanel = item(window->contentItem(), "settingsPanel:general");
         auto *installBtn = item(window->contentItem(), "installUpdateButton");
         auto *channelEdge = item(window->contentItem(), "channelEdge");
         auto *channelStable = item(window->contentItem(), "channelStable");
-        QVERIFY(settings && updatesPanel && installBtn && channelEdge && channelStable);
-        QTRY_VERIFY(settings->isVisible() && updatesPanel->isVisible());
+        QVERIFY(settings && generalPanel && installBtn && channelEdge && channelStable);
+        QTRY_VERIFY(settings->isVisible() && generalPanel->isVisible());
         QVERIFY(installBtn->isVisible());
         QVERIFY(channelEdge->property("checked").toBool());
         QVERIFY(!channelStable->property("checked").toBool());
@@ -6306,6 +6306,90 @@ JSON
                     && m.value("text").toString().contains("isn't installed");
             });
         })(), 5000);
+    }
+
+    void allPreferencesEditableViaCliAndMcp() {
+        Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        BackendAgents agents(rig.backend.get());
+        Voice::Options opts;
+        opts.audio = false;
+        opts.config = rig.backend->config();
+        Voice voice(&agents, opts);
+        Updater::Options updOpts;
+        updOpts.config = rig.backend->config();
+        Updater updater(updOpts);
+
+        // 1. Supervisor (crewd --mcp) can read & update every desktop preference live.
+        QProcess mcp;
+        mcp.start(CREWD_PROGRAM, {"--mcp", "--socket", rig.daemon->socketPath()});
+        QVERIFY(mcp.waitForStarted(5000));
+        auto stopMcp = qScopeGuard([&] {
+            mcp.closeWriteChannel();
+            if (!mcp.waitForFinished(3000)) {
+                mcp.kill();
+                mcp.waitForFinished(2000);
+            }
+        });
+        int rpcId = 1;
+        auto callTool = [&](const QString &name, const QJsonObject &args) -> QJsonObject {
+            const QJsonObject req{
+                {"jsonrpc", "2.0"},
+                {"id", rpcId++},
+                {"method", "tools/call"},
+                {"params", QJsonObject{{"name", name}, {"arguments", args}}},
+            };
+            mcp.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n");
+            mcp.waitForBytesWritten(3000);
+            QByteArray buf;
+            const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 10000;
+            while (!buf.contains('\n') && QDateTime::currentMSecsSinceEpoch() < deadline) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (mcp.bytesAvailable() > 0 || mcp.waitForReadyRead(50))
+                    buf += mcp.readAllStandardOutput();
+            }
+            const int nl = buf.indexOf('\n');
+            const QJsonObject rpc = nl >= 0 ? QJsonDocument::fromJson(buf.left(nl)).object() : QJsonObject();
+            const QString text = rpc.value("result").toObject().value("content").toArray().first().toObject().value("text").toString();
+            return QJsonDocument::fromJson(text.toUtf8()).object();
+        };
+
+        auto setViaMcp = [&](const QString &key, const QString &value) {
+            const QJsonObject res = callTool("set_config", {{"target", "desktop"}, {"key", key}, {"value", value}});
+            QVERIFY2(res.value("ok").toBool(), qPrintable(QJsonDocument(res).toJson(QJsonDocument::Compact)));
+        };
+
+        setViaMcp("display.tabs", "horizontal");
+        setViaMcp("display.fontSize", "17");
+        setViaMcp("display.scrollSpeed", "1.75");
+        setViaMcp("updates.channel", "edge");
+        setViaMcp("updates.autoCheck", "false");
+        setViaMcp("supervisor.agent", "codex");
+        setViaMcp("supervisor.model", "gpt-5");
+        setViaMcp("voice.voice", "Kore");
+        setViaMcp("voice.language", "da-DK");
+        setViaMcp("voice.bargeIn", "true");
+        setViaMcp("agents.askBeforeMessages", "false");
+
+        QTRY_COMPARE(rig.backend->tabLayout(), QString("horizontal"));
+        QCOMPARE(rig.backend->fontSize(), 17);
+        QCOMPARE(rig.backend->scrollSpeed(), 1.75);
+        QCOMPARE(updater.channel(), QString("edge"));
+        QCOMPARE(updater.autoCheck(), false);
+        QCOMPARE(rig.backend->supervisorAgent(), QString("codex"));
+        QCOMPARE(rig.backend->supervisorModel(), QString("gpt-5"));
+        QCOMPARE(voice.voiceName(), QString("Kore"));
+        QCOMPARE(voice.language(), QString("da-DK"));
+        QCOMPARE(voice.bargeIn(), true);
+        QCOMPARE(rig.backend->askBeforeAgentMessages(), false);
+
+        // 2. Any agent via `crewd --config` can toggle agents.askBeforeMessages back on.
+        QProcess cli;
+        cli.start(CREWD_PROGRAM, {"--config", "--socket", rig.daemon->socketPath(),
+                                  "set", "desktop", "agents.askBeforeMessages", "true"});
+        QTRY_VERIFY_WITH_TIMEOUT(cli.state() == QProcess::NotRunning, 5000);
+        QCOMPARE(cli.exitCode(), 0);
+        QTRY_COMPARE(rig.backend->askBeforeAgentMessages(), true);
     }
 };
 

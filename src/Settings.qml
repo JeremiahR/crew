@@ -2,22 +2,52 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// The few things to choose: Sync across devices, Voice (and its Gemini key),
-// and Display (terminal text size). Each takes at once and is remembered.
+// Option A Settings: left sidebar + grouped inset cards with real segmented
+// controls, toggle switches, and steppers. Every preference takes effect live
+// and is accessible to both Supervisor (MCP) and agents (`crewd --config`).
 Rectangle {
     id: settings
     objectName: "settings"
     color: win.scrim
 
-    property string activeTab: "sync"
+    property string activeTab: "general"
     property string keyMessage: ""
     property bool keyFailed: false
     property string syncMessage: ""
     property bool syncFailed: false
     property bool showTokenField: false
 
+    // Surface palette derived cleanly from the active light or dark theme.
+    readonly property color sheetBg: win.bg
+    readonly property color sidebarBg: Qt.tint(win.bg, theme.light ? "#08000000" : "#26000000")
+    readonly property color cardBg: theme.light ? "#ffffff" : Qt.tint(win.bg, Qt.alpha(theme.foreground, 0.045))
+    readonly property color fieldBg: theme.light ? Qt.tint(win.bg, "#06000000") : Qt.tint(win.bg, "#38000000")
+    readonly property color segBg: theme.light ? Qt.tint(win.bg, "#0c000000") : Qt.tint(win.bg, "#44000000")
+    readonly property color segActive: theme.light ? "#ffffff" : Qt.tint(win.bg, Qt.alpha(theme.foreground, 0.11))
+    readonly property color lineStrong: Qt.alpha(theme.foreground, 0.16)
+    readonly property int cardRadius: theme.radius > 0 ? Math.min(10, theme.radius + 2) : 0
+    readonly property int sheetRadius: theme.radius > 0 ? Math.min(14, theme.radius + 4) : 0
+
+    readonly property var remoteComputers: backend.hosts.filter(h => !h.local && (h.directoryId.length > 0 || h.crewdId.length > 0))
+
+    function normalizeTab(tab) {
+        if (!tab || !tab.length || tab === "display" || tab === "updates")
+            return "general"
+        if (tab === "general" || tab === "supervisor" || tab === "voice" || tab === "agents" || tab === "sync")
+            return tab
+        return "general"
+    }
+
+    function tabTitle(tab) {
+        if (tab === "supervisor") return qsTr("Supervisor")
+        if (tab === "voice") return qsTr("Voice")
+        if (tab === "agents") return qsTr("Agents")
+        if (tab === "sync") return qsTr("Sync")
+        return qsTr("General")
+    }
+
     function open(tab) {
-        activeTab = tab && tab.length ? tab : "sync"
+        activeTab = normalizeTab(tab)
         keyField.text = ""
         keyMessage = ""
         keyFailed = false
@@ -25,6 +55,7 @@ Rectangle {
         syncFailed = false
         showTokenField = false
         tokenField.text = ""
+        clearHistory.armed = false
         if (sync.hubUrl.length)
             hubUrlField.text = sync.hubUrl
         prefillSelfAdd()
@@ -34,9 +65,11 @@ Rectangle {
     }
 
     function selectTab(tab) {
-        if (activeTab === tab)
+        const next = normalizeTab(tab)
+        if (activeTab === next)
             return
-        activeTab = tab
+        activeTab = next
+        clearHistory.armed = false
         flick.contentY = 0
     }
 
@@ -93,34 +126,178 @@ Rectangle {
 
     MouseArea { anchors.fill: parent; onClicked: win.dismiss() }
 
-    component SectionHeading: Text {
-        color: win.ink
-        font.pixelSize: 14
+    // ── Shared primitives ──────────────────────────────────────────────────
+    component CardTitle: Text {
+        color: win.faint
+        font.pixelSize: 11
         font.weight: Font.DemiBold
-        Layout.topMargin: 18
+        font.capitalization: Font.AllUppercase
+        font.letterSpacing: 0.6
+        Layout.topMargin: 16
+        Layout.bottomMargin: 6
+        Layout.leftMargin: 4
     }
-    component SectionRule: Rectangle {
+
+    component Card: Rectangle {
+        default property alias body: cardCol.data
         Layout.fillWidth: true
-        Layout.topMargin: 20
+        implicitHeight: cardCol.implicitHeight
+        radius: settings.cardRadius
+        color: settings.cardBg
+        border.width: 1
+        border.color: win.line
+        clip: true
+        ColumnLayout {
+            id: cardCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            spacing: 0
+        }
+    }
+
+    component RowDivider: Rectangle {
+        Layout.fillWidth: true
         implicitHeight: 1
         color: win.line
     }
-    component FieldLabel: Text {
-        color: win.dim
-        font.pixelSize: 12
-        Layout.topMargin: 14
-        Layout.bottomMargin: 6
-    }
-    component Hint: Text {
+
+    component RowLabels: ColumnLayout {
+        property string title
+        property string subtitle: ""
+        property color subtitleColor: win.faint
+        property int subtitleFormat: Text.PlainText
         Layout.fillWidth: true
-        Layout.topMargin: 6
-        color: win.faint
-        font.pixelSize: 12
-        wrapMode: Text.Wrap
-        onLinkActivated: link => Qt.openUrlExternally(link)
-        HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        spacing: 2
+        Text {
+            Layout.fillWidth: true
+            text: parent.title
+            color: win.ink
+            font.pixelSize: 13
+            font.weight: Font.Medium
+            elide: Text.ElideRight
+        }
+        Text {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: parent.subtitle
+            color: parent.subtitleColor
+            textFormat: parent.subtitleFormat
+            linkColor: theme.accent
+            font.pixelSize: 12
+            wrapMode: Text.Wrap
+            onLinkActivated: link => Qt.openUrlExternally(link)
+            HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        }
     }
 
+    component ToggleSwitch: Item {
+        id: sw
+        property bool checked: false
+        property string description: ""
+        signal toggled()
+        implicitWidth: 36
+        implicitHeight: 20
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: description
+        Accessible.checked: checked
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 10
+            color: sw.checked ? theme.accent : settings.segBg
+            border.width: sw.checked ? 0 : 1
+            border.color: settings.lineStrong
+            Behavior on color { ColorAnimation { duration: 120 } }
+
+            Rectangle {
+                width: 16
+                height: 16
+                radius: 8
+                y: 2
+                x: sw.checked ? parent.width - width - 2 : 2
+                color: sw.checked ? "#ffffff" : win.dim
+                Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+            }
+        }
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: sw.toggled()
+        }
+    }
+
+    component SegmentItem: Rectangle {
+        id: segBtn
+        property string label
+        property bool checked: false
+        signal clicked()
+        implicitWidth: segText.implicitWidth + 20
+        implicitHeight: 24
+        radius: Math.max(0, win.smallRadius - 1)
+        color: checked ? settings.segActive : (segArea.containsMouse ? Qt.alpha(win.ink, 0.04) : "transparent")
+        border.width: checked ? 1 : 0
+        border.color: win.line
+        Text {
+            id: segText
+            anchors.centerIn: parent
+            text: segBtn.label
+            color: segBtn.checked ? win.ink : (segArea.containsMouse ? win.ink : win.dim)
+            font.pixelSize: 12
+            font.weight: segBtn.checked ? Font.DemiBold : Font.Medium
+        }
+        MouseArea {
+            id: segArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: segBtn.clicked()
+        }
+    }
+
+    component SegmentedBar: Rectangle {
+        default property alias segments: segRow.data
+        implicitWidth: segRow.implicitWidth + 6
+        implicitHeight: 30
+        radius: win.smallRadius + 1
+        color: settings.segBg
+        border.width: 1
+        border.color: win.line
+        Row {
+            id: segRow
+            anchors.centerIn: parent
+            spacing: 2
+        }
+    }
+
+    component StatusPill: Rectangle {
+        property string label
+        property color dotColor: theme.colors.green
+        implicitWidth: pillRow.implicitWidth + 14
+        implicitHeight: 22
+        radius: 11
+        color: Qt.alpha(dotColor, 0.14)
+        border.width: 1
+        border.color: Qt.alpha(dotColor, 0.32)
+        Row {
+            id: pillRow
+            anchors.centerIn: parent
+            spacing: 5
+            Rectangle {
+                width: 6; height: 6; radius: 3
+                color: parent.parent.dotColor
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Text {
+                text: parent.parent.label
+                color: win.dim
+                font.pixelSize: 11
+                font.weight: Font.Medium
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+    }
+
+    // ── Dropdown menus ─────────────────────────────────────────────────────
     Menu {
         id: languageMenu
         objectName: "languageMenu"
@@ -129,10 +306,9 @@ Rectangle {
         background: Rectangle {
             implicitWidth: 260
             radius: Math.min(8, theme.radius)
-            color: win.raised
-            border.color: win.line
+            color: settings.cardBg
+            border.color: settings.lineStrong
         }
-
         Repeater {
             model: [{ code: "", name: qsTr("Automatic: %1").arg(voice.languageName(voice.automaticLanguage)) }]
                    .concat(voice.languages)
@@ -162,14 +338,77 @@ Rectangle {
         }
     }
 
+    Menu {
+        id: primaryMenu
+        objectName: "primaryMenu"
+        padding: 4
+        implicitWidth: 210
+        background: Rectangle {
+            implicitWidth: 210
+            radius: Math.min(8, theme.radius)
+            color: settings.cardBg
+            border.color: settings.lineStrong
+        }
+        MenuItem {
+            id: primaryLocalChoice
+            objectName: "historyOn:"
+            readonly property bool chosen: backend.supervisorPrimary === ""
+            text: qsTr("This computer")
+            implicitHeight: 30
+            leftPadding: 10
+            rightPadding: 10
+            contentItem: Text {
+                text: primaryLocalChoice.text
+                color: primaryLocalChoice.chosen ? theme.accent : win.ink
+                font.pixelSize: 13
+                font.weight: primaryLocalChoice.chosen ? Font.DemiBold : Font.Normal
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: win.smallRadius
+                color: primaryLocalChoice.highlighted ? Qt.alpha(theme.accent, 0.14) : "transparent"
+            }
+            onTriggered: backend.supervisorPrimary = ""
+        }
+        Repeater {
+            model: settings.remoteComputers
+            delegate: MenuItem {
+                id: hostChoice
+                required property var modelData
+                readonly property string computerId: modelData.directoryId.length > 0 ? modelData.directoryId : modelData.crewdId
+                readonly property bool chosen: backend.supervisorPrimary === computerId
+                objectName: "historyOn:" + modelData.name
+                text: modelData.name
+                implicitHeight: 30
+                leftPadding: 10
+                rightPadding: 10
+                contentItem: Text {
+                    text: hostChoice.text
+                    color: hostChoice.chosen ? theme.accent : win.ink
+                    font.pixelSize: 13
+                    font.weight: hostChoice.chosen ? Font.DemiBold : Font.Normal
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideRight
+                }
+                background: Rectangle {
+                    radius: win.smallRadius
+                    color: hostChoice.highlighted ? Qt.alpha(theme.accent, 0.14) : "transparent"
+                }
+                onTriggered: backend.supervisorPrimary = computerId
+            }
+        }
+    }
+
+    // ── Main sheet: left sidebar + right detail pane ───────────────────────
     Rectangle {
         id: sheet
         anchors.centerIn: parent
-        width: Math.min(640, parent.width - 48)
-        height: Math.min(580, parent.height - 48)
-        radius: theme.radius
-        color: win.raised
-        border.color: win.line
+        width: Math.min(740, parent.width - 48)
+        height: Math.min(550, parent.height - 48)
+        radius: settings.sheetRadius
+        color: settings.sheetBg
+        border.width: 1
+        border.color: settings.lineStrong
         clip: true
         focus: true
         Keys.onEscapePressed: win.dismiss()
@@ -177,592 +416,1167 @@ Rectangle {
         // Clicks on the sheet stay on it.
         MouseArea { anchors.fill: parent }
 
-        ColumnLayout {
+        RowLayout {
             anchors.fill: parent
             spacing: 0
 
-            // Fixed header: title, Done button, and section tabs.
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 0
+            // Left sidebar navigation
+            Rectangle {
+                Layout.preferredWidth: 192
+                Layout.fillHeight: true
+                color: settings.sidebarBg
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: 28
-                    Layout.rightMargin: 28
-                    Layout.topMargin: 22
-                    Layout.bottomMargin: 12
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: qsTr("Settings")
-                        color: win.ink
-                        font.pixelSize: 18
-                        font.weight: Font.DemiBold
-                    }
-                    FlatButton {
-                        objectName: "settingsDone"
-                        label: qsTr("Done")
-                        onClicked: win.dismiss()
-                    }
+                Rectangle {
+                    anchors.right: parent.right
+                    width: 1
+                    height: parent.height
+                    color: win.line
                 }
 
-                Row {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: 28
-                    Layout.rightMargin: 28
-                    spacing: 4
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    anchors.rightMargin: 11
+                    spacing: 2
+
+                    Text {
+                        text: qsTr("Settings")
+                        color: win.dim
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        Layout.leftMargin: 10
+                        Layout.topMargin: 4
+                        Layout.bottomMargin: 10
+                    }
 
                     Repeater {
                         model: [
-                            { id: "sync", label: qsTr("Sync") },
-                            { id: "voice", label: qsTr("Supervisor") },
-                            { id: "agents", label: qsTr("Agents") },
-                            { id: "display", label: qsTr("Display") },
-                            { id: "updates", label: qsTr("Updates") }
+                            { id: "general",    icon: "⌘", label: qsTr("General") },
+                            { id: "supervisor", icon: "✦", label: qsTr("Supervisor") },
+                            { id: "voice",      icon: "◎", label: qsTr("Voice") },
+                            { id: "agents",     icon: "⬡", label: qsTr("Agents") },
+                            { id: "sync",       icon: "⇅", label: qsTr("Sync") }
                         ]
-                        delegate: Item {
-                            id: tabButton
+                        delegate: Rectangle {
+                            id: navBtn
                             required property var modelData
                             readonly property bool selected: settings.activeTab === modelData.id
+                            readonly property bool showUpdateDot: modelData.id === "general" && updater.updateAvailable
+                            readonly property bool showSupDot: modelData.id === "supervisor"
+                                && (backend.supervisorState === "error" || backend.historyState !== "connected")
                             readonly property bool showSyncDot: modelData.id === "sync" && (sync.signedIn || sync.error.length > 0)
-                            readonly property bool showUpdateDot: modelData.id === "updates" && updater.updateAvailable
-                            readonly property color syncDotColor: (sync.error.length > 0 || backend.canMigrate || backend.needsSelfAdd)
-                                                                  ? win.amber : theme.colors.green
+                            readonly property color dotColor:
+                                showUpdateDot ? theme.accent
+                              : showSupDot ? (backend.supervisorState === "error" ? win.danger : win.amber)
+                              : (sync.error.length > 0 || backend.canMigrate || backend.needsSelfAdd) ? win.amber
+                              : theme.colors.green
 
                             objectName: "settingsTab:" + modelData.id
-                            width: tabRow.implicitWidth + 24
-                            height: 36
-
-                            Rectangle {
-                                anchors.fill: parent
-                                anchors.bottomMargin: 4
-                                radius: win.smallRadius
-                                color: tabArea.containsMouse && !tabButton.selected ? Qt.alpha(win.ink, 0.05) : "transparent"
-                            }
-
-                            Row {
-                                id: tabRow
-                                anchors.centerIn: parent
-                                anchors.verticalCenterOffset: -2
-                                spacing: 6
-
-                                Text {
-                                    text: tabButton.modelData.label
-                                    color: tabButton.selected ? win.ink : (tabArea.containsMouse ? win.ink : win.dim)
-                                    font.pixelSize: 13
-                                    font.weight: tabButton.selected ? Font.DemiBold : Font.Normal
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
-
-                                Rectangle {
-                                    visible: tabButton.showSyncDot || tabButton.showUpdateDot
-                                    width: 6
-                                    height: 6
-                                    radius: 3
-                                    color: tabButton.showUpdateDot ? theme.accent : tabButton.syncDotColor
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
-                            }
-
-                            Rectangle {
-                                visible: tabButton.selected
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.bottom: parent.bottom
-                                height: 2
-                                radius: 1
-                                color: theme.accent
-                            }
-
-                            MouseArea {
-                                id: tabArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: settings.selectTab(tabButton.modelData.id)
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: 1
-                    color: win.line
-                }
-            }
-
-            // Scrollable body for the active section.
-            Flickable {
-                id: flick
-                objectName: "settingsFlick"
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                contentHeight: content.implicitHeight + 40
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar {}
-
-                ColumnLayout {
-                    id: content
-                    x: 28
-                    y: 16
-                    width: flick.width - 56
-                    spacing: 0
-
-                    // ── Voice tab ─────────────────────────────────────────────
-                    ColumnLayout {
-                        id: voiceTab
-                        objectName: "settingsPanel:voice"
-                        Layout.fillWidth: true
-                        visible: settings.activeTab === "voice"
-                        spacing: 0
-
-                        // Where the conversation and what happened are kept,
-                        // for every window and phone to share.
-                        FieldLabel {
-                            Layout.topMargin: 4
-                            text: qsTr("History is kept on")
-                        }
-                        Flow {
                             Layout.fillWidth: true
-                            spacing: 6
-                            FlatButton {
-                                objectName: "historyOn:"
-                                label: qsTr("This computer")
-                                checked: backend.supervisorPrimary === ""
-                                onClicked: backend.supervisorPrimary = ""
-                            }
-                            Repeater {
-                                model: backend.hosts.filter(h => !h.local && (h.directoryId.length > 0 || h.crewdId.length > 0))
-                                delegate: FlatButton {
-                                    required property var modelData
-                                    readonly property string computerId: modelData.directoryId.length > 0 ? modelData.directoryId : modelData.crewdId
-                                    objectName: "historyOn:" + modelData.name
-                                    label: modelData.name
-                                    checked: backend.supervisorPrimary === computerId
-                                    onClicked: backend.supervisorPrimary = computerId
-                                }
-                            }
-                        }
-                        Hint {
-                            objectName: "historyHint"
-                            text: (backend.supervisorPrimary === "" && backend.historyState === "connected"
-                                   ? qsTr("Kept here, for this computer's windows only. To see the same history on every device, keep it on a computer in your list, ideally one that's always on.")
-                                   : backend.historyState === "connected"
-                                   ? qsTr("Every window and phone shows the same Supervisor history, kept on %1. Pick a computer that's always on.")
-                                   : backend.historyState === "old"
-                                   ? qsTr("%1's crewd is too old to keep history. Update it from the Sync tab.")
-                                   : qsTr("%1 isn't connected. What's new is saved here until it's back."))
-                                  .arg(backend.historyComputer)
-                            color: backend.historyState === "connected" ? win.dim : win.amber
-                        }
-                        Flow {
-                            Layout.fillWidth: true
-                            Layout.topMargin: 6
-                            spacing: 6
-                            FlatButton {
-                                id: clearHistory
-                                objectName: "historyClear"
-                                property bool armed: false
-                                label: armed ? qsTr("Clear it for every device") : qsTr("Clear history…")
-                                primary: armed
-                                onClicked: {
-                                    if (armed)
-                                        backend.clearSupervisorHistory()
-                                    armed = !armed
-                                }
-                            }
-                            FlatButton {
-                                visible: clearHistory.armed
-                                label: qsTr("Keep it")
-                                onClicked: clearHistory.armed = false
-                            }
-                        }
+                            Layout.preferredHeight: 32
+                            radius: win.smallRadius + 1
+                            color: selected ? Qt.alpha(theme.accent, 0.16)
+                                 : navArea.containsMouse ? Qt.alpha(win.ink, 0.05) : "transparent"
 
-                        FieldLabel { text: qsTr("Runs with") }
-                        Flow {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            Repeater {
-                                model: [
-                                    { id: "claude", label: "Claude Code" },
-                                    { id: "codex", label: "Codex" },
-                                    { id: "agy", label: "Antigravity" }
-                                ]
-                                delegate: FlatButton {
-                                    required property var modelData
-                                    objectName: "supervisorAgent:" + modelData.id
-                                    label: modelData.label
-                                    checked: backend.supervisorAgent === modelData.id
-                                    onClicked: backend.supervisorAgent = modelData.id
-                                }
-                            }
-                        }
-                        FieldLabel { text: qsTr("Model (optional)") }
-                        Rectangle {
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 34
-                            radius: win.smallRadius
-                            color: win.raised
-                            border.color: supervisorModelField.activeFocus ? theme.accent : win.line
-                            TextInput {
-                                id: supervisorModelField
-                                objectName: "supervisorModelField"
+                            RowLayout {
                                 anchors.fill: parent
                                 anchors.leftMargin: 10
                                 anchors.rightMargin: 10
-                                verticalAlignment: TextInput.AlignVCenter
-                                color: win.ink
-                                selectionColor: theme.accent
-                                selectedTextColor: theme.accentForeground
-                                font.pixelSize: 13
-                                clip: true
-                                text: backend.supervisorModel
-                                onEditingFinished: backend.supervisorModel = text
-                                Keys.onReturnPressed: { backend.supervisorModel = text; focus = false }
-                                Keys.onEnterPressed: { backend.supervisorModel = text; focus = false }
-                            }
-                            Text {
-                                anchors.fill: supervisorModelField
-                                verticalAlignment: Text.AlignVCenter
-                                visible: !supervisorModelField.text.length
-                                text: qsTr("CLI default")
-                                color: win.faint
-                                font.pixelSize: 13
-                            }
-                        }
-                        Hint {
-                            objectName: "supervisorAgentHint"
-                            text: backend.supervisorState === "error" && backend.supervisorError.length > 0
-                                  ? backend.supervisorError
-                                  : backend.supervisorState === "thinking"
-                                  ? qsTr("Supervisor is thinking on %1…").arg(backend.historyComputer)
-                                  : backend.supervisorState === "old"
-                                  ? qsTr("%1's crewd is too old to run the headless Supervisor. Update it from the Sync tab.").arg(backend.historyComputer)
-                                  : backend.supervisorState === "offline"
-                                  ? qsTr("%1 isn't connected.").arg(backend.historyComputer)
-                                  : qsTr("Runs headlessly on %1 using your installed CLI and sign-in, restricted to Crew's fleet tools.").arg(backend.historyComputer)
-                            color: backend.supervisorState === "error" ? win.danger
-                                 : backend.supervisorState === "old" || backend.supervisorState === "offline" ? win.amber
-                                 : win.dim
-                        }
+                                spacing: 9
 
-                        FieldLabel { text: qsTr("Speaks as") }
-                        Flow {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            Repeater {
-                                model: voice.voices
-                                delegate: FlatButton {
-                                    required property string modelData
-                                    objectName: "voice:" + modelData
-                                    label: voice.previewing === modelData ? "♪ " + modelData : modelData
-                                    checked: voice.voiceName === modelData
-                                    // Choosing one plays its sample; the chosen one
-                                    // plays it again.
-                                    onClicked: voice.voiceName === modelData ? voice.preview(modelData)
-                                                                             : voice.voiceName = modelData
-                                }
-                            }
-                        }
-                        Hint { text: qsTr("Choosing one plays a sample. In a conversation, the new voice says hello instead.") }
-
-                        FieldLabel { text: qsTr("Language and accent") }
-                        FlatButton {
-                            id: languageButton
-                            objectName: "languageButton"
-                            label: (voice.language.length ? voice.languageName(voice.language)
-                                                          : qsTr("Automatic: %1").arg(voice.languageName(voice.automaticLanguage)))
-                                   + "  ▾"
-                            onClicked: languageMenu.popup(languageButton, 0, languageButton.height + 4)
-                        }
-                        Hint {
-                            text: qsTr("It speaks this, with its accent, and listens for it. Automatic follows the computer's first language.")
-                        }
-
-                        FieldLabel { text: qsTr("Talking over it") }
-                        Flow {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            FlatButton {
-                                objectName: "bargeInOff"
-                                label: qsTr("Wait until it's done")
-                                checked: !voice.bargeIn
-                                onClicked: voice.bargeIn = false
-                            }
-                            FlatButton {
-                                objectName: "bargeInOn"
-                                label: qsTr("Let me interrupt")
-                                checked: voice.bargeIn
-                                onClicked: voice.bargeIn = true
-                            }
-                        }
-                        Hint { text: qsTr("Interrupting needs headphones: through speakers it hears itself and stops.") }
-
-                        SectionRule {}
-                        SectionHeading { text: qsTr("Gemini key") }
-                        Hint {
-                            objectName: "keyStatus"
-                            Layout.topMargin: 8
-                            color: win.dim
-                            textFormat: Text.StyledText
-                            linkColor: theme.accent
-                            text: voice.keySource === "environment"
-                                  ? qsTr("Comes from GEMINI_API_KEY in the environment, which wins over one saved here.")
-                                  : voice.keySource === "file"
-                                  ? qsTr("Saved in %1. Paste another to replace it.").arg(voice.keyFile)
-                                  : qsTr("None yet. Voice needs one: get it free at <a href=\"%1\">Google AI Studio</a>.")
-                                        .arg("https://aistudio.google.com/apikey")
-                        }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Layout.topMargin: 10
-                            spacing: 8
-
-                            Rectangle {
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: 32
-                                radius: win.smallRadius
-                                color: win.bg
-                                border.color: keyField.activeFocus ? theme.accent : win.line
-
-                                TextInput {
-                                    id: keyField
-                                    objectName: "keyField"
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 10
-                                    verticalAlignment: TextInput.AlignVCenter
-                                    color: win.ink
-                                    selectionColor: theme.accent
-                                    selectedTextColor: theme.accentForeground
+                                Text {
+                                    Layout.preferredWidth: 16
+                                    horizontalAlignment: Text.AlignHCenter
+                                    text: navBtn.modelData.icon
+                                    color: navBtn.selected ? theme.accent : win.dim
                                     font.pixelSize: 13
-                                    font.family: theme.fixedFamily
-                                    echoMode: TextInput.Password
-                                    clip: true
-                                    selectByMouse: true
-                                    onTextEdited: settings.keyMessage = ""
-                                    Keys.onReturnPressed: settings.saveKey()
-                                    Keys.onEnterPressed: settings.saveKey()
-                                    Keys.onEscapePressed: win.dismiss()
-
-                                    Text {
-                                        visible: !keyField.text.length
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: qsTr("Paste a key")
-                                        color: win.faint
-                                        font: keyField.font
-                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: navBtn.modelData.label
+                                    color: navBtn.selected ? win.ink : (navArea.containsMouse ? win.ink : win.dim)
+                                    font.pixelSize: 13
+                                    font.weight: navBtn.selected ? Font.DemiBold : Font.Medium
+                                }
+                                Rectangle {
+                                    visible: navBtn.showUpdateDot || navBtn.showSupDot || navBtn.showSyncDot
+                                    width: 6; height: 6; radius: 3
+                                    color: navBtn.dotColor
                                 }
                             }
-                            FlatButton {
-                                objectName: "saveKey"
-                                label: qsTr("Save")
-                                primary: keyField.text.length > 0
-                                enabled: keyField.text.length > 0
-                                onClicked: settings.saveKey()
+
+                            MouseArea {
+                                id: navArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: settings.selectTab(navBtn.modelData.id)
                             }
-                        }
-                        Hint {
-                            objectName: "keyMessage"
-                            visible: settings.keyMessage.length > 0
-                            text: settings.keyMessage
-                            color: settings.keyFailed ? win.amber : win.dim
                         }
                     }
 
-                    // ── Sync tab ──────────────────────────────────────────────
-                    ColumnLayout {
-                        id: syncTab
-                        objectName: "settingsPanel:sync"
+                    Item { Layout.fillHeight: true }
+
+                    Rectangle {
                         Layout.fillWidth: true
-                        visible: settings.activeTab === "sync"
+                        implicitHeight: 1
+                        color: win.line
+                        Layout.bottomMargin: 6
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 8
+                        Layout.rightMargin: 8
+                        Layout.bottomMargin: 2
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("Crew %1").arg(updater.currentLabel)
+                            color: win.faint
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            text: updater.platformLabel
+                            color: win.faint
+                            font.pixelSize: 11
+                        }
+                    }
+                }
+            }
+
+            // Right detail pane
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 0
+
+                // Pane header
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 48
+                    color: "transparent"
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 20
+                        anchors.rightMargin: 16
+                        Text {
+                            Layout.fillWidth: true
+                            text: settings.tabTitle(settings.activeTab)
+                            color: win.ink
+                            font.pixelSize: 15
+                            font.weight: Font.DemiBold
+                        }
+                        FlatButton {
+                            objectName: "settingsDone"
+                            implicitHeight: 28
+                            label: qsTr("Done")
+                            onClicked: win.dismiss()
+                        }
+                    }
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: win.line
+                    }
+                }
+
+                // Scrollable body
+                Flickable {
+                    id: flick
+                    objectName: "settingsFlick"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    contentHeight: content.implicitHeight + 36
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    ColumnLayout {
+                        id: content
+                        x: 20
+                        y: 16
+                        width: flick.width - 40
                         spacing: 0
 
-                        Hint {
-                            objectName: "syncStatus"
-                            Layout.topMargin: 4
-                            color: win.dim
-                            text: sync.signedIn
-                                  ? (sync.email.length
-                                     ? qsTr("Signed in as %1 at %2.").arg(sync.email).arg(sync.hubUrl)
-                                     : qsTr("Connected to %1.").arg(sync.hubUrl))
-                                  : sync.signingIn
-                                  ? qsTr("Finish signing in in your browser…")
-                                  : qsTr("Sync your list of computers across devices using a Crew hub.")
-                        }
-
-                        // Signed-out controls: hub URL, browser sign-in, or direct bearer token.
+                        // ══════════════════════════════════════════════════
+                        // GENERAL (Workspace + Updates)
+                        // ══════════════════════════════════════════════════
                         ColumnLayout {
+                            id: generalTab
+                            objectName: "settingsPanel:general"
                             Layout.fillWidth: true
-                            visible: !sync.signedIn
+                            visible: settings.activeTab === "general"
                             spacing: 0
 
-                            FieldLabel { text: qsTr("Hub URL") }
-                            Rectangle {
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: 32
-                                radius: win.smallRadius
-                                color: win.bg
-                                border.color: hubUrlField.activeFocus ? theme.accent : win.line
-
-                                TextInput {
-                                    id: hubUrlField
-                                    objectName: "hubUrlField"
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 10
-                                    verticalAlignment: TextInput.AlignVCenter
-                                    color: win.ink
-                                    selectionColor: theme.accent
-                                    selectedTextColor: theme.accentForeground
-                                    font.pixelSize: 13
-                                    font.family: theme.fixedFamily
-                                    clip: true
-                                    selectByMouse: true
-                                    onTextEdited: settings.syncMessage = ""
-                                    Keys.onReturnPressed: settings.showTokenField ? settings.saveToken() : settings.startSignIn()
-                                    Keys.onEnterPressed: settings.showTokenField ? settings.saveToken() : settings.startSignIn()
-                                    Keys.onEscapePressed: win.dismiss()
-
-                                    Text {
-                                        visible: !hubUrlField.text.length
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: "https://crew.example.com"
-                                        color: win.faint
-                                        font: hubUrlField.font
-                                    }
-                                }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Layout.topMargin: 10
-                                spacing: 8
-
-                                FlatButton {
-                                    objectName: "syncSignIn"
-                                    primary: !sync.signingIn && hubUrlField.text.trim().length > 0
-                                    enabled: sync.signingIn || hubUrlField.text.trim().length > 0
-                                    label: sync.signingIn ? qsTr("Cancel") : qsTr("Sign in")
-                                    onClicked: sync.signingIn ? sync.cancelSignIn() : settings.startSignIn()
-                                }
-                                FlatButton {
-                                    objectName: "syncUseToken"
-                                    checked: settings.showTokenField
-                                    label: qsTr("Use a token")
-                                    onClicked: {
-                                        settings.showTokenField = !settings.showTokenField
-                                        if (settings.showTokenField)
-                                            tokenField.forceActiveFocus()
-                                    }
-                                }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Layout.topMargin: 10
-                                visible: settings.showTokenField
-                                spacing: 8
-
-                                Rectangle {
+                            CardTitle { Layout.topMargin: 0; text: qsTr("Workspace") }
+                            Card {
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 32
-                                    radius: win.smallRadius
-                                    color: win.bg
-                                    border.color: tokenField.activeFocus ? theme.accent : win.line
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
 
-                                    TextInput {
-                                        id: tokenField
-                                        objectName: "syncTokenField"
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 10
-                                        anchors.rightMargin: 10
-                                        verticalAlignment: TextInput.AlignVCenter
-                                        color: win.ink
-                                        selectionColor: theme.accent
-                                        selectedTextColor: theme.accentForeground
-                                        font.pixelSize: 13
-                                        font.family: theme.fixedFamily
-                                        echoMode: TextInput.Password
-                                        clip: true
-                                        selectByMouse: true
-                                        onTextEdited: settings.syncMessage = ""
-                                        Keys.onReturnPressed: settings.saveToken()
-                                        Keys.onEnterPressed: settings.saveToken()
-                                        Keys.onEscapePressed: win.dismiss()
-
-                                        Text {
-                                            visible: !tokenField.text.length
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: qsTr("Paste a bearer token")
-                                            color: win.faint
-                                            font: tokenField.font
+                                    RowLabels {
+                                        title: qsTr("Tab layout")
+                                        subtitle: qsTr("Show agents across the top bar or in a left sidebar")
+                                    }
+                                    SegmentedBar {
+                                        SegmentItem {
+                                            objectName: "tabsHorizontal"
+                                            label: qsTr("Horizontal")
+                                            checked: backend.tabLayout === "horizontal"
+                                            onClicked: backend.tabLayout = "horizontal"
+                                        }
+                                        SegmentItem {
+                                            objectName: "tabsVertical"
+                                            label: qsTr("Sidebar")
+                                            checked: backend.tabLayout !== "horizontal"
+                                            onClicked: backend.tabLayout = "vertical"
                                         }
                                     }
                                 }
-                                FlatButton {
-                                    objectName: "syncSaveToken"
-                                    label: qsTr("Save")
-                                    primary: hubUrlField.text.trim().length > 0 && tokenField.text.trim().length > 0
-                                    enabled: hubUrlField.text.trim().length > 0 && tokenField.text.trim().length > 0
-                                    onClicked: settings.saveToken()
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 8
+
+                                    RowLabels {
+                                        title: qsTr("Terminal text size")
+                                        subtitle: qsTr("Also %1 and %2.").arg(win.keyLabel("Ctrl+=")).arg(win.keyLabel("Ctrl+-"))
+                                    }
+                                    FlatButton {
+                                        implicitHeight: 28
+                                        label: qsTr("Reset")
+                                        visible: backend.fontSize !== 14
+                                        onClicked: backend.fontSize = 14
+                                    }
+                                    Rectangle {
+                                        implicitWidth: 104
+                                        implicitHeight: 28
+                                        radius: win.smallRadius + 1
+                                        color: settings.segBg
+                                        border.width: 1
+                                        border.color: win.line
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            spacing: 0
+                                            Item {
+                                                objectName: "smaller"
+                                                Layout.preferredWidth: 30
+                                                Layout.fillHeight: true
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "−"
+                                                    color: backend.fontSize > 9 ? win.ink : win.faint
+                                                    font.pixelSize: 14
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    enabled: backend.fontSize > 9
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: backend.fontSize = backend.fontSize - 1
+                                                }
+                                            }
+                                            Rectangle { Layout.fillHeight: true; width: 1; color: win.line }
+                                            Text {
+                                                objectName: "fontSize"
+                                                Layout.fillWidth: true
+                                                horizontalAlignment: Text.AlignHCenter
+                                                text: backend.fontSize
+                                                color: win.ink
+                                                font.pixelSize: 12
+                                                font.family: theme.fixedFamily
+                                            }
+                                            Rectangle { Layout.fillHeight: true; width: 1; color: win.line }
+                                            Item {
+                                                objectName: "larger"
+                                                Layout.preferredWidth: 30
+                                                Layout.fillHeight: true
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "+"
+                                                    color: backend.fontSize < 32 ? win.ink : win.faint
+                                                    font.pixelSize: 14
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    enabled: backend.fontSize < 32
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: backend.fontSize = backend.fontSize + 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 8
+
+                                    RowLabels { title: qsTr("Scroll speed") }
+                                    FlatButton {
+                                        implicitHeight: 28
+                                        label: qsTr("Reset")
+                                        visible: Math.abs(backend.scrollSpeed - 1.0) > 0.01
+                                        onClicked: backend.scrollSpeed = 1.0
+                                    }
+                                    Rectangle {
+                                        implicitWidth: 104
+                                        implicitHeight: 28
+                                        radius: win.smallRadius + 1
+                                        color: settings.segBg
+                                        border.width: 1
+                                        border.color: win.line
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            spacing: 0
+                                            Item {
+                                                objectName: "slowerScroll"
+                                                Layout.preferredWidth: 30
+                                                Layout.fillHeight: true
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "−"
+                                                    color: backend.scrollSpeed > 0.251 ? win.ink : win.faint
+                                                    font.pixelSize: 14
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    enabled: backend.scrollSpeed > 0.251
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: backend.scrollSpeed = Math.round((backend.scrollSpeed - 0.25) * 100) / 100
+                                                }
+                                            }
+                                            Rectangle { Layout.fillHeight: true; width: 1; color: win.line }
+                                            Text {
+                                                objectName: "scrollSpeed"
+                                                Layout.fillWidth: true
+                                                horizontalAlignment: Text.AlignHCenter
+                                                text: backend.scrollSpeed.toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1") + "×"
+                                                color: win.ink
+                                                font.pixelSize: 12
+                                                font.family: theme.fixedFamily
+                                            }
+                                            Rectangle { Layout.fillHeight: true; width: 1; color: win.line }
+                                            Item {
+                                                objectName: "fasterScroll"
+                                                Layout.preferredWidth: 30
+                                                Layout.fillHeight: true
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "+"
+                                                    color: backend.scrollSpeed < 4.999 ? win.ink : win.faint
+                                                    font.pixelSize: 14
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    enabled: backend.scrollSpeed < 4.999
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: backend.scrollSpeed = Math.round((backend.scrollSpeed + 0.25) * 100) / 100
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            CardTitle { text: qsTr("Updates") }
+                            Card {
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Release channel")
+                                        subtitle: qsTr("Stable gets tagged releases. Edge follows master builds.")
+                                    }
+                                    SegmentedBar {
+                                        SegmentItem {
+                                            objectName: "channelStable"
+                                            label: qsTr("Stable")
+                                            checked: updater.channel !== "edge"
+                                            onClicked: updater.channel = "stable"
+                                        }
+                                        SegmentItem {
+                                            objectName: "channelEdge"
+                                            label: qsTr("Edge")
+                                            checked: updater.channel === "edge"
+                                            onClicked: updater.channel = "edge"
+                                        }
+                                    }
+                                }
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Check automatically")
+                                        subtitle: updater.channel === "edge"
+                                            ? qsTr("Checks every 5 minutes on Edge · agents stay running on restart.")
+                                            : qsTr("Checks every 4 hours on Stable · agents stay running on restart.")
+                                    }
+                                    ToggleSwitch {
+                                        objectName: "autoCheckUpdates"
+                                        description: qsTr("Check automatically")
+                                        checked: updater.autoCheck
+                                        onToggled: updater.autoCheck = !updater.autoCheck
+                                    }
+                                }
+                                RowDivider {}
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 8
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+                                            Text {
+                                                objectName: "installedVersion"
+                                                text: qsTr("Crew %1").arg(updater.currentLabel)
+                                                color: win.ink
+                                                font.pixelSize: 13
+                                                font.weight: Font.Medium
+                                            }
+                                            Text {
+                                                objectName: "updateStatus"
+                                                Layout.fillWidth: true
+                                                visible: text.length > 0
+                                                text: updater.state === "error" ? updater.error
+                                                    : updater.state === "upToDate" ? qsTr("You're up to date.")
+                                                    : updater.state === "available" ? qsTr("Update available: %1").arg(updater.availableLabel)
+                                                    : updater.state === "ready" ? qsTr("Ready to install: %1").arg(updater.availableLabel)
+                                                    : updater.state === "downloading" ? qsTr("Downloading %1…").arg(updater.availableLabel)
+                                                    : updater.state === "installing" ? qsTr("Installing %1…").arg(updater.availableLabel)
+                                                    : qsTr("Your agents keep running in crewd while Crew restarts.")
+                                                color: updater.state === "error" ? win.danger
+                                                     : updater.updateAvailable ? theme.accent : win.faint
+                                                font.pixelSize: 12
+                                                wrapMode: Text.Wrap
+                                            }
+                                        }
+                                        FlatButton {
+                                            objectName: "checkUpdatesButton"
+                                            implicitHeight: 28
+                                            label: updater.state === "checking" ? qsTr("Checking…") : qsTr("Check for updates")
+                                            enabled: updater.state !== "checking" && updater.state !== "downloading"
+                                                     && updater.state !== "installing"
+                                            onClicked: updater.check(true)
+                                        }
+                                        FlatButton {
+                                            objectName: "installUpdateButton"
+                                            implicitHeight: 28
+                                            visible: updater.updateAvailable
+                                            primary: true
+                                            enabled: updater.state !== "downloading" && updater.state !== "installing"
+                                            label: updater.state === "downloading"
+                                                ? qsTr("Downloading… %1%").arg(Math.round(updater.downloadProgress * 100))
+                                                : updater.state === "installing" ? qsTr("Installing…")
+                                                : updater.canAutoInstall ? qsTr("Update & restart")
+                                                : qsTr("Download release")
+                                            onClicked: updater.downloadAndInstall()
+                                        }
+                                    }
+                                    Text {
+                                        objectName: "updateNotes"
+                                        Layout.fillWidth: true
+                                        visible: updater.updateAvailable && updater.releaseNotes.length > 0
+                                        text: updater.releaseNotes
+                                        color: win.dim
+                                        font.pixelSize: 12
+                                        wrapMode: Text.Wrap
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        visible: !updater.canAutoInstall && updater.installHint.length > 0
+                                        text: updater.installHint
+                                        color: win.faint
+                                        font.pixelSize: 12
+                                        wrapMode: Text.Wrap
+                                    }
                                 }
                             }
                         }
 
-                        // Signed-in controls: sync now, sign out, migration, and self-add.
+                        // ══════════════════════════════════════════════════
+                        // SUPERVISOR (Engine + History)
+                        // ══════════════════════════════════════════════════
                         ColumnLayout {
+                            id: supervisorTab
+                            objectName: "settingsPanel:supervisor"
                             Layout.fillWidth: true
-                            visible: sync.signedIn
-                            spacing: 12
+                            visible: settings.activeTab === "supervisor"
+                            spacing: 0
 
-                            RowLayout {
-                                Layout.topMargin: 12
-                                spacing: 8
+                            CardTitle { Layout.topMargin: 0; text: qsTr("Engine") }
+                            Card {
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 10
 
-                                FlatButton {
-                                    objectName: "syncNow"
-                                    label: sync.syncing ? qsTr("Syncing…") : qsTr("Sync now")
-                                    enabled: !sync.syncing
-                                    onClicked: sync.syncNow()
+                                    RowLabels {
+                                        title: qsTr("Runs on")
+                                        subtitle: qsTr("Primary computer that runs Supervisor & keeps shared history")
+                                    }
+                                    StatusPill {
+                                        label: backend.historyState === "connected" ? qsTr("Connected")
+                                             : backend.historyState === "old" ? qsTr("Needs update")
+                                             : qsTr("Offline")
+                                        dotColor: backend.historyState === "connected" ? theme.colors.green : win.amber
+                                    }
+                                    FlatButton {
+                                        id: primaryButton
+                                        objectName: "primaryComputerButton"
+                                        implicitHeight: 28
+                                        label: (backend.supervisorPrimary === "" ? qsTr("This computer") : backend.historyComputer) + "  ▾"
+                                        onClicked: primaryMenu.popup(primaryButton, primaryButton.width - primaryMenu.width, primaryButton.height + 4)
+                                    }
                                 }
-                                FlatButton {
-                                    objectName: "syncSignOut"
-                                    label: qsTr("Sign out")
-                                    onClicked: {
-                                        settings.syncMessage = ""
-                                        sync.signOut()
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Agent CLI")
+                                        subtitle: qsTr("Uses your installed CLI & sign-in, restricted to Crew fleet tools")
+                                    }
+                                    SegmentedBar {
+                                        SegmentItem {
+                                            objectName: "supervisorAgent:claude"
+                                            label: "Claude Code"
+                                            checked: backend.supervisorAgent === "claude"
+                                            onClicked: backend.supervisorAgent = "claude"
+                                        }
+                                        SegmentItem {
+                                            objectName: "supervisorAgent:codex"
+                                            label: "Codex"
+                                            checked: backend.supervisorAgent === "codex"
+                                            onClicked: backend.supervisorAgent = "codex"
+                                        }
+                                        SegmentItem {
+                                            objectName: "supervisorAgent:agy"
+                                            label: "Antigravity"
+                                            checked: backend.supervisorAgent === "agy"
+                                            onClicked: backend.supervisorAgent = "agy"
+                                        }
+                                    }
+                                }
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Model override")
+                                        subtitle: qsTr("Leave blank to use the CLI's default model")
+                                    }
+                                    Rectangle {
+                                        Layout.preferredWidth: 196
+                                        Layout.preferredHeight: 30
+                                        radius: win.smallRadius + 1
+                                        color: settings.fieldBg
+                                        border.width: 1
+                                        border.color: supervisorModelField.activeFocus ? theme.accent : settings.lineStrong
+                                        TextInput {
+                                            id: supervisorModelField
+                                            objectName: "supervisorModelField"
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 10
+                                            anchors.rightMargin: 10
+                                            verticalAlignment: TextInput.AlignVCenter
+                                            color: win.ink
+                                            selectionColor: theme.accent
+                                            selectedTextColor: theme.accentForeground
+                                            font.pixelSize: 13
+                                            font.family: theme.fixedFamily
+                                            clip: true
+                                            selectByMouse: true
+                                            text: backend.supervisorModel
+                                            onEditingFinished: backend.supervisorModel = text
+                                            Keys.onReturnPressed: { backend.supervisorModel = text; focus = false }
+                                            Keys.onEnterPressed: { backend.supervisorModel = text; focus = false }
+                                            Keys.onEscapePressed: win.dismiss()
+                                        }
+                                        Text {
+                                            anchors.fill: supervisorModelField
+                                            verticalAlignment: Text.AlignVCenter
+                                            visible: !supervisorModelField.text.length
+                                            text: qsTr("CLI default")
+                                            color: win.faint
+                                            font.pixelSize: 13
+                                            font.family: theme.fixedFamily
+                                        }
+                                    }
+                                }
+                                RowDivider {
+                                    visible: backend.supervisorState === "error" || backend.supervisorState === "thinking"
+                                             || backend.supervisorState === "old" || backend.supervisorState === "offline"
+                                }
+                                Text {
+                                    objectName: "supervisorAgentHint"
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    visible: backend.supervisorState === "error" || backend.supervisorState === "thinking"
+                                             || backend.supervisorState === "old" || backend.supervisorState === "offline"
+                                    text: backend.supervisorState === "error" && backend.supervisorError.length > 0
+                                          ? backend.supervisorError
+                                          : backend.supervisorState === "thinking"
+                                          ? qsTr("Supervisor is thinking on %1…").arg(backend.historyComputer)
+                                          : backend.supervisorState === "old"
+                                          ? qsTr("%1's crewd is too old to run the headless Supervisor. Update it from the Sync tab.").arg(backend.historyComputer)
+                                          : qsTr("%1 isn't connected.").arg(backend.historyComputer)
+                                    color: backend.supervisorState === "error" ? win.danger
+                                         : backend.supervisorState === "old" || backend.supervisorState === "offline" ? win.amber
+                                         : win.dim
+                                    font.pixelSize: 12
+                                    wrapMode: Text.Wrap
+                                }
+                            }
+
+                            CardTitle { text: qsTr("History") }
+                            Card {
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 10
+
+                                    RowLabels {
+                                        objectName: "historyHint"
+                                        title: backend.supervisorPrimary === ""
+                                               ? qsTr("Kept on this computer")
+                                               : qsTr("Shared stream on %1").arg(backend.historyComputer)
+                                        subtitle: (backend.supervisorPrimary === "" && backend.historyState === "connected"
+                                                   ? qsTr("For this computer's windows only. Pick an always-on computer above to share across devices.")
+                                                   : backend.historyState === "connected"
+                                                   ? qsTr("Synced across every desktop window and iPhone.")
+                                                   : backend.historyState === "old"
+                                                   ? qsTr("%1's crewd is too old to keep history.").arg(backend.historyComputer)
+                                                   : qsTr("%1 isn't connected. What's new is saved here until it's back.").arg(backend.historyComputer))
+                                        subtitleColor: backend.historyState === "connected" ? win.faint : win.amber
+                                    }
+                                    FlatButton {
+                                        visible: clearHistory.armed
+                                        implicitHeight: 28
+                                        label: qsTr("Keep it")
+                                        onClicked: clearHistory.armed = false
+                                    }
+                                    FlatButton {
+                                        id: clearHistory
+                                        objectName: "historyClear"
+                                        implicitHeight: 28
+                                        property bool armed: false
+                                        label: armed ? qsTr("Clear it for every device") : qsTr("Clear history…")
+                                        primary: armed
+                                        onClicked: {
+                                            if (armed)
+                                                backend.clearSupervisorHistory()
+                                            armed = !armed
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ══════════════════════════════════════════════════
+                        // VOICE (Speech + Gemini Live key)
+                        // ══════════════════════════════════════════════════
+                        ColumnLayout {
+                            id: voiceTab
+                            objectName: "settingsPanel:voice"
+                            Layout.fillWidth: true
+                            visible: settings.activeTab === "voice"
+                            spacing: 0
+
+                            CardTitle { Layout.topMargin: 0; text: qsTr("Speech") }
+                            Card {
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 8
+
+                                    RowLabels {
+                                        title: qsTr("Voice")
+                                        subtitle: qsTr("Click any voice to select and play a sample")
+                                    }
+                                    GridLayout {
+                                        Layout.fillWidth: true
+                                        columns: 4
+                                        columnSpacing: 6
+                                        rowSpacing: 6
+                                        Repeater {
+                                            model: voice.voices
+                                            delegate: Rectangle {
+                                                id: voiceChip
+                                                required property string modelData
+                                                readonly property bool chosen: voice.voiceName === modelData
+                                                readonly property bool playing: voice.previewing === modelData
+                                                objectName: "voice:" + modelData
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: 30
+                                                radius: win.smallRadius + 1
+                                                color: chosen ? Qt.alpha(theme.accent, 0.14)
+                                                     : chipArea.containsMouse ? Qt.alpha(win.ink, 0.05) : settings.fieldBg
+                                                border.width: 1
+                                                border.color: chosen ? Qt.alpha(theme.accent, 0.55) : win.line
+
+                                                RowLayout {
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 9
+                                                    anchors.rightMargin: 9
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        text: voiceChip.modelData
+                                                        color: voiceChip.chosen ? win.ink : (chipArea.containsMouse ? win.ink : win.dim)
+                                                        font.pixelSize: 12
+                                                        font.weight: voiceChip.chosen ? Font.DemiBold : Font.Medium
+                                                        elide: Text.ElideRight
+                                                    }
+                                                    Text {
+                                                        text: voiceChip.chosen || voiceChip.playing ? "♪" : "▶"
+                                                        color: voiceChip.chosen ? theme.accent : win.faint
+                                                        font.pixelSize: voiceChip.chosen || voiceChip.playing ? 12 : 9
+                                                    }
+                                                }
+                                                MouseArea {
+                                                    id: chipArea
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: voice.voiceName === voiceChip.modelData
+                                                               ? voice.preview(voiceChip.modelData)
+                                                               : voice.voiceName = voiceChip.modelData
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Language and accent")
+                                        subtitle: qsTr("Spoken output and speech recognition language")
+                                    }
+                                    FlatButton {
+                                        id: languageButton
+                                        objectName: "languageButton"
+                                        implicitHeight: 28
+                                        label: (voice.language.length ? voice.languageName(voice.language)
+                                                                      : qsTr("Automatic: %1").arg(voice.languageName(voice.automaticLanguage)))
+                                               + "  ▾"
+                                        onClicked: languageMenu.popup(languageButton, languageButton.width - languageMenu.width, languageButton.height + 4)
+                                    }
+                                }
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Allow interrupting (Headphones)")
+                                        subtitle: qsTr("Keep off on speakers so Supervisor doesn't hear itself")
+                                    }
+                                    ToggleSwitch {
+                                        objectName: "bargeInToggle"
+                                        description: qsTr("Allow interrupting (Headphones)")
+                                        checked: voice.bargeIn
+                                        onToggled: voice.bargeIn = !voice.bargeIn
                                     }
                                 }
                             }
 
-                            Rectangle {
-                                objectName: "migrateBanner"
-                                Layout.fillWidth: true
-                                visible: backend.canMigrate
-                                implicitHeight: migrateColumn.implicitHeight + 24
-                                radius: win.smallRadius
-                                color: win.bg
-                                border.color: win.line
-
+                            CardTitle { text: qsTr("Gemini Live API key") }
+                            Card {
                                 ColumnLayout {
-                                    id: migrateColumn
-                                    anchors.fill: parent
-                                    anchors.margins: 12
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
                                     spacing: 8
 
-                                    Text {
+                                    RowLabels {
+                                        objectName: "keyStatus"
+                                        title: qsTr("Optional — only needed for voice")
+                                        subtitle: voice.keySource === "environment"
+                                              ? qsTr("Comes from GEMINI_API_KEY in the environment, which wins over one saved here.")
+                                              : voice.keySource === "file"
+                                              ? qsTr("Saved in %1 · typed chat runs without a key.").arg(voice.keyFile)
+                                              : qsTr("None yet. Voice needs one: get it free at <a href=\"%1\">Google AI Studio</a>.").arg("https://aistudio.google.com/apikey")
+                                        subtitleFormat: Text.StyledText
+                                    }
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        text: qsTr("Your hub has no computers yet. Upload the ones from this window?")
-                                        color: win.ink
-                                        font.pixelSize: 13
+                                        spacing: 8
+
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 30
+                                            radius: win.smallRadius + 1
+                                            color: settings.fieldBg
+                                            border.width: 1
+                                            border.color: keyField.activeFocus ? theme.accent : settings.lineStrong
+
+                                            TextInput {
+                                                id: keyField
+                                                objectName: "keyField"
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 10
+                                                verticalAlignment: TextInput.AlignVCenter
+                                                color: win.ink
+                                                selectionColor: theme.accent
+                                                selectedTextColor: theme.accentForeground
+                                                font.pixelSize: 13
+                                                font.family: theme.fixedFamily
+                                                echoMode: TextInput.Password
+                                                clip: true
+                                                selectByMouse: true
+                                                onTextEdited: settings.keyMessage = ""
+                                                Keys.onReturnPressed: settings.saveKey()
+                                                Keys.onEnterPressed: settings.saveKey()
+                                                Keys.onEscapePressed: win.dismiss()
+
+                                                Text {
+                                                    visible: !keyField.text.length
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: voice.hasKey ? qsTr("Paste a new key to replace…") : qsTr("Paste a key")
+                                                    color: win.faint
+                                                    font: keyField.font
+                                                }
+                                            }
+                                        }
+                                        FlatButton {
+                                            objectName: "saveKey"
+                                            implicitHeight: 30
+                                            label: qsTr("Save")
+                                            primary: keyField.text.length > 0
+                                            enabled: keyField.text.length > 0
+                                            onClicked: settings.saveKey()
+                                        }
+                                    }
+                                    Text {
+                                        objectName: "keyMessage"
+                                        Layout.fillWidth: true
+                                        visible: settings.keyMessage.length > 0
+                                        text: settings.keyMessage
+                                        color: settings.keyFailed ? win.amber : win.dim
+                                        font.pixelSize: 12
                                         wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+                        }
+
+                        // ══════════════════════════════════════════════════
+                        // AGENTS (Agent-to-agent messaging & safety)
+                        // ══════════════════════════════════════════════════
+                        ColumnLayout {
+                            id: agentsTab
+                            objectName: "settingsPanel:agents"
+                            Layout.fillWidth: true
+                            visible: settings.activeTab === "agents"
+                            spacing: 0
+
+                            CardTitle { Layout.topMargin: 0; text: qsTr("Agent-to-agent messaging") }
+                            Card {
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Ask before delivering messages")
+                                        subtitle: qsTr("Review crewd --send messages as decision cards in Supervisor")
+                                    }
+                                    ToggleSwitch {
+                                        objectName: "agentMessagesToggle"
+                                        description: qsTr("Ask before delivering messages")
+                                        checked: backend.askBeforeAgentMessages
+                                        onToggled: backend.askBeforeAgentMessages = !backend.askBeforeAgentMessages
+                                    }
+                                }
+                                RowDivider {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+
+                                    RowLabels {
+                                        title: qsTr("Always gated automatically")
+                                        subtitle: qsTr("Bursts, destructive commands, closing running agents, restarting busy agents, or messages to Auto (skip-permissions) agents always ask first.")
+                                    }
+                                }
+                            }
+                        }
+
+                        // ══════════════════════════════════════════════════
+                        // SYNC (Crew Sync Hub)
+                        // ══════════════════════════════════════════════════
+                        ColumnLayout {
+                            id: syncTab
+                            objectName: "settingsPanel:sync"
+                            Layout.fillWidth: true
+                            visible: settings.activeTab === "sync"
+                            spacing: 0
+
+                            CardTitle { Layout.topMargin: 0; text: qsTr("Crew Sync Hub") }
+                            Card {
+                                // Signed-in view
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    visible: sync.signedIn
+                                    spacing: 0
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.margins: 12
+                                        Layout.leftMargin: 14
+                                        Layout.rightMargin: 14
+                                        spacing: 10
+
+                                        RowLabels {
+                                            objectName: "syncStatus"
+                                            title: sync.email.length ? sync.email : sync.hubUrl
+                                            subtitle: sync.email.length
+                                                ? qsTr("Connected to %1").arg(sync.hubUrl)
+                                                : qsTr("Connected")
+                                        }
+                                        StatusPill {
+                                            label: sync.syncing ? qsTr("Syncing…") : qsTr("Synced")
+                                            dotColor: sync.error.length > 0 ? win.amber : theme.colors.green
+                                        }
+                                    }
+                                    RowDivider {}
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.margins: 12
+                                        Layout.leftMargin: 14
+                                        Layout.rightMargin: 14
+                                        spacing: 8
+
+                                        RowLabels {
+                                            title: qsTr("Directory & preferences")
+                                            subtitle: qsTr("Syncs your computers and settings across desktop & iPhone")
+                                        }
+                                        FlatButton {
+                                            objectName: "syncNow"
+                                            implicitHeight: 28
+                                            label: sync.syncing ? qsTr("Syncing…") : qsTr("Sync now")
+                                            enabled: !sync.syncing
+                                            onClicked: sync.syncNow()
+                                        }
+                                        FlatButton {
+                                            objectName: "syncSignOut"
+                                            implicitHeight: 28
+                                            label: qsTr("Sign out")
+                                            onClicked: {
+                                                settings.syncMessage = ""
+                                                sync.signOut()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Signed-out view
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    visible: !sync.signedIn
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 10
+
+                                    RowLabels {
+                                        title: sync.signingIn ? qsTr("Finish signing in in your browser…") : qsTr("Connect to a Crew hub")
+                                        subtitle: qsTr("Sync your list of computers and preferences across devices.")
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 30
+                                        radius: win.smallRadius + 1
+                                        color: settings.fieldBg
+                                        border.width: 1
+                                        border.color: hubUrlField.activeFocus ? theme.accent : settings.lineStrong
+
+                                        TextInput {
+                                            id: hubUrlField
+                                            objectName: "hubUrlField"
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 10
+                                            anchors.rightMargin: 10
+                                            verticalAlignment: TextInput.AlignVCenter
+                                            color: win.ink
+                                            selectionColor: theme.accent
+                                            selectedTextColor: theme.accentForeground
+                                            font.pixelSize: 13
+                                            font.family: theme.fixedFamily
+                                            clip: true
+                                            selectByMouse: true
+                                            onTextEdited: settings.syncMessage = ""
+                                            Keys.onReturnPressed: settings.showTokenField ? settings.saveToken() : settings.startSignIn()
+                                            Keys.onEnterPressed: settings.showTokenField ? settings.saveToken() : settings.startSignIn()
+                                            Keys.onEscapePressed: win.dismiss()
+
+                                            Text {
+                                                visible: !hubUrlField.text.length
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "https://crew.example.com"
+                                                color: win.faint
+                                                font: hubUrlField.font
+                                            }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        FlatButton {
+                                            objectName: "syncSignIn"
+                                            implicitHeight: 28
+                                            primary: !sync.signingIn && hubUrlField.text.trim().length > 0
+                                            enabled: sync.signingIn || hubUrlField.text.trim().length > 0
+                                            label: sync.signingIn ? qsTr("Cancel") : qsTr("Sign in")
+                                            onClicked: sync.signingIn ? sync.cancelSignIn() : settings.startSignIn()
+                                        }
+                                        FlatButton {
+                                            objectName: "syncUseToken"
+                                            implicitHeight: 28
+                                            checked: settings.showTokenField
+                                            label: qsTr("Use a token")
+                                            onClicked: {
+                                                settings.showTokenField = !settings.showTokenField
+                                                if (settings.showTokenField)
+                                                    tokenField.forceActiveFocus()
+                                            }
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: settings.showTokenField
+                                        spacing: 8
+
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 30
+                                            radius: win.smallRadius + 1
+                                            color: settings.fieldBg
+                                            border.width: 1
+                                            border.color: tokenField.activeFocus ? theme.accent : settings.lineStrong
+
+                                            TextInput {
+                                                id: tokenField
+                                                objectName: "syncTokenField"
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 10
+                                                verticalAlignment: TextInput.AlignVCenter
+                                                color: win.ink
+                                                selectionColor: theme.accent
+                                                selectedTextColor: theme.accentForeground
+                                                font.pixelSize: 13
+                                                font.family: theme.fixedFamily
+                                                echoMode: TextInput.Password
+                                                clip: true
+                                                selectByMouse: true
+                                                onTextEdited: settings.syncMessage = ""
+                                                Keys.onReturnPressed: settings.saveToken()
+                                                Keys.onEnterPressed: settings.saveToken()
+                                                Keys.onEscapePressed: win.dismiss()
+
+                                                Text {
+                                                    visible: !tokenField.text.length
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: qsTr("Paste a bearer token")
+                                                    color: win.faint
+                                                    font: tokenField.font
+                                                }
+                                            }
+                                        }
+                                        FlatButton {
+                                            objectName: "syncSaveToken"
+                                            implicitHeight: 30
+                                            label: qsTr("Save")
+                                            primary: hubUrlField.text.trim().length > 0 && tokenField.text.trim().length > 0
+                                            enabled: hubUrlField.text.trim().length > 0 && tokenField.text.trim().length > 0
+                                            onClicked: settings.saveToken()
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Conditional migration banner
+                            Card {
+                                objectName: "migrateBanner"
+                                visible: sync.signedIn && backend.canMigrate
+                                Layout.topMargin: 12
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Upload local computers")
+                                        subtitle: qsTr("Your hub has no computers yet. Upload the ones from this window?")
                                     }
                                     FlatButton {
                                         objectName: "migrateButton"
+                                        implicitHeight: 28
                                         primary: true
                                         label: qsTr("Upload existing computers")
                                         onClicked: settings.migrateHosts()
@@ -770,40 +1584,34 @@ Rectangle {
                                 }
                             }
 
-                            Rectangle {
+                            // Conditional add-this-computer card
+                            Card {
                                 objectName: "selfAddCard"
-                                Layout.fillWidth: true
-                                visible: backend.needsSelfAdd
-                                implicitHeight: selfAddColumn.implicitHeight + 24
-                                radius: win.smallRadius
-                                color: win.bg
-                                border.color: win.line
+                                visible: sync.signedIn && backend.needsSelfAdd
+                                Layout.topMargin: 12
 
                                 ColumnLayout {
-                                    id: selfAddColumn
-                                    anchors.fill: parent
-                                    anchors.margins: 12
-                                    spacing: 8
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 10
 
-                                    Text {
-                                        Layout.fillWidth: true
-                                        text: qsTr("This computer isn't in your synced list yet.")
-                                        color: win.ink
-                                        font.pixelSize: 13
-                                        wrapMode: Text.Wrap
+                                    RowLabels {
+                                        title: qsTr("Add this computer")
+                                        subtitle: qsTr("This computer isn't in your synced list yet.")
                                     }
-
                                     RowLayout {
                                         Layout.fillWidth: true
                                         spacing: 8
 
                                         Rectangle {
-                                            Layout.preferredWidth: 160
-                                            Layout.preferredHeight: 32
-                                            radius: win.smallRadius
-                                            color: win.raised
-                                            border.color: selfNameField.activeFocus ? theme.accent : win.line
-
+                                            Layout.preferredWidth: 150
+                                            Layout.preferredHeight: 30
+                                            radius: win.smallRadius + 1
+                                            color: settings.fieldBg
+                                            border.width: 1
+                                            border.color: selfNameField.activeFocus ? theme.accent : settings.lineStrong
                                             TextInput {
                                                 id: selfNameField
                                                 objectName: "selfNameField"
@@ -821,7 +1629,6 @@ Rectangle {
                                                 Keys.onReturnPressed: settings.addSelf()
                                                 Keys.onEnterPressed: settings.addSelf()
                                                 Keys.onEscapePressed: win.dismiss()
-
                                                 Text {
                                                     visible: !selfNameField.text.length
                                                     anchors.verticalCenter: parent.verticalCenter
@@ -831,14 +1638,13 @@ Rectangle {
                                                 }
                                             }
                                         }
-
                                         Rectangle {
                                             Layout.fillWidth: true
-                                            Layout.preferredHeight: 32
-                                            radius: win.smallRadius
-                                            color: win.raised
-                                            border.color: selfAddressField.activeFocus ? theme.accent : win.line
-
+                                            Layout.preferredHeight: 30
+                                            radius: win.smallRadius + 1
+                                            color: settings.fieldBg
+                                            border.width: 1
+                                            border.color: selfAddressField.activeFocus ? theme.accent : settings.lineStrong
                                             TextInput {
                                                 id: selfAddressField
                                                 objectName: "selfAddressField"
@@ -857,7 +1663,6 @@ Rectangle {
                                                 Keys.onReturnPressed: settings.addSelf()
                                                 Keys.onEnterPressed: settings.addSelf()
                                                 Keys.onEscapePressed: win.dismiss()
-
                                                 Text {
                                                     visible: !selfAddressField.text.length
                                                     anchors.verticalCenter: parent.verticalCenter
@@ -867,306 +1672,29 @@ Rectangle {
                                                 }
                                             }
                                         }
-                                    }
-
-                                    FlatButton {
-                                        objectName: "selfAddButton"
-                                        primary: true
-                                        enabled: selfAddressField.text.trim().length > 0
-                                        label: qsTr("Add this computer")
-                                        onClicked: settings.addSelf()
+                                        FlatButton {
+                                            objectName: "selfAddButton"
+                                            implicitHeight: 30
+                                            primary: true
+                                            enabled: selfAddressField.text.trim().length > 0
+                                            label: qsTr("Add")
+                                            onClicked: settings.addSelf()
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        Hint {
-                            objectName: "syncMessage"
-                            visible: settings.syncMessage.length > 0 || sync.error.length > 0
-                            text: settings.syncMessage.length > 0 ? settings.syncMessage : sync.error
-                            color: (settings.syncFailed || sync.error.length > 0) ? win.amber : win.dim
-                        }
-                    }
-
-                    // ── Agents tab ────────────────────────────────────────────
-                    ColumnLayout {
-                        id: agentsTab
-                        objectName: "settingsPanel:agents"
-                        Layout.fillWidth: true
-                        visible: settings.activeTab === "agents"
-                        spacing: 0
-
-                        FieldLabel { Layout.topMargin: 0; text: qsTr("Messages between agents") }
-                        Flow {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            FlatButton {
-                                objectName: "agentMessagesAsk"
-                                label: qsTr("Ask me first")
-                                checked: backend.askBeforeAgentMessages
-                                onClicked: backend.askBeforeAgentMessages = true
-                            }
-                            FlatButton {
-                                objectName: "agentMessagesSend"
-                                label: qsTr("Send without asking")
-                                checked: !backend.askBeforeAgentMessages
-                                onClicked: backend.askBeforeAgentMessages = false
-                            }
-                        }
-                        Hint {
-                            text: qsTr("Agents can ask each other to do things with crewd --send. Messages you need to approve wait in the Supervisor panel. A burst of messages from one agent, or one for an agent running without permission prompts, always waits for you.")
-                        }
-                    }
-
-                    // ── Display tab ───────────────────────────────────────────
-                    ColumnLayout {
-                        id: displayTab
-                        objectName: "settingsPanel:display"
-                        Layout.fillWidth: true
-                        visible: settings.activeTab === "display"
-                        spacing: 0
-
-                        FieldLabel { Layout.topMargin: 0; text: qsTr("Tabs") }
-                        Flow {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            FlatButton {
-                                objectName: "tabsVertical"
-                                label: qsTr("Vertical sidebar")
-                                checked: backend.tabLayout !== "horizontal"
-                                onClicked: backend.tabLayout = "vertical"
-                            }
-                            FlatButton {
-                                objectName: "tabsHorizontal"
-                                label: qsTr("Horizontal bar")
-                                checked: backend.tabLayout === "horizontal"
-                                onClicked: backend.tabLayout = "horizontal"
-                            }
-                        }
-                        Hint {
-                            text: qsTr("Put agents in a sidebar on the left, or in a tab bar across the top.")
-                        }
-
-                        SectionRule {}
-
-                        RowLayout {
-                            Layout.topMargin: 18
-                            spacing: 6
                             Text {
-                                Layout.preferredWidth: 150
-                                text: qsTr("Terminal text size")
-                                color: win.dim
-                                font.pixelSize: 13
-                            }
-                            FlatButton {
-                                objectName: "smaller"
-                                label: "−"
-                                description: qsTr("Smaller text")
-                                implicitWidth: 32
-                                enabled: backend.fontSize > 9
-                                onClicked: backend.fontSize = backend.fontSize - 1
-                            }
-                            Text {
-                                objectName: "fontSize"
-                                Layout.preferredWidth: 36
-                                horizontalAlignment: Text.AlignHCenter
-                                text: backend.fontSize
-                                color: win.ink
-                                font.pixelSize: 13
-                                font.family: theme.fixedFamily
-                            }
-                            FlatButton {
-                                objectName: "larger"
-                                label: "+"
-                                description: qsTr("Larger text")
-                                implicitWidth: 32
-                                enabled: backend.fontSize < 32
-                                onClicked: backend.fontSize = backend.fontSize + 1
-                            }
-                            FlatButton {
-                                Layout.leftMargin: 6
-                                label: qsTr("Usual size")
-                                visible: backend.fontSize !== 14
-                                onClicked: backend.fontSize = 14
-                            }
-                        }
-                        Hint {
-                            text: qsTr("Also %1 and %2.").arg(win.keyLabel("Ctrl+=")).arg(win.keyLabel("Ctrl+-"))
-                        }
-
-                        RowLayout {
-                            Layout.topMargin: 16
-                            spacing: 6
-                            Text {
-                                Layout.preferredWidth: 150
-                                text: qsTr("Scroll speed")
-                                color: win.dim
-                                font.pixelSize: 13
-                            }
-                            FlatButton {
-                                objectName: "slowerScroll"
-                                label: "−"
-                                description: qsTr("Slower scrolling")
-                                implicitWidth: 32
-                                enabled: backend.scrollSpeed > 0.251
-                                onClicked: backend.scrollSpeed = Math.round((backend.scrollSpeed - 0.25) * 100) / 100
-                            }
-                            Text {
-                                objectName: "scrollSpeed"
-                                Layout.preferredWidth: 44
-                                horizontalAlignment: Text.AlignHCenter
-                                text: backend.scrollSpeed.toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1") + "×"
-                                color: win.ink
-                                font.pixelSize: 13
-                                font.family: theme.fixedFamily
-                            }
-                            FlatButton {
-                                objectName: "fasterScroll"
-                                label: "+"
-                                description: qsTr("Faster scrolling")
-                                implicitWidth: 32
-                                enabled: backend.scrollSpeed < 4.999
-                                onClicked: backend.scrollSpeed = Math.round((backend.scrollSpeed + 0.25) * 100) / 100
-                            }
-                            FlatButton {
-                                Layout.leftMargin: 6
-                                label: qsTr("Usual speed")
-                                visible: Math.abs(backend.scrollSpeed - 1.0) > 0.01
-                                onClicked: backend.scrollSpeed = 1.0
-                            }
-                        }
-                    }
-
-                    // ── Updates tab ───────────────────────────────────────────
-                    ColumnLayout {
-                        id: updatesTab
-                        objectName: "settingsPanel:updates"
-                        Layout.fillWidth: true
-                        visible: settings.activeTab === "updates"
-                        spacing: 0
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 10
-                            Text {
-                                objectName: "installedVersion"
-                                text: qsTr("Crew %1").arg(updater.currentLabel)
-                                color: win.ink
-                                font.pixelSize: 15
-                                font.weight: Font.DemiBold
-                            }
-                            Text {
-                                text: updater.platformLabel
-                                color: win.faint
-                                font.pixelSize: 12
-                            }
-                            Item { Layout.fillWidth: true }
-                        }
-
-                        FieldLabel { text: qsTr("Release channel") }
-                        Flow {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            FlatButton {
-                                objectName: "channelStable"
-                                label: qsTr("Stable")
-                                checked: updater.channel !== "edge"
-                                onClicked: updater.channel = "stable"
-                            }
-                            FlatButton {
-                                objectName: "channelEdge"
-                                label: qsTr("Edge")
-                                checked: updater.channel === "edge"
-                                onClicked: updater.channel = "edge"
-                            }
-                        }
-                        Hint {
-                            text: qsTr("Stable gets tagged releases. Edge gets every build from master, often multiple times a day.")
-                        }
-
-                        RowLayout {
-                            Layout.topMargin: 16
-                            spacing: 8
-                            FlatButton {
-                                objectName: "autoCheckUpdates"
-                                label: qsTr("Check automatically")
-                                checked: updater.autoCheck
-                                onClicked: updater.autoCheck = !updater.autoCheck
-                            }
-                            Text {
+                                objectName: "syncMessage"
                                 Layout.fillWidth: true
-                                text: updater.channel === "edge"
-                                    ? qsTr("Checks every 5 minutes on Edge.")
-                                    : qsTr("Checks every 4 hours on Stable.")
-                                color: win.faint
+                                Layout.topMargin: 10
+                                Layout.leftMargin: 4
+                                visible: settings.syncMessage.length > 0 || sync.error.length > 0
+                                text: settings.syncMessage.length > 0 ? settings.syncMessage : sync.error
+                                color: (settings.syncFailed || sync.error.length > 0) ? win.amber : win.dim
                                 font.pixelSize: 12
                                 wrapMode: Text.Wrap
                             }
-                        }
-
-                        SectionRule {}
-
-                        RowLayout {
-                            Layout.topMargin: 18
-                            spacing: 8
-                            FlatButton {
-                                objectName: "checkUpdatesButton"
-                                label: updater.state === "checking" ? qsTr("Checking…") : qsTr("Check for updates")
-                                enabled: updater.state !== "checking" && updater.state !== "downloading"
-                                         && updater.state !== "installing"
-                                onClicked: updater.check(true)
-                            }
-                            FlatButton {
-                                objectName: "installUpdateButton"
-                                visible: updater.updateAvailable
-                                primary: true
-                                enabled: updater.state !== "downloading" && updater.state !== "installing"
-                                label: updater.state === "downloading"
-                                    ? qsTr("Downloading… %1%").arg(Math.round(updater.downloadProgress * 100))
-                                    : updater.state === "installing" ? qsTr("Installing…")
-                                    : updater.canAutoInstall ? qsTr("Update & restart")
-                                    : qsTr("Download release")
-                                onClicked: updater.downloadAndInstall()
-                            }
-                            Item { Layout.fillWidth: true }
-                        }
-
-                        Text {
-                            objectName: "updateStatus"
-                            Layout.fillWidth: true
-                            Layout.topMargin: 12
-                            visible: text.length > 0
-                            text: updater.state === "error" ? updater.error
-                                : updater.state === "upToDate" ? qsTr("You're up to date.")
-                                : updater.state === "available" ? qsTr("Update available: %1").arg(updater.availableLabel)
-                                : updater.state === "ready" ? qsTr("Ready to install: %1").arg(updater.availableLabel)
-                                : updater.state === "downloading" ? qsTr("Downloading %1…").arg(updater.availableLabel)
-                                : updater.state === "installing" ? qsTr("Installing %1…").arg(updater.availableLabel)
-                                : ""
-                            color: updater.state === "error" ? win.danger
-                                 : updater.updateAvailable ? theme.accent : win.dim
-                            font.pixelSize: 13
-                            wrapMode: Text.Wrap
-                        }
-
-                        Text {
-                            objectName: "updateNotes"
-                            Layout.fillWidth: true
-                            Layout.topMargin: 8
-                            visible: updater.updateAvailable && updater.releaseNotes.length > 0
-                            text: updater.releaseNotes
-                            color: win.dim
-                            font.pixelSize: 12
-                            wrapMode: Text.Wrap
-                        }
-
-                        Hint {
-                            visible: !updater.canAutoInstall && updater.installHint.length > 0
-                            text: updater.installHint
-                        }
-
-                        Hint {
-                            text: qsTr("Your agents keep running in crewd while Crew restarts.")
                         }
                     }
                 }

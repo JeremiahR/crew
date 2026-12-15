@@ -110,6 +110,7 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     m_fontSize = m_config->fontSize();
     m_scrollSpeed = m_config->scrollSpeed();
     m_tabLayout = m_config->tabs();
+    m_askBeforeAgentMessages = m_config->askBeforeAgentMessages();
     connect(m_config, &ConfigStore::desktopChanged, this, [this] {
         const int next = m_config->fontSize();
         if (next != m_fontSize) {
@@ -126,6 +127,13 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
             m_tabLayout = nextTabs;
             emit tabLayoutChanged();
             rebuild();
+        }
+        const bool nextAsk = m_config->askBeforeAgentMessages();
+        if (nextAsk != m_askBeforeAgentMessages) {
+            m_askBeforeAgentMessages = nextAsk;
+            emit askBeforeAgentMessagesChanged();
+            for (Host *host : std::as_const(m_hosts))
+                sendMessagePolicy(host);
         }
         primaryMayHaveChanged();
     });
@@ -1203,7 +1211,8 @@ void Backend::load() {
         if (const QString k = val.toString(); !k.isEmpty())
             m_tabOrder << k;
     m_supervisorOpen = state.value("supervisorOpen").toBool(false);
-    m_askBeforeAgentMessages = state.value("askBeforeAgentMessages").toBool(true);
+    m_askBeforeAgentMessages = m_config ? m_config->askBeforeAgentMessages()
+                                        : state.value("askBeforeAgentMessages").toBool(true);
     m_supervisorWidth = qBound(260, state.value("supervisorWidth").toInt(340), 1000);
     m_deviceId = state.value("deviceId").toString();
 }

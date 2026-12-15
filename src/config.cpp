@@ -72,13 +72,18 @@ void ConfigStore::migrateLegacyIfNeeded() {
     crewd::Value doc = crewd::config::defaults("desktop");
     bool migrated = false;
 
-    // Pull fontSize from legacy window.json if present.
+    // Pull fontSize and askBeforeAgentMessages from legacy window.json if present.
     QFile windowFile(m_directory + QStringLiteral("/window.json"));
     if (windowFile.open(QIODevice::ReadOnly)) {
         const QJsonObject win = QJsonDocument::fromJson(windowFile.readAll()).object();
         if (win.contains(QStringLiteral("fontSize"))) {
             const int size = qBound(9, win.value(QStringLiteral("fontSize")).toInt(14), 32);
             crewd::config::setKey("desktop", doc, "display.fontSize", crewd::Value(int64_t(size)));
+            migrated = true;
+        }
+        if (win.contains(QStringLiteral("askBeforeAgentMessages"))) {
+            crewd::config::setKey("desktop", doc, "agents.askBeforeMessages",
+                                  crewd::Value(win.value(QStringLiteral("askBeforeAgentMessages")).toBool(true)));
             migrated = true;
         }
     }
@@ -273,6 +278,10 @@ bool ConfigStore::autoCheckUpdates() const {
     return m_desktop.value(QStringLiteral("updates")).toObject().value(QStringLiteral("autoCheck")).toBool(true);
 }
 
+bool ConfigStore::askBeforeAgentMessages() const {
+    return m_desktop.value(QStringLiteral("agents")).toObject().value(QStringLiteral("askBeforeMessages")).toBool(true);
+}
+
 void ConfigStore::setFontSize(int size) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("display.fontSize"),
                   qBound(9, size, 32));
@@ -322,6 +331,11 @@ void ConfigStore::setUpdateChannel(const QString &channel) {
 
 void ConfigStore::setAutoCheckUpdates(bool enabled) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("updates.autoCheck"), enabled);
+}
+
+void ConfigStore::setAskBeforeAgentMessages(bool ask) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("agents.askBeforeMessages"), ask);
+    handleRequest(QStringLiteral("set"), QStringLiteral("ios"), QStringLiteral("agents.askBeforeMessages"), ask);
 }
 
 QJsonObject ConfigStore::handleRequest(const QString &action, const QString &target, const QString &key,
