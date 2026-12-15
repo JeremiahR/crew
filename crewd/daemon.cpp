@@ -226,6 +226,9 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     m_codexWatch.setCallback([this] { findCodexConversations(); });
     m_agyWatch.setInterval(2000);
     m_agyWatch.setCallback([this] { findAgyConversations(); });
+    // Messages between agents wait for their agent to be idle.
+    m_deliver.setInterval(1000);
+    m_deliver.setCallback([this] { deliverMessages(); });
     m_supervisorKey = newUuid();
     loadId();
     load();
@@ -418,6 +421,14 @@ void Daemon::drop(Client *client) {
             ++it;
         }
     }
+    for (auto it = m_pendingSends.begin(); it != m_pendingSends.end();) {
+        auto current = it++;
+        if (current->second.requester == client)
+            m_pendingSends.erase(current);
+        else if (current->second.handler == client)
+            finishSend(current->first, Value::map({{"ok", false},
+                {"error", "Crew closed before it answered. The message may not have been sent."}}));
+    }
     for (auto it = m_pendingFleet.begin(); it != m_pendingFleet.end();) {
         if (it->second.requester == client) {
             it = m_pendingFleet.erase(it);
@@ -526,6 +537,11 @@ void Daemon::handle(Client *client, const Value &message) {
         handleFleetList(client, message);
         return;
     }
+    // `crewd --send`: one agent's message for another.
+    if (type == "agent_send") {
+        agentSend(client, message);
+        return;
+    }
     // `crewd --events`: streaming fleet-wide agent state-change subscription.
     if (type == "events_sub") {
         handleEventsSub(client);
@@ -560,6 +576,7 @@ void Daemon::handle(Client *client, const Value &message) {
         client->greeted = true;
         client->handlesConfig = message["config"].toBool();
         client->handlesFleet = message["fleet"].toBool();
+        client->handlesMessages = message["messages"].toBool();
         send(client, Value::map({{"t", "welcome"},
                                  {"v", protocolVersion},
                                  {"version", version},
@@ -570,10 +587,12 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"observer", true},
                                  {"config", true},
                                  {"events", true},
+                                 {"messages", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
         send(client, list());
+        send(client, Value::map({{"t", "messages"}, {"list", messageList()}, {"ask", m_askBeforeMessages}}));
         if (client->handlesFleet && hasEventSubscribers() && !m_fleetProvider)
             syncFleetWatch();
         return;
@@ -611,6 +630,36 @@ void Daemon::handle(Client *client, const Value &message) {
     }
     if (type == "fleet_res") {
         handleFleetResponse(message);
+        return;
+    }
+    if (type == "agent_send_res") {
+        if (const auto it = m_pendingSends.find(message["r"].toInt()); it != m_pendingSends.end() &&
+            it->second.handler == client)
+            finishSend(message["r"].toInt(), message);
+        return;
+    }
+    // A window passing on a message from an agent on another computer.
+    if (type == "agent_message") {
+        Terminal *target = byId(message["to"].toString());
+        Value result = target ? enqueueMessage(message["from"], target, message["text"].toString())
+                              : Value::map({{"ok", false}, {"error", "That agent isn't here any more."}});
+        result.insert("t", "reply");
+        result.insert("r", message["r"]);
+        send(client, result);
+        return;
+    }
+    if (type == "approve_message") {
+        approveMessage(message["id"].toString(), message["ok"].toBool());
+        return;
+    }
+    // Whether messages between agents wait for the person: a window's setting.
+    if (type == "message_policy") {
+        const bool ask = !message.contains("ask") || message["ask"].toBool();
+        if (ask != m_askBeforeMessages) {
+            m_askBeforeMessages = ask;
+            broadcastMessages();
+            saveLater();
+        }
         return;
     }
     if (type == "fleet_snapshot") {
@@ -1482,6 +1531,7 @@ void Daemon::close(Terminal *terminal) {
     m_restartPending.erase(terminal);
     m_codexStarted.erase(terminal);
     m_agyStarted.erase(terminal);
+    deliverMessages();
     for (const auto &client : m_clients) {
         client->watching.erase(terminal);
         if (client->viewing == terminal)
@@ -1621,6 +1671,16 @@ void Daemon::load() {
     for (const Value &value : state["recent"].list())
         if (!value.toString().empty())
             m_recent.push_back(value.toString());
+    m_askBeforeMessages = !state.contains("askBeforeMessages") || state["askBeforeMessages"].toBool();
+    for (const Value &entry : state["messages"].list()) {
+        AgentMessage message{entry["id"].toString(), entry["from"], entry["to"].toString(),
+                             entry["text"].toString(), entry["created"].toInt(), entry["approved"].toBool(),
+                             entry["reason"].toString()};
+        if (!message.id.empty() && byId(message.to) && !message.text.empty())
+            m_messages.push_back(std::move(message));
+    }
+    if (std::any_of(m_messages.begin(), m_messages.end(), [](const AgentMessage &m) { return m.approved; }))
+        m_deliver.start();
 }
 
 void Daemon::save() {
@@ -1645,6 +1705,12 @@ void Daemon::save() {
     }
     state.insert("sessions", Value(std::move(sessions)));
     state.insert("recent", Value::strings(m_recent));
+    state.insert("askBeforeMessages", m_askBeforeMessages);
+    Value messages = Value::array();
+    for (const auto &m : m_messages)
+        messages.append(Value::map({{"id", m.id}, {"from", m.from}, {"to", m.to}, {"text", m.text},
+                                    {"created", m.created}, {"approved", m.approved}, {"reason", m.reason}}));
+    state.insert("messages", messages);
     makePath(parentPath(m_stateFile));
     writeFileAtomically(m_stateFile, state.toJson());
 }

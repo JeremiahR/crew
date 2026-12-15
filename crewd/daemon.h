@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -102,11 +103,27 @@ private:
         bool greeted = false;
         bool handlesConfig = false;
         bool handlesFleet = false;
+        // A window that resolves `crewd --send` across every computer.
+        bool handlesMessages = false;
         bool subscribedEvents = false;
         bool awaitingFleetSnapshot = false;
         bool gone = false;
         std::map<Terminal *, Watch> watching;
         Terminal *viewing = nullptr;
+    };
+    // A message from one agent to another, waiting for the person to approve
+    // it, or for the agent it's for to be idle.
+    struct AgentMessage {
+        std::string id;
+        Value from; // {id, name, computer}
+        std::string to;
+        std::string text;
+        int64_t created = 0;
+        bool approved = false;
+        // Why it needs approval even when approval is off: "many" (the sender
+        // sent a lot lately) or "unprompted" (the agent runs without
+        // permission prompts).
+        std::string reason;
     };
     struct PendingRelay {
         Client *requester = nullptr;
@@ -131,6 +148,15 @@ private:
     void supervisorCall(Client *client, const Value &message);
     void finishSupervisor(int64_t id, const Value &result);
     void detachSupervisor(Client *client);
+    void agentSend(Client *client, const Value &message);
+    void finishSend(int64_t id, const Value &result);
+    Terminal *findAgent(const std::string &spec, const Terminal *except, std::string *problem) const;
+    // Queues a message for `target`; returns {ok, id, status, to}.
+    Value enqueueMessage(const Value &from, Terminal *target, const std::string &text);
+    void approveMessage(const std::string &id, bool ok);
+    void deliverMessages();
+    Value messageList() const;
+    void broadcastMessages();
     void handleConfigRequest(Client *client, const Value &message);
     Value handleLocalConfig(const Value &message);
     void handleFleetList(Client *client, const Value &message);
@@ -178,6 +204,12 @@ private:
     std::string m_supervisorId, m_supervisorKey;
     Client *m_supervisorWindow = nullptr;
     std::map<int64_t, PendingRelay> m_supervisorCalls;
+    std::vector<AgentMessage> m_messages;
+    std::map<int64_t, PendingRelay> m_pendingSends;
+    // When each sender's recent messages were sent, for the loop guard.
+    std::map<std::string, std::deque<int64_t>> m_recentSends;
+    bool m_askBeforeMessages = true;
+    Timer m_deliver;
     std::map<std::string, Strings> m_programs;
     int m_listenFd = -1;
     Loop::Id m_listenWatch = 0;

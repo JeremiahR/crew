@@ -267,6 +267,8 @@ void Host::attachDevice(QIODevice *device) {
         hello.insert(QStringLiteral("config"), true);
     if (m_fleetHandler || m_fleetWatchHandler)
         hello.insert(QStringLiteral("fleet"), true);
+    if (m_handlesMessages)
+        hello.insert(QStringLiteral("messages"), true);
     m_channel->send(hello);
 }
 
@@ -316,6 +318,10 @@ void Host::lost(const QString &why) {
         m_fleetWatchActive = false;
         if (m_fleetWatchHandler)
             m_fleetWatchHandler(false);
+    }
+    if (!m_messages.isEmpty()) {
+        m_messages = {};
+        emit messagesChanged();
     }
     setStatus(QStringLiteral("offline"), reason);
 
@@ -499,6 +505,7 @@ void Host::received(const QCborMap &message) {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
         m_supportsSupervisor = message.value("codexSupervisor").toBool();
+        m_supportsMessages = message.value("messages").toBool();
         m_supportsPeek = message.value("peek").toBool();
         m_supportsPasteImage = message.value("pasteImage").toBool();
         const QString crewdId = message.value("id").toString();
@@ -555,6 +562,11 @@ void Host::received(const QCborMap &message) {
         send(res);
     } else if (type == "supervisor_req") {
         emit supervisorRequest(message);
+    } else if (type == "agent_send_req") {
+        emit agentSendRequest(message);
+    } else if (type == "messages") {
+        m_messages = message.value("list").toArray();
+        emit messagesChanged();
     } else if (type == "fleet_req" && m_fleetHandler) {
         QCborMap res = m_fleetHandler();
         res.insert(QStringLiteral("t"), QStringLiteral("fleet_res"));
