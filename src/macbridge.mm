@@ -80,15 +80,23 @@ bool applyUnifiedTitlebar(QWindow *window, NSWindow *nsWin, bool light, const QC
     nsWin.titleVisibility = NSWindowTitleHidden;
     nsWin.movableByWindowBackground = NO;
     nsWin.appearance = appearanceFor(light);
-    if (!nsWin.toolbar) {
-        NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"crew.titlebar"];
-        toolbar.allowsUserCustomization = NO;
-        toolbar.autosavesConfiguration = NO;
-        nsWin.toolbar = toolbar;
-    }
-    if (@available(macOS 11.0, *)) {
-        nsWin.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
-        nsWin.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    const bool isFullScreen = (nsWin.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    if (isFullScreen) {
+        // Detach the empty toolbar in fullscreen so AppKit doesn't place a
+        // visible 40pt NSToolbarFullScreenWindow directly over AgentTabBar.
+        if (nsWin.toolbar)
+            nsWin.toolbar = nil;
+    } else {
+        if (!nsWin.toolbar) {
+            NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"crew.titlebar"];
+            toolbar.allowsUserCustomization = NO;
+            toolbar.autosavesConfiguration = NO;
+            nsWin.toolbar = toolbar;
+        }
+        if (@available(macOS 11.0, *)) {
+            nsWin.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+            nsWin.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+        }
     }
 
     bool hasVibrancy = false;
@@ -190,6 +198,8 @@ void MacBridge::attachWindow(QWindow *window, bool light, const QColor &backgrou
             };
 
             addObserver(NSWindowWillEnterFullScreenNotification, ^(NSNotification *) {
+                if (NSWindow *win = weakWin)
+                    win.toolbar = nil;
                 if (!self || self->m_fullScreen)
                     return;
                 self->m_fullScreen = true;
