@@ -8,13 +8,15 @@ Rectangle {
     id: tabBar
     objectName: "tabBar"
     color: win.panel
-    implicitHeight: 42
+    implicitHeight: 40
 
     // The keyboard is done here and should go back to the terminal.
     signal finished()
 
     // The tab whose name is being edited inline, or -1.
     property int renaming: -1
+    // The tab currently under the pointer, or -1 (hides adjacent dividers).
+    property int hoveredIndex: -1
     // The tab being dragged horizontally and where it would land, or -1.
     property int dragFrom: -1
     property int dragTo: -1
@@ -111,8 +113,7 @@ Rectangle {
         return lines.join("\n")
     }
 
-    // Bottom hairline separating the tab strip from TopBar; the active tab
-    // covers its slice of this line with win.bg so it merges into the bar.
+    // Crisp bottom hairline cleanly separating the tab strip from TopBar.
     Rectangle {
         anchors.bottom: parent.bottom
         width: parent.width
@@ -151,14 +152,17 @@ Rectangle {
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: macBridge.active && !macBridge.fullScreen ? macBridge.trafficLightWidth + 6 : 10
+        anchors.leftMargin: macBridge.active && !macBridge.fullScreen ? macBridge.trafficLightWidth + 12 : 10
         anchors.rightMargin: 10
-        spacing: 8
+        spacing: 6
 
-        // Crew mark on the left; clicking opens the command palette.
+        // Crew mark on the left on non-macOS (and in macOS fullscreen where
+        // traffic lights are hidden). On windowed macOS the tabs sit right
+        // next to the traffic lights like Dia.
         Rectangle {
             id: brandMark
             objectName: "tabBarBrand"
+            visible: !macBridge.active || macBridge.fullScreen
             Layout.preferredWidth: 24
             Layout.preferredHeight: 24
             Layout.alignment: Qt.AlignVCenter
@@ -323,57 +327,34 @@ Rectangle {
                         function onBlocked() { if (!tab.dragged) shake.restart() }
                     }
 
-                    // Active tab card connecting seamlessly down into TopBar;
-                    // inactive tabs are quiet pills on hover.
-                    Item {
+                    // Dia-style floating rounded pill vertically centered on the
+                    // same centerline (y = 20) as the macOS window controls.
+                    Rectangle {
                         id: tabBg
-                        readonly property int cornerRadius: Math.min(6, theme.radius)
                         anchors.left: parent.left
                         anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.bottom: parent.bottom
                         anchors.leftMargin: 2
                         anchors.rightMargin: 2
-                        anchors.topMargin: 5
-                        anchors.bottomMargin: tab.chosen || tab.dragged ? 0 : 5
-                        clip: true
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            anchors.bottomMargin: tab.chosen || tab.dragged ? -(tabBg.cornerRadius + 1) : 0
-                            radius: tabBg.cornerRadius
-                            color: tab.chosen || tab.dragged ? win.bg
-                                 : tabHover.hovered && tabBar.dragFrom < 0 ? win.raised
-                                 : "transparent"
-                            border.width: tab.chosen || tab.dragged ? 1 : 0
-                            border.color: win.line
-                        }
-
-                        // Crisp top accent bar on the active tab.
-                        Rectangle {
-                            visible: tab.chosen || tab.dragged
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.leftMargin: 1
-                            anchors.rightMargin: 1
-                            height: 2
-                            radius: 1
-                            color: theme.accent
-                        }
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 28
+                        radius: Math.min(7, theme.radius)
+                        color: tab.chosen || tab.dragged ? win.bg
+                             : tabHover.hovered && tabBar.dragFrom < 0 ? win.raised
+                             : "transparent"
+                        border.width: tab.chosen || tab.dragged ? 1 : 0
+                        border.color: Qt.alpha(theme.foreground, theme.light ? 0.14 : 0.18)
                     }
 
-                    // Quiet Chrome-style divider between inactive tabs.
+                    // Crisp divider between inactive tabs, matching the 14px
+                    // height and vertical center of the macOS window controls.
                     Rectangle {
-                        visible: tabBar.dragFrom < 0 && !tab.chosen && !tab.nextIsChosen && !tabHover.hovered
+                        visible: tabBar.dragFrom < 0 && !tab.chosen && !tab.nextIsChosen
+                                 && !tabHover.hovered && tabBar.hoveredIndex !== tab.index + 1
                                  && tab.index < backend.sessions.length - 1
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         width: 1
-                        height: 16
+                        height: 14
                         color: win.line
                     }
 
@@ -438,11 +419,9 @@ Rectangle {
                     }
 
                     RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 10
-                        anchors.rightMargin: 8
-                        anchors.topMargin: 5
-                        anchors.bottomMargin: 2
+                        anchors.fill: tabBg
+                        anchors.leftMargin: 9
+                        anchors.rightMargin: 6
                         spacing: 6
 
                         StatusDot {
@@ -518,7 +497,15 @@ Rectangle {
                         }
                     }
 
-                    HoverHandler { id: tabHover }
+                    HoverHandler {
+                        id: tabHover
+                        onHoveredChanged: {
+                            if (hovered)
+                                tabBar.hoveredIndex = tab.index
+                            else if (tabBar.hoveredIndex === tab.index)
+                                tabBar.hoveredIndex = -1
+                        }
+                    }
 
                     ToolTip {
                         visible: tabHover.hovered && tabBar.dragFrom < 0 && !tab.editing && !tabMenu.visible

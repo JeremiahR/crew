@@ -13,10 +13,11 @@ Rectangle {
     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.line }
 
     // On macOS with the unified titlebar, dragging empty space in the top bar
-    // moves the window and double-clicking zooms it.
+    // moves the window and double-clicking zooms it (in horizontal tab mode,
+    // AgentTabBar serves as the titlebar instead).
     Item {
         anchors.fill: parent
-        visible: macBridge.active && !macBridge.fullScreen
+        visible: macBridge.active && !macBridge.fullScreen && !win.horizontalTabs
         DragHandler {
             onActiveChanged: if (active) win.startSystemMove()
         }

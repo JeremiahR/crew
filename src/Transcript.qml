@@ -386,16 +386,17 @@ Rectangle {
         spacing: 0
 
         // The header: what this is, voice on or off, and how it sounds.
+        // Matches TopBar's height so both bottom hairlines meet cleanly.
         Item {
             Layout.fillWidth: true
-            Layout.preferredHeight: 52
+            Layout.preferredHeight: voice.voiceOn ? win.barHeight : win.barHeight - 1
 
             DragHandler {
-                enabled: macBridge.active && !macBridge.fullScreen
+                enabled: macBridge.active && !macBridge.fullScreen && !win.horizontalTabs
                 onActiveChanged: if (active) win.startSystemMove()
             }
             TapHandler {
-                enabled: macBridge.active && !macBridge.fullScreen
+                enabled: macBridge.active && !macBridge.fullScreen && !win.horizontalTabs
                 onDoubleTapped: macBridge.zoomWindow(win)
             }
 

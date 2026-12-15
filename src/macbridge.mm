@@ -49,6 +49,16 @@ bool applyUnifiedTitlebar(QWindow *window, NSWindow *nsWin, bool light, const QC
     nsWin.titleVisibility = NSWindowTitleHidden;
     nsWin.movableByWindowBackground = NO;
     nsWin.appearance = appearanceFor(light);
+    if (!nsWin.toolbar) {
+        NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"crew.titlebar"];
+        toolbar.allowsUserCustomization = NO;
+        toolbar.autosavesConfiguration = NO;
+        nsWin.toolbar = toolbar;
+    }
+    if (@available(macOS 11.0, *)) {
+        nsWin.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+        nsWin.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
 
     bool hasVibrancy = false;
     NSView *contentView = nsWin.contentView;
@@ -111,9 +121,9 @@ MacBridge::~MacBridge() {
     }
 }
 
-int MacBridge::trafficLightWidth() const { return isCocoaPlatform() ? 78 : 0; }
+int MacBridge::trafficLightWidth() const { return isCocoaPlatform() ? 72 : 0; }
 
-int MacBridge::titleBarHeight() const { return isCocoaPlatform() ? 38 : 0; }
+int MacBridge::titleBarHeight() const { return isCocoaPlatform() ? 40 : 0; }
 
 void MacBridge::attachWindow(QWindow *window, bool light, const QColor &background) {
     if (!isCocoaPlatform())

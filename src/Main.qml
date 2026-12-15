@@ -99,6 +99,7 @@ ApplicationWindow {
     readonly property bool mac: Qt.platform.os === "osx" || Qt.platform.os === "macos"
 
     readonly property bool horizontalTabs: backend.tabLayout === "horizontal"
+    readonly property int barHeight: horizontalTabs ? 44 : 52
     property bool sidebarVisible: true
     readonly property bool showSidebar: !horizontalTabs && sidebarVisible && width >= 640
     property bool helpVisible: false
@@ -414,7 +415,7 @@ ApplicationWindow {
                 id: tabBar
                 visible: win.horizontalTabs
                 Layout.fillWidth: true
-                Layout.preferredHeight: 42
+                Layout.preferredHeight: macBridge.active ? macBridge.titleBarHeight : 40
                 onFinished: win.focusTerminal(true)
             }
 
@@ -438,7 +439,7 @@ ApplicationWindow {
 
                 TopBar {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 52
+                    Layout.preferredHeight: win.barHeight
                 }
 
                 Rectangle {
