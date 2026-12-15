@@ -4907,8 +4907,10 @@ JSON
         for (auto *s : rig.local()->sessions())
             (s->name() == "api" ? api : s->name() == "website" ? website : yolo) = s;
         QVERIFY(api && website && yolo);
+        // Wide enough that the delivered line, which names the computer
+        // (long on CI's Macs), doesn't wrap the message across rows.
         for (auto *s : {api, website, yolo}) {
-            s->attach(10, 200);
+            s->attach(10, 400);
             QTRY_VERIFY(screen(s).contains("ready"));
         }
         const auto send = [&](const QStringList &args, const QString &from) {
