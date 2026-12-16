@@ -5,11 +5,14 @@ import Foundation
 public enum GeminiLive {
     public static let model = "models/gemini-4-live"
     public static let textModel = "models/gemini-3.5-flash-lite"
+    public static let ttsModel = "models/gemini-3.8-flash-lite-tts"
     public static let defaultVoice = "Puck"
     public static let url = URL(string:
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
     public static let textURL = URL(string:
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse")!
+    public static let ttsURL = URL(string:
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse")!
     /// The header the key goes in (never in a URL, where it could be logged).
     public static let keyHeader = "x-goog-api-key"
 
@@ -56,10 +59,11 @@ public enum GeminiLive {
     /// The first message: everything the session is set up with. `handle`
     /// resumes an earlier session.
     public static func setup(instruction: String, voice: String, vocabulary: [String], handle: String?,
-                             declarations: JSON = toolDeclarations, language: String = "en-US") -> JSON {
+                             declarations: JSON = toolDeclarations, language: String = "en-US",
+                             outputTranscription: Bool = true) -> JSON {
         var resumption: [String: JSON] = [:]
         if let handle { resumption["handle"] = .string(handle) }
-        return ["setup": [
+        var setup: [String: JSON] = [
             "model": .string(model),
             "generationConfig": [
                 "responseModalities": ["AUDIO"],
@@ -74,12 +78,52 @@ public enum GeminiLive {
                 ],
             ],
             "systemInstruction": ["parts": [["text": .string(instruction)]]],
-            "tools": [["functionDeclarations": declarations]],
             "inputAudioTranscription": ["customVocabulary": JSON(vocabulary), "languageCodes": [.string(language)]],
-            "outputAudioTranscription": [:],
             "sessionResumption": .object(resumption),
             "contextWindowCompression": ["slidingWindow": [:]],
-        ]]
+        ]
+        if !declarations.array.isEmpty {
+            setup["tools"] = [["functionDeclarations": declarations]]
+        }
+        if outputTranscription {
+            setup["outputAudioTranscription"] = [:]
+        }
+        return ["setup": .object(setup)]
+    }
+
+    /// Stateless TTS request body: reads `text` verbatim using `voice` (24 kHz mono PCM).
+    public static func ttsBody(text: String, voice: String) -> JSON {
+        [
+            "contents": [["role": "user", "parts": [["text": .string(text)]]]],
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": [
+                    "voiceConfig": [
+                        "prebuiltVoiceConfig": ["voiceName": .string(voice.isEmpty ? defaultVoice : voice)],
+                    ],
+                ],
+            ],
+        ]
+    }
+
+    /// Extracts 24 kHz mono s16le PCM bytes from a Gemini TTS `inlineData` part
+    /// (supports raw `audio/pcm`, `audio/L16`, and RIFF/WAVE-wrapped `audio/wav`).
+    public static func extractPCM(mimeType: String, data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        let low = mimeType.lowercased()
+        if low.hasPrefix("audio/pcm") || low.hasPrefix("audio/l16") {
+            return data
+        }
+        let isWav = low.hasPrefix("audio/wav")
+            || (data.count >= 12 && data.starts(with: Data("RIFF".utf8)) && data.subdata(in: 8..<12) == Data("WAVE".utf8))
+        if isWav {
+            let marker = Data("data".utf8)
+            if let range = data.range(of: marker, in: 12..<data.count), range.upperBound + 4 <= data.count {
+                return data.subdata(in: (range.upperBound + 4)..<data.count)
+            }
+            return data.count > 44 ? data.subdata(in: 44..<data.count) : nil
+        }
+        return nil
     }
 
     /// The device's language as BCP-47 ("en-US"), and its name in English,
@@ -125,10 +169,12 @@ public enum GeminiLive {
         ["clientContent": ["turns": [["role": "user", "parts": [["text": .string(text)]]]], "turnComplete": false]]
     }
 
-    public static func toolResponse(id: String, name: String, response: JSON) -> JSON {
-        ["toolResponse": ["functionResponses": [[
-            "id": .string(id), "name": .string(name), "response": response, "scheduling": "WHEN_IDLE",
-        ]]]]
+    public static func toolResponse(id: String, name: String, response: JSON, scheduling: String? = "WHEN_IDLE") -> JSON {
+        var entry: [String: JSON] = [
+            "id": .string(id), "name": .string(name), "response": response,
+        ]
+        if let scheduling { entry["scheduling"] = .string(scheduling) }
+        return ["toolResponse": ["functionResponses": [.object(entry)]]]
     }
 
     public struct FunctionCall: Equatable, Sendable {

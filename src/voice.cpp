@@ -39,6 +39,23 @@ namespace {
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 
 constexpr int transcriptLimit = 200;
+constexpr int bridgedSettleMs = 250;
+
+QByteArray extractPcmBytes(const QString &mimeType, const QByteArray &raw) {
+    if (raw.isEmpty())
+        return {};
+    const QString low = mimeType.toLower();
+    if (low.startsWith(QLatin1String("audio/pcm")) || low.startsWith(QLatin1String("audio/l16")))
+        return raw;
+    if (low.startsWith(QLatin1String("audio/wav"))
+        || (raw.size() >= 12 && raw.startsWith("RIFF") && raw.mid(8, 4) == "WAVE")) {
+        const qsizetype dataPos = raw.indexOf("data", 12);
+        if (dataPos >= 12 && dataPos + 8 <= raw.size())
+            return raw.mid(dataPos + 8);
+        return raw.size() > 44 ? raw.mid(44) : QByteArray();
+    }
+    return {};
+}
 
 bool validLanguage(const QString &code) {
     static const QRegularExpression withCountry("^[a-z]{2,3}-[A-Z]{2}$");
@@ -65,6 +82,10 @@ Voice::Options Voice::fromEnvironment() {
         "CREW_TEXT_URL",
         QStringLiteral("https://generativelanguage.googleapis.com/v1beta/models/"
                        "gemini-3.5-flash-lite:streamGenerateContent?alt=sse")));
+    options.ttsUrl = QUrl(qEnvironmentVariable(
+        "CREW_TTS_URL",
+        QStringLiteral("https://generativelanguage.googleapis.com/v1beta/models/"
+                       "gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse")));
     const QString folder = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/crew";
     options.keyFile = folder + "/gemini.env";
     options.settingsFile = folder + "/voice.json";
@@ -102,6 +123,7 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
             if (agent.state != QLatin1String("needs you"))
                 m_noticedWaiting.remove(agent.id);
         m_announcer.update(list, now());
+        syncBridgeMode();
         if (usingSupervisorBridge()) {
             m_announcer.clear();
             return;
@@ -126,14 +148,14 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
         }
     });
     connect(m_agents, &VoiceAgents::screenChanged, this, [this](const QString &id) {
-        if (!m_on || id.isEmpty())
+        if (!m_on || id.isEmpty() || usingSupervisorBridge())
             return;
         if (id == m_lastFocusedId || id == m_tools.lastActedOn())
             scheduleScreenUpdate(id, 2500);
     });
     connect(&m_tools, &VoiceTools::acted, this, [this](const QString &id) {
         m_announcer.acted(id, now());
-        if (m_on && !id.isEmpty())
+        if (m_on && !id.isEmpty() && !usingSupervisorBridge())
             scheduleScreenUpdate(id, 2500);
     });
 
@@ -150,10 +172,16 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
         if (m_on && !m_voiceOn && !m_textBusy && m_calls.isEmpty())
             stop();
     });
+    m_bridgedFlushTimer.setSingleShot(true);
+    m_bridgedFlushTimer.setInterval(bridgedSettleMs);
+    connect(&m_bridgedFlushTimer, &QTimer::timeout, this, &Voice::flushBridgedHeard);
+
     m_tick.setInterval(250);
     connect(&m_tick, &QTimer::timeout, this, [this] {
+        syncBridgeMode();
         // A reply that never came shouldn't leave it thinking for good.
-        if ((m_awaitingReply || m_expectingReply) && m_calls.isEmpty() && now() - m_waitingSince > 15000) {
+        if ((m_awaitingReply || m_expectingReply) && m_calls.isEmpty() && m_bridgedWaiting == 0 && !m_ttsBusy
+            && now() - m_waitingSince > 15000) {
             m_awaitingReply = m_expectingReply = false;
             updateState();
         }
@@ -165,6 +193,7 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
 Voice::~Voice() {
     m_on = false;
     abortTextRequest();
+    abortTtsRequest();
     dropSocket();
 }
 
@@ -221,6 +250,14 @@ void Voice::setVoiceName(const QString &name) {
         preview(name);
         return;
     }
+    if (m_sessionBridged) {
+        abortTtsRequest();
+        if (m_speaker)
+            m_speaker->flush();
+        if (m_voiceOn)
+            speakTts(tr("Hi, I'm %1.").arg(name));
+        return;
+    }
     // The voice is part of the setup, so it takes a new connection, which
     // picks the conversation up where it was.
     m_introduce = QStringLiteral("[crew] The person just gave you a new voice. Say hello in one short sentence, so "
@@ -240,8 +277,10 @@ void Voice::setLanguage(const QString &code) {
     emit languageChanged();
     if (!m_on || speaks() == before)
         return;
-    m_introduce = QStringLiteral("[crew] The person just changed the language. Say hello in it in one short "
-                                 "sentence. Don't use any tools.");
+    if (!m_sessionBridged) {
+        m_introduce = QStringLiteral("[crew] The person just changed the language. Say hello in it in one short "
+                                     "sentence. Don't use any tools.");
+    }
     m_retry.stop();
     if (m_speaker)
         m_speaker->flush();
@@ -520,10 +559,11 @@ void Voice::warmUp() {
     m_cooldown.stop();
     if (key().isEmpty())
         return;
-    if (!m_options.textUrl.isEmpty() && m_options.textUrl.scheme() == QLatin1String("https")) {
+    const QUrl &httpUrl = usingSupervisorBridge() ? m_options.ttsUrl : m_options.textUrl;
+    if (!httpUrl.isEmpty() && httpUrl.scheme() == QLatin1String("https")) {
         if (!m_nam)
             m_nam = new QNetworkAccessManager(this);
-        m_nam->connectToHostEncrypted(m_options.textUrl.host(), quint16(m_options.textUrl.port(443)));
+        m_nam->connectToHostEncrypted(httpUrl.host(), quint16(httpUrl.port(443)));
     }
 }
 
@@ -573,6 +613,9 @@ void Voice::setVoiceOn(bool on) {
         startInput();
     } else {
         stopInput();
+        abortTtsRequest();
+        m_bridgedFlushTimer.stop();
+        m_bridgedHeard.clear();
         if (m_speaker)
             m_speaker->flush();
         if (m_ready)
@@ -622,10 +665,15 @@ void Voice::send(const QString &typed) {
     const QList<voice::Agent> agents = m_agents->agents();
     QStringList mentionedIds;
     const QString baseMessage = withMentions(text, agents, &mentionedIds);
-    // Typed mode with the primary headless Supervisor: post straight to the
-    // shared stream with no Gemini API key or Gemini reasoning needed.
-    if (!m_voiceOn && usingSupervisorBridge()) {
-        m_supervisorBridge(baseMessage, [](const QString &) {});
+    // With the primary headless Supervisor, the CLI is the sole reasoning
+    // system. Post directly to the shared stream and, when voice is on, read
+    // the Supervisor's exact final reply aloud via stateless TTS.
+    if (usingSupervisorBridge()) {
+        if (!m_voiceOn) {
+            m_supervisorBridge(baseMessage, [](const QString &) {});
+            return;
+        }
+        forwardToSupervisor(baseMessage);
         return;
     }
     note("you", text);
@@ -824,6 +872,7 @@ void Voice::startInput() {
 void Voice::stop() {
     m_cooldown.stop();
     abortTextRequest();
+    abortTtsRequest();
     m_chatHistory = QJsonArray();
     if (!m_on) {
         m_failed = false;
@@ -846,6 +895,9 @@ void Voice::stop() {
     if (m_speaker)
         m_speaker->flush();
     m_calls.clear();
+    m_bridgedWaiting = 0;
+    m_bridgedFlushTimer.stop();
+    m_bridgedHeard.clear();
     m_modelTalking = m_awaitingReply = m_expectingReply = false;
     m_announcing = m_sendingScreenUpdate = false;
     m_dirtyScreens.clear();
@@ -861,6 +913,7 @@ void Voice::stop() {
 void Voice::fail(const QString &reason) {
     m_cooldown.stop();
     abortTextRequest();
+    abortTtsRequest();
     m_failed = true;
     m_error = reason;
     m_retry.stop();
@@ -874,6 +927,9 @@ void Voice::fail(const QString &reason) {
     if (m_speaker)
         m_speaker->flush();
     m_on = false;
+    m_bridgedWaiting = 0;
+    m_bridgedFlushTimer.stop();
+    m_bridgedHeard.clear();
     m_announcing = m_sendingScreenUpdate = false;
     m_dirtyScreens.clear();
     m_lastSentScreen.clear();
@@ -888,7 +944,11 @@ void Voice::fail(const QString &reason) {
 }
 
 void Voice::dropSocket() {
+    ++m_sessionGen;
     m_ready = false;
+    m_bridgedWaiting = 0;
+    m_bridgedFlushTimer.stop();
+    m_bridgedHeard.clear();
     if (!m_socket)
         return;
     QWebSocket *socket = m_socket;
@@ -918,6 +978,7 @@ void Voice::connectNow() {
 void Voice::reconnect(bool immediately) {
     dropSocket();
     m_calls.clear();
+    m_bridgedWaiting = 0;
     m_modelTalking = m_awaitingReply = m_expectingReply = false;
     m_announcing = m_sendingScreenUpdate = false;
     endTurn();
@@ -970,24 +1031,15 @@ void Voice::sendSetup() {
     const QString language = speaks();
     const QString langRule = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
                                  .arg(QLocale::languageToString(QLocale(language).language()), language);
-    if (usingSupervisorBridge()) {
-        declarations = QJsonArray{QJsonObject{
-            {"name", QStringLiteral("ask_supervisor")},
-            {"description",
-             QStringLiteral("Forward the user's question or instruction to Crew's Supervisor agent and return its reply.")},
-            {"parameters",
-             QJsonObject{{"type", QStringLiteral("OBJECT")},
-                         {"properties",
-                          QJsonObject{{"message",
-                                       QJsonObject{{"type", QStringLiteral("STRING")},
-                                                   {"description",
-                                                    QStringLiteral("The user's request or question for the Supervisor.")}}}}},
-                         {"required", QJsonArray{QStringLiteral("message")}}}}}};
+    m_sessionBridged = usingSupervisorBridge();
+    if (m_sessionBridged) {
+        // Pure STT input layer: Gemini Live provides VAD and customVocabulary
+        // inputAudioTranscription only. It gets zero tools, never reasons, and
+        // any audio/text it generates is ignored; stateless TTS speaks the
+        // headless CLI Supervisor's exact reply.
         systemText = QStringLiteral(
-            "You are Crew's thin voice layer. You do NOT inspect or control agents yourself and must never guess "
-            "agent status or claim an action succeeded on your own. Whenever the user asks about agents or asks "
-            "to do anything, immediately call `ask_supervisor` with their full request, wait for its response, "
-            "and speak the returned reply concisely and naturally.") + langRule;
+            "You are a silent speech transcriber. Never answer, converse, or explain. "
+            "End each turn immediately in silence.");
     } else {
         declarations = voice::declarations();
         QString speak = QStringLiteral("\n\nNote: The roster above is only the initial snapshot when this voice session "
@@ -1002,7 +1054,7 @@ void Voice::sendSetup() {
     QJsonObject resumption;
     if (!m_handle.isEmpty())
         resumption.insert("handle", m_handle);
-    const QJsonObject setup{
+    QJsonObject setup{
         {"model", m_options.model},
         {"generationConfig",
          QJsonObject{{"responseModalities", QJsonArray{"AUDIO"}},
@@ -1018,13 +1070,15 @@ void Voice::sendSetup() {
                                   {"endOfSpeechSensitivity", QStringLiteral("END_SENSITIVITY_HIGH")},
                                   {"silenceDurationMs", 350}}}}},
         {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", systemText}}}}}},
-        {"tools", QJsonArray{QJsonObject{{"functionDeclarations", declarations}}}},
         {"inputAudioTranscription",
          QJsonObject{{"customVocabulary", vocabulary}, {"languageCodes", QJsonArray{language}}}},
-        {"outputAudioTranscription", QJsonObject{}},
         {"sessionResumption", resumption},
         {"contextWindowCompression", QJsonObject{{"slidingWindow", QJsonObject{}}}},
     };
+    if (!declarations.isEmpty())
+        setup.insert(QStringLiteral("tools"), QJsonArray{QJsonObject{{"functionDeclarations", declarations}}});
+    if (!m_sessionBridged)
+        setup.insert(QStringLiteral("outputAudioTranscription"), QJsonObject{});
     send({{"setup", setup}});
 }
 
@@ -1037,7 +1091,7 @@ void Voice::hear(const QByteArray &pcm) {
     // A file waits while the supervisor answers, so what it says next
     // doesn't talk over it.
     if (m_input)
-        m_input->setHeld(!m_bargeIn && (m_state == "speaking" || !m_calls.isEmpty() || m_awaitingReply));
+        m_input->setHeld(!m_bargeIn && (m_state == "speaking" || !m_calls.isEmpty() || m_bridgedWaiting > 0 || m_ttsBusy || m_awaitingReply));
     if (!m_ready || m_muted)
         return;
     // No echo cancellation: on speakers it would hear itself.
@@ -1055,16 +1109,23 @@ void Voice::received(const QByteArray &data) {
         m_backoff = 1;
         m_error.clear();
         ++m_connections;
-        if (!m_introduce.isEmpty())
-            tell(std::exchange(m_introduce, QString()));
-        // What was typed while it connected.
-        for (const QString &msg : std::exchange(m_outbox, {}))
-            tell(msg);
-        // Surface any agents already waiting for permission/input when voice starts fresh.
-        if (m_voiceOn && m_handle.isEmpty())
-            m_announcer.seedWaiting(m_agents->agents());
-        if (!m_lastFocusedId.isEmpty() && !m_lastSentScreen.contains(m_lastFocusedId))
-            scheduleScreenUpdate(m_lastFocusedId, 300);
+        if (!m_sessionBridged) {
+            if (!m_introduce.isEmpty())
+                tell(std::exchange(m_introduce, QString()));
+            // What was typed while it connected (standalone mode).
+            for (const QString &msg : std::exchange(m_outbox, {}))
+                tell(msg);
+            // Surface any agents already waiting for permission/input when voice starts fresh (standalone only).
+            if (!usingSupervisorBridge()) {
+                if (m_voiceOn && m_handle.isEmpty())
+                    m_announcer.seedWaiting(m_agents->agents());
+                if (!m_lastFocusedId.isEmpty() && !m_lastSentScreen.contains(m_lastFocusedId))
+                    scheduleScreenUpdate(m_lastFocusedId, 300);
+            }
+        } else {
+            m_introduce.clear();
+            m_outbox.clear();
+        }
     }
     if (const QJsonObject update = message.value("sessionResumptionUpdate").toObject();
         update.value("resumable").toBool() && !update.value("newHandle").toString().isEmpty())
@@ -1075,21 +1136,36 @@ void Voice::received(const QByteArray &data) {
         m_calls.remove(id.toString());
 
     const QJsonObject content = message.value("serverContent").toObject();
-    const bool bridged = usingSupervisorBridge();
+    const bool bridged = m_sessionBridged || usingSupervisorBridge();
     if (const QString heard = content.value("inputTranscription").toObject().value("text").toString(); !heard.isEmpty()) {
-        if (!bridged)
+        if (bridged) {
+            // Barge-in: user started speaking while stateless TTS is active.
+            if (m_ttsBusy || m_ttsPlaying || (m_speaker && m_speaker->playing())) {
+                abortTtsRequest();
+                if (m_speaker)
+                    m_speaker->flush();
+            }
+            m_bridgedHeard += heard;
+        } else {
             note("you", heard, true);
+            if (!m_modelTalking) {
+                m_expectingReply = true;
+                m_waitingSince = now();
+            }
+        }
         m_lastHeard = now();
         m_silentSinceTurn = 0;
-        if (!m_modelTalking) {
-            m_expectingReply = true;
-            m_waitingSince = now();
-        }
     }
+    bool sawBridgedModelOutput = false;
     for (const QJsonValue &part : content.value("modelTurn").toObject().value("parts").toArray()) {
         const QJsonObject inline_ = part.toObject().value("inlineData").toObject();
         if (!inline_.value("mimeType").toString().startsWith(QLatin1String("audio/pcm")))
             continue;
+        if (bridged) {
+            // Bridged mode: Gemini Live is strictly STT; never play its audio.
+            sawBridgedModelOutput = true;
+            continue;
+        }
         const QByteArray pcm = QByteArray::fromBase64(inline_.value("data").toString().toLatin1());
         m_audioReceived += pcm.size();
         m_modelTalking = true;
@@ -1100,24 +1176,39 @@ void Voice::received(const QByteArray &data) {
             m_speaker->play(pcm);
     }
     if (const QString said = content.value("outputTranscription").toObject().value("text").toString(); !said.isEmpty()) {
-        if (!bridged)
+        if (bridged) {
+            sawBridgedModelOutput = true;
+        } else {
             note("crew", said, true);
-        m_awaitingReply = m_expectingReply = false;
-        m_modelTalking = true;
-        m_lastSpoke = now();
+            m_awaitingReply = m_expectingReply = false;
+            m_modelTalking = true;
+            m_lastSpoke = now();
+        }
+    }
+    if (bridged && sawBridgedModelOutput && !m_bridgedHeard.trimmed().isEmpty() && !m_bridgedFlushTimer.isActive()) {
+        // VAD detected end-of-speech and Gemini started a discarded model turn:
+        // flush the verbatim transcription after a brief settle window rather
+        // than waiting for a long discarded turn to finish.
+        m_bridgedFlushTimer.start();
     }
     if (content.value("interrupted").toBool()) {
         qCDebug(voiceLog) << "interrupted";
+        if (bridged)
+            abortTtsRequest();
         if (m_speaker)
             m_speaker->flush();
         m_modelTalking = false;
-        endTurn();
+        if (!bridged)
+            endTurn();
     }
     // The turn before a tool's reply ends too; the reply comes as a new one.
     if (content.value("turnComplete").toBool()) {
         qCDebug(voiceLog) << "turn complete; sound received so far:" << m_audioReceived << "bytes";
         m_modelTalking = false;
-        if (!m_awaitingReply) {
+        if (bridged) {
+            m_expectingReply = false;
+            flushBridgedHeard();
+        } else if (!m_awaitingReply) {
             m_expectingReply = false;
             endTurn();
         }
@@ -1156,15 +1247,9 @@ void Voice::toolCall(const QJsonObject &call) {
             m_waitingSince = now();
             updateState();
         };
-        if (name == QLatin1String("ask_supervisor") && usingSupervisorBridge()) {
-            const QString msg = function.value("args").toObject().value("message").toString().trimmed();
-            if (msg.isEmpty()) {
-                finishTool({{"error", QStringLiteral("Empty request.")}}, {});
-            } else {
-                m_supervisorBridge(msg, [finishTool](const QString &reply) {
-                    finishTool({{"reply", reply}}, {});
-                });
-            }
+        if (m_sessionBridged || usingSupervisorBridge()) {
+            // Bridged mode declares no tools; refuse any stray tool call.
+            finishTool({{"error", QStringLiteral("Tools are disabled in bridged voice mode.")}}, {});
             continue;
         }
         m_tools.call(name, function.value("args").toObject(), finishTool);
@@ -1416,6 +1501,183 @@ void Voice::tellSilent(const QString &text) {
            QJsonObject{{"turns", QJsonArray{QJsonObject{{"role", "user"},
                                                         {"parts", QJsonArray{QJsonObject{{"text", text}}}}}}},
                        {"turnComplete", false}}}});
+}
+
+void Voice::syncBridgeMode() {
+    if (!m_on || !m_ready || !m_calls.isEmpty() || m_bridgedWaiting > 0)
+        return;
+    if (m_sessionBridged == usingSupervisorBridge())
+        return;
+    // Bridge mode changed (e.g. primary crewd connected or disconnected): drop
+    // the resumption handle so setup installs the matching prompt and tools.
+    abortTtsRequest();
+    m_handle.clear();
+    m_lastSentScreen.clear();
+    m_retry.stop();
+    if (m_speaker)
+        m_speaker->flush();
+    reconnect(true);
+}
+
+void Voice::flushBridgedHeard() {
+    m_bridgedFlushTimer.stop();
+    const QString heard = std::exchange(m_bridgedHeard, QString()).trimmed();
+    if (heard.isEmpty() || !usingSupervisorBridge())
+        return;
+    forwardToSupervisor(heard);
+}
+
+void Voice::forwardToSupervisor(const QString &message) {
+    const QString clean = message.trimmed();
+    if (clean.isEmpty() || !usingSupervisorBridge())
+        return;
+    QPointer<Voice> guard(this);
+    const int gen = m_sessionGen;
+    ++m_bridgedWaiting;
+    updateState();
+    m_supervisorBridge(clean, [this, guard, gen](const QString &reply) {
+        if (!guard || gen != m_sessionGen)
+            return;
+        if (m_bridgedWaiting > 0)
+            --m_bridgedWaiting;
+        if (!m_voiceOn || !usingSupervisorBridge()) {
+            updateState();
+            return;
+        }
+        speakTts(reply);
+    });
+}
+
+void Voice::abortTtsRequest() {
+    ++m_ttsGen;
+    m_ttsBusy = false;
+    m_ttsPlaying = false;
+    m_ttsBuf.clear();
+    if (m_ttsReply) {
+        QNetworkReply *reply = m_ttsReply;
+        m_ttsReply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+}
+
+void Voice::speakTts(const QString &text) {
+    const QString clean = text.trimmed();
+    abortTtsRequest();
+    if (m_speaker)
+        m_speaker->flush();
+    if (clean.isEmpty() || !m_voiceOn || m_options.ttsUrl.isEmpty() || key().isEmpty()) {
+        updateState();
+        return;
+    }
+    if (!m_nam)
+        m_nam = new QNetworkAccessManager(this);
+    const QJsonObject body{
+        {"contents",
+         QJsonArray{QJsonObject{{"role", QStringLiteral("user")},
+                                {"parts", QJsonArray{QJsonObject{{"text", clean}}}}}}},
+        {"generationConfig",
+         QJsonObject{{"responseModalities", QJsonArray{QStringLiteral("AUDIO")}},
+                     {"speechConfig",
+                      QJsonObject{{"voiceConfig",
+                                   QJsonObject{{"prebuiltVoiceConfig",
+                                                QJsonObject{{"voiceName", m_options.voiceName}}}}}}}}},
+    };
+    QNetworkRequest request(m_options.ttsUrl);
+    request.setRawHeader("x-goog-api-key", key().toUtf8());
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
+    request.setTransferTimeout(25000);
+    const int gen = ++m_ttsGen;
+    m_ttsBuf.clear();
+    m_ttsBusy = true;
+    m_ttsPlaying = false;
+    updateState();
+    QNetworkReply *reply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_ttsReply = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, [this, gen, reply] {
+        if (gen != m_ttsGen || reply != m_ttsReply)
+            return;
+        m_ttsBuf.append(reply->readAll());
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status < 400)
+            consumeTtsSse(gen, false);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, gen, reply] {
+        reply->deleteLater();
+        if (gen != m_ttsGen || reply != m_ttsReply)
+            return;
+        m_ttsReply = nullptr;
+        m_ttsBuf.append(reply->readAll());
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError || status >= 400) {
+            QString detail = reply->errorString();
+            const QJsonObject errObj = QJsonDocument::fromJson(m_ttsBuf).object();
+            if (const QString msg = errObj.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
+                !msg.isEmpty())
+                detail = msg;
+            m_ttsBuf.clear();
+            m_ttsBusy = false;
+            m_ttsPlaying = false;
+            if (status == 401 || status == 403) {
+                fail(tr("Gemini didn't accept the API key. Check it in Settings."));
+            } else {
+                qCWarning(voiceLog).noquote() << "TTS failed:" << detail;
+                note("status", tr("Couldn't speak reply: %1").arg(detail));
+                updateState();
+            }
+            return;
+        }
+        consumeTtsSse(gen, true);
+        m_ttsBuf.clear();
+        m_ttsBusy = false;
+        m_ttsPlaying = false;
+        updateState();
+    });
+}
+
+void Voice::consumeTtsSse(int gen, bool finalChunk) {
+    if (gen != m_ttsGen)
+        return;
+    while (!m_ttsBuf.isEmpty()) {
+        const qsizetype nl = m_ttsBuf.indexOf('\n');
+        if (nl < 0 && !finalChunk)
+            break;
+        const QByteArray line = (nl >= 0 ? m_ttsBuf.left(nl) : m_ttsBuf).trimmed();
+        if (nl >= 0)
+            m_ttsBuf.remove(0, nl + 1);
+        else
+            m_ttsBuf.clear();
+        if (!line.startsWith("data:"))
+            continue;
+        const QByteArray payload = line.mid(5).trimmed();
+        if (payload.isEmpty() || payload == "[DONE]")
+            continue;
+        const QJsonObject ev = QJsonDocument::fromJson(payload).object();
+        const QJsonArray candidates = ev.value(QStringLiteral("candidates")).toArray();
+        if (candidates.isEmpty())
+            continue;
+        const QJsonArray parts =
+            candidates.first().toObject().value(QStringLiteral("content")).toObject().value(QStringLiteral("parts")).toArray();
+        for (const QJsonValue &v : parts) {
+            const QJsonObject inline_ = v.toObject().value(QStringLiteral("inlineData")).toObject();
+            if (inline_.isEmpty())
+                continue;
+            const QByteArray raw = QByteArray::fromBase64(inline_.value(QStringLiteral("data")).toString().toLatin1());
+            const QByteArray pcm = extractPcmBytes(inline_.value(QStringLiteral("mimeType")).toString(), raw);
+            if (pcm.isEmpty())
+                continue;
+            m_audioReceived += pcm.size();
+            m_ttsPlaying = true;
+            m_lastSpoke = now();
+            if (m_speaker && m_voiceOn)
+                m_speaker->play(pcm);
+            updateState();
+        }
+        if (nl < 0)
+            break;
+    }
 }
 
 void Voice::abortTextRequest() {
@@ -1758,8 +2020,8 @@ void Voice::updateState() {
         : m_textBusy                                                                   ? QStringLiteral("thinking")
         : !m_on                                                                        ? QStringLiteral("off")
         : !m_ready                                                                     ? QStringLiteral("connecting")
-        : speakerPlaying || m_modelTalking                                             ? QStringLiteral("speaking")
-        : !m_calls.isEmpty() || m_awaitingReply || m_expectingReply                    ? QStringLiteral("thinking")
+        : speakerPlaying || m_modelTalking || m_ttsPlaying                                          ? QStringLiteral("speaking")
+        : !m_calls.isEmpty() || m_bridgedWaiting > 0 || m_ttsBusy || m_awaitingReply || m_expectingReply ? QStringLiteral("thinking")
                                                                                        : QStringLiteral("listening");
     if (state == m_state && !(state == "error" || state == "connecting"))
         return;

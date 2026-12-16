@@ -6134,7 +6134,20 @@ JSON
         })(), 5000);
         QCOMPARE(typedVoice.state(), QString("off"));
 
-        // 2. Voice mode: Gemini Live receives ONLY `ask_supervisor`, calls it, and gets the stream reply back.
+        // 2. Voice mode: pure I/O — Gemini Live gets NO tools (keeps customVocabulary),
+        //    passes raw inputTranscription verbatim to the headless CLI Supervisor,
+        //    and stateless TTS speaks the exact CLI reply.
+        FakeTextSse tts;
+        const QByteArray ttsPcm(480, '\x05');
+        tts.queuedReplies << QList<QJsonObject>{
+            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
+                QJsonObject{{"inlineData", QJsonObject{
+                    {"mimeType", QStringLiteral("audio/L16;codec=pcm;rate=24000")},
+                    {"data", QString::fromLatin1(ttsPcm.toBase64())},
+                }}},
+            }}}}}}}},
+        };
+
         QWebSocketServer server("fake-gemini", QWebSocketServer::NonSecureMode);
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QPointer<QWebSocket> peer;
@@ -6146,7 +6159,7 @@ JSON
                 received << obj;
                 if (obj.contains("setup")) {
                     peer->sendTextMessage(R"({"setupComplete":{}})");
-                    peer->sendTextMessage(R"({"toolCall":{"functionCalls":[{"id":"c1","name":"ask_supervisor","args":{"message":"check fleet"}}]}})");
+                    peer->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"check fleet"},"turnComplete":true}})");
                 }
             });
         });
@@ -6155,24 +6168,26 @@ JSON
         liveOpts.audio = false;
         liveOpts.key = "test-key";
         liveOpts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
+        liveOpts.ttsUrl = tts.url();
         Voice liveVoice(&agents, liveOpts);
         rig.backend->attachVoice(&liveVoice);
         liveVoice.start();
 
-        QTRY_VERIFY_WITH_TIMEOUT(received.size() >= 2, 5000);
-        // Setup declared ONLY ask_supervisor (no raw fleet tools in Gemini).
-        const QJsonArray decls = received[0].value("setup").toObject()
-            .value("tools").toArray().first().toObject()
-            .value("functionDeclarations").toArray();
-        QCOMPARE(decls.size(), 1);
-        QCOMPARE(decls.first().toObject().value("name").toString(), QString("ask_supervisor"));
+        // Setup declared NO tools (pure STT) and kept inputAudioTranscription.customVocabulary.
+        QTRY_VERIFY_WITH_TIMEOUT(!received.isEmpty(), 5000);
+        const QJsonObject setup = received[0].value("setup").toObject();
+        QVERIFY(!setup.contains("tools"));
+        QVERIFY(setup.value("inputAudioTranscription").toObject().contains("customVocabulary"));
 
-        // Tool response carries the headless Supervisor's exact stream reply.
-        const QJsonObject toolResp = received[1].value("toolResponse").toObject()
-            .value("functionResponses").toArray().first().toObject();
-        QCOMPARE(toolResp.value("id").toString(), QString("c1"));
-        QCOMPARE(toolResp.value("name").toString(), QString("ask_supervisor"));
-        QCOMPARE(toolResp.value("response").toObject().value("reply").toString(), QString("All agents are green."));
+        // Stateless TTS receives the headless Supervisor's exact stream reply and streams PCM back.
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 1, 5000);
+        const QJsonObject ttsBody = tts.bodies.first();
+        QCOMPARE(ttsBody.value("contents").toArray().first().toObject()
+                     .value("parts").toArray().first().toObject().value("text").toString(),
+                 QString("All agents are green."));
+        QCOMPARE(ttsBody.value("generationConfig").toObject().value("responseModalities").toArray().first().toString(),
+                 QString("AUDIO"));
+        QTRY_COMPARE_WITH_TIMEOUT(liveVoice.audioReceived(), qint64(ttsPcm.size()), 5000);
         liveVoice.stop();
     }
 
@@ -6240,7 +6255,18 @@ JSON
         rig.backend->setSupervisorAgent("agy");
         QTRY_COMPARE_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().agent, std::string("agy"), 5000);
 
-        // Start thin Gemini Live bridge and issue an ask_supervisor voice tool call.
+        // Start pure-I/O Gemini Live STT + stateless TTS and speak a destructive request.
+        FakeTextSse tts;
+        const QByteArray ttsPcm(320, '\x02');
+        tts.queuedReplies << QList<QJsonObject>{
+            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
+                QJsonObject{{"inlineData", QJsonObject{
+                    {"mimeType", QStringLiteral("audio/pcm;rate=24000")},
+                    {"data", QString::fromLatin1(ttsPcm.toBase64())},
+                }}},
+            }}}}}}}},
+        };
+
         QWebSocketServer server("e2e-gemini", QWebSocketServer::NonSecureMode);
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QPointer<QWebSocket> peer;
@@ -6252,7 +6278,7 @@ JSON
                 received << obj;
                 if (obj.contains("setup")) {
                     peer->sendTextMessage(R"({"setupComplete":{}})");
-                    peer->sendTextMessage(R"({"toolCall":{"functionCalls":[{"id":"e2e-1","name":"ask_supervisor","args":{"message":"close worker on remotebox"}}]}})");
+                    peer->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"close worker on remotebox"},"turnComplete":true}})");
                 }
             });
         });
@@ -6262,16 +6288,17 @@ JSON
         opts.audio = false;
         opts.key = "test-key";
         opts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
+        opts.ttsUrl = tts.url();
         Voice voice(&agents, opts);
         rig.backend->attachVoice(&voice);
         voice.start();
 
-        // Voice gets the Supervisor's reply mentioning confirmation.
-        QTRY_VERIFY_WITH_TIMEOUT(received.size() >= 2, 10000);
-        const QJsonObject toolResp = received[1].value("toolResponse").toObject()
-            .value("functionResponses").toArray().first().toObject();
-        QCOMPARE(toolResp.value("response").toObject().value("reply").toString(),
+        // Stateless TTS receives the Supervisor's exact reply mentioning confirmation.
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 1, 10000);
+        QCOMPARE(tts.bodies.first().value("contents").toArray().first().toObject()
+                     .value("parts").toArray().first().toObject().value("text").toString(),
                  QString("Closing worker needs your confirmation in the stream."));
+        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(ttsPcm.size()), 5000);
         voice.stop();
 
         // Decision card is open in the stream and remote worker is STILL running.
@@ -6777,6 +6804,191 @@ JSON
             QCOMPARE(cb->text(), QString("cmake --build build -j8"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void bridgedVoiceNeverAnswersDirectlyAndLogsSpoken() {
+        // Pure I/O bridged voice on desktop:
+        // 1. Setup declares ZERO tools and preserves inputAudioTranscription.customVocabulary.
+        // 2. Multi-chunk raw inputTranscription passes verbatim to the CLI Supervisor (zero rewriting).
+        // 3. ALL audio & outputTranscription emitted by Gemini Live WS are ignored (never played/logged).
+        // 4. If Gemini Live streams a discarded modelTurn without turnComplete, the settle timer still
+        //    flushes the raw transcription promptly without waiting.
+        // 5. Stateless TTS receives the exact CLI Supervisor reply + configured voiceName, and streams
+        //    both raw PCM (audio/L16) and WAV-wrapped audio cleanly.
+        // 6. Typed message while voice is ON routes ONLY to the CLI Supervisor and speaks via stateless TTS.
+        // 7. Stray tool calls are refused while bridged, and bridge availability flip reconnects setup.
+        FakeAgents agents;
+        voice::Agent a;
+        a.id = "a1";
+        a.name = "Crew Too";
+        a.agent = "claude";
+        a.folder = "/Users/mike/Code/crew-supervisor";
+        a.computer = "mac";
+        a.state = "working";
+        agents.list = {a};
+        agents.screens.insert("a1", {"screen line"});
+
+        FakeTextSse tts;
+        const QByteArray pcm1(400, '\x03');
+        const QByteArray pcm2(300, '\x04');
+        QByteArray wav(44, '\0');
+        wav.replace(0, 4, "RIFF");
+        wav.replace(8, 4, "WAVE");
+        wav.replace(36, 4, "data");
+        wav.append(pcm2);
+
+        tts.queuedReplies << QList<QJsonObject>{
+            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
+                QJsonObject{{"inlineData", QJsonObject{
+                    {"mimeType", QStringLiteral("audio/L16;codec=pcm;rate=24000")},
+                    {"data", QString::fromLatin1(pcm1.toBase64())},
+                }}},
+            }}}}}}}},
+        };
+        tts.queuedReplies << QList<QJsonObject>{
+            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
+                QJsonObject{{"inlineData", QJsonObject{
+                    {"mimeType", QStringLiteral("audio/wav")},
+                    {"data", QString::fromLatin1(wav.toBase64())},
+                }}},
+            }}}}}}}},
+        };
+        tts.queuedReplies << QList<QJsonObject>{
+            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
+                QJsonObject{{"inlineData", QJsonObject{
+                    {"mimeType", QStringLiteral("audio/pcm;rate=24000")},
+                    {"data", QString::fromLatin1(pcm1.toBase64())},
+                }}},
+            }}}}}}}},
+        };
+
+        QWebSocketServer server("bridged-voice-test", QWebSocketServer::NonSecureMode);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QPointer<QWebSocket>> peers;
+        QList<QJsonObject> received;
+        connect(&server, &QWebSocketServer::newConnection, this, [&] {
+            QWebSocket *peer = server.nextPendingConnection();
+            peers << peer;
+            connect(peer, &QWebSocket::textMessageReceived, this, [&, peer](const QString &msg) {
+                const QJsonObject obj = QJsonDocument::fromJson(msg.toUtf8()).object();
+                received << obj;
+                if (obj.contains("setup"))
+                    peer->sendTextMessage(R"({"setupComplete":{}})");
+            });
+        });
+
+        Voice::Options opts;
+        opts.audio = false;
+        opts.key = "test-key";
+        opts.voiceName = "Kore";
+        opts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
+        opts.ttsUrl = tts.url();
+        Voice voice(&agents, opts);
+
+        bool bridgeEnabled = true;
+        QStringList bridgeAsked;
+        QList<std::function<void(const QString &)>> pendingBridge;
+        QList<QPair<QString, QString>> saidEvents;
+        connect(&voice, &Voice::said, this, [&](const QString &who, const QString &text, qint64) {
+            saidEvents << qMakePair(who, text);
+        });
+        voice.setSupervisorBridge(
+            [&](const QString &message, std::function<void(const QString &)> done) {
+                bridgeAsked << message;
+                pendingBridge << std::move(done);
+            },
+            [&]() { return bridgeEnabled; });
+
+        voice.start();
+        QTRY_VERIFY_WITH_TIMEOUT(received.size() >= 1 && !peers.isEmpty() && peers.last(), 5000);
+        const QJsonObject setup = received[0].value("setup").toObject();
+        QVERIFY(!setup.contains("tools"));
+        QVERIFY(!setup.contains("outputAudioTranscription"));
+        const QJsonArray vocab = setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray();
+        QVERIFY(vocab.contains(QJsonValue(QStringLiteral("Crew Too"))));
+        QVERIFY(vocab.contains(QJsonValue(QStringLiteral("mac"))));
+
+        const QByteArray bogusLivePcm(800, '\x7f');
+        const QString bogusLiveB64 = QString::fromLatin1(bogusLivePcm.toBase64());
+
+        // 1. Multi-chunk raw inputTranscription passes verbatim to CLI; Gemini Live's own audio/text is ignored.
+        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"what is "}}})");
+        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"Crew Too doing"}}})");
+        peers.last()->sendTextMessage(QStringLiteral(
+            R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"%1"}}]},"outputTranscription":{"text":"Crew Too is idle."},"turnComplete":true}})")
+                                          .arg(bogusLiveB64));
+        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 1, 5000);
+        QCOMPARE(bridgeAsked.last(), QString("what is Crew Too doing"));
+        QCOMPARE(voice.audioReceived(), qint64(0)); // Gemini Live audio was NEVER played.
+        QVERIFY(saidEvents.isEmpty());              // Gemini Live text was NEVER logged.
+
+        // CLI replies -> stateless TTS speaks the exact reply with voice "Kore".
+        pendingBridge.takeFirst()("Crew Too is updating cards.");
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 1, 5000);
+        QCOMPARE(tts.lastKey, QByteArray("test-key"));
+        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
+                     .value("parts").toArray().first().toObject().value("text").toString(),
+                 QString("Crew Too is updating cards."));
+        QCOMPARE(tts.bodies.last().value("generationConfig").toObject()
+                     .value("speechConfig").toObject().value("voiceConfig").toObject()
+                     .value("prebuiltVoiceConfig").toObject().value("voiceName").toString(),
+                 QString("Kore"));
+        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size()), 5000);
+        QCOMPARE(received.size(), 1); // Nothing sent back to Gemini Live WS (no clientContent / toolResponse).
+
+        // 2. Discarded Gemini Live modelTurn WITHOUT turnComplete still flushes via settle timer; WAV TTS plays cleanly.
+        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"any errors"}}})");
+        peers.last()->sendTextMessage(QStringLiteral(
+            R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"%1"}}]}}})")
+                                          .arg(bogusLiveB64));
+        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 2, 2000);
+        QCOMPARE(bridgeAsked.last(), QString("any errors"));
+        QCOMPARE(voice.audioReceived(), qint64(pcm1.size())); // Bogus Live audio ignored.
+        // Late turnComplete from discarded Live turn doesn't double-forward.
+        peers.last()->sendTextMessage(R"({"serverContent":{"turnComplete":true}})");
+        QTest::qWait(50);
+        QCOMPARE(bridgeAsked.size(), 2);
+
+        pendingBridge.takeFirst()("No errors.");
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 2, 5000);
+        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
+                     .value("parts").toArray().first().toObject().value("text").toString(),
+                 QString("No errors."));
+        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size() + pcm2.size()), 5000);
+
+        // 3. Typed message while voice is ON routes ONLY through Supervisor bridge and speaks via stateless TTS.
+        const int recBeforeTyped = received.size();
+        voice.send("status of @Crew Too");
+        QCOMPARE(bridgeAsked.size(), 3);
+        QVERIFY(bridgeAsked.last().startsWith("status of @Crew Too"));
+        QVERIFY(saidEvents.isEmpty());
+        QCOMPARE(received.size(), recBeforeTyped);
+        pendingBridge.takeFirst()("Crew Too is idle.");
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 3, 5000);
+        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
+                     .value("parts").toArray().first().toObject().value("text").toString(),
+                 QString("Crew Too is idle."));
+        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size() + pcm2.size() + pcm1.size()), 5000);
+        QCOMPARE(received.size(), recBeforeTyped); // Never sent to Live WS.
+
+        // 4. Stray tool call is refused while bridged (never touches client-side tools).
+        const int recBeforeBadTool = received.size();
+        peers.last()->sendTextMessage(R"({"toolCall":{"functionCalls":[{"id":"bad1","name":"focus","args":{"agent":"Crew Too"}}]}})");
+        QTRY_VERIFY_WITH_TIMEOUT(received.size() > recBeforeBadTool, 5000);
+        QVERIFY(agents.log.isEmpty());
+        const QJsonObject badResp = received.last().value("toolResponse").toObject().value("functionResponses").toArray().first().toObject();
+        QVERIFY(badResp.value("response").toObject().contains("error"));
+
+        // 5. Bridge availability flipping while connected reconnects with standalone declarations.
+        const int recBeforeFlip = received.size();
+        bridgeEnabled = false;
+        emit agents.changed();
+        QTRY_VERIFY_WITH_TIMEOUT(received.size() > recBeforeFlip, 5000);
+        const QJsonArray standaloneDecls = received.last().value("setup").toObject()
+                                               .value("tools").toArray().first().toObject()
+                                               .value("functionDeclarations").toArray();
+        QVERIFY(standaloneDecls.size() > 1);
+        voice.stop();
     }
 };
 

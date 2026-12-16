@@ -1046,33 +1046,201 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertTrue(announced.contains("[crew] auneme needs you: permission to go on"))
     }
 
-    func testThinVoiceBridgeUsesSingleAskSupervisorTool() {
+    func testThinVoiceBridgeUsesPureSTTAndStatelessTTS() {
+        final class FakeTtsClient: VoiceTextClient {
+            var bodies: [JSON] = []
+            var cancelled = 0
+            var onStream: ((JSON, @escaping (JSON) -> Void, @escaping (Result<Void, Error>) -> Void) -> Void)?
+            func stream(apiKey: String, body: JSON,
+                        onEvent: @escaping (JSON) -> Void,
+                        onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
+                bodies.append(body)
+                onStream?(body, onEvent, onComplete)
+                return { self.cancelled += 1 }
+            }
+        }
+
+        let tts = FakeTtsClient()
+        let pcm = Data(repeating: 9, count: 400)
+        tts.onStream = { _, onEvent, onComplete in
+            onEvent(["candidates": [["content": ["parts": [[
+                "inlineData": [
+                    "mimeType": "audio/L16;codec=pcm;rate=24000",
+                    "data": .string(pcm.base64EncodedString()),
+                ],
+            ]]]]]])
+            onComplete(.success(()))
+        }
+
+        var localSockets: [FakeSocket] = []
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        let bridged = VoiceSession(
+            tools: VoiceTools(source: agents),
+            queue: nil,
+            now: { [unowned self] in self.clock.time },
+            after: { delay, block in scheduled.append((delay, block)) },
+            ttsClient: tts,
+            makeSocket: { _ in
+                let s = FakeSocket()
+                localSockets.append(s)
+                return s
+            })
+
         var asked: [String] = []
         var postedLines: [VoiceLine] = []
-        session.onLine = { postedLines.append($0) }
-        session.useSupervisorBridge = { true }
-        session.onAskSupervisor = { message, reply in
+        var playedAudio: [Data] = []
+        bridged.onLine = { postedLines.append($0) }
+        bridged.onAudio = { playedAudio.append($0) }
+        bridged.useSupervisorBridge = { true }
+        bridged.onAskSupervisor = { message, reply in
             asked.append(message)
             reply("API agent finished cleanly.")
         }
 
-        session.start(configuration, voiceOn: true)
-        let setupDecls = socket.sent[0]["setup"]["tools"][0]["functionDeclarations"].array
-        XCTAssertEqual(setupDecls.count, 1)
-        XCTAssertEqual(setupDecls[0]["name"].string, "ask_supervisor")
+        bridged.start(configuration, voiceOn: true)
+        let sock = localSockets.last!
+        let setup = sock.sent[0]["setup"]
+        XCTAssertTrue(setup["tools"].isNull)
+        XCTAssertTrue(setup["outputAudioTranscription"].isNull)
+        let vocab = setup["inputAudioTranscription"]["customVocabulary"].array.compactMap(\.string)
+        XCTAssertTrue(vocab.contains("crew"))
+        XCTAssertTrue(vocab.contains("auneme"))
 
-        socket.server(#"{"setupComplete": {}}"#)
-        socket.server(#"{"serverContent": {"inputTranscription": {"text": "how is api"}}}"#)
-        socket.server(#"{"toolCall": {"functionCalls": [{"id": "call-1", "name": "ask_supervisor", "args": {"message": "how is api"}}]}}"#)
+        sock.server(#"{"setupComplete": {}}"#)
+        // Multi-chunk raw inputTranscription passes verbatim to the CLI Supervisor.
+        sock.server(#"{"serverContent": {"inputTranscription": {"text": "how is "}}}"#)
+        sock.server(#"{"serverContent": {"inputTranscription": {"text": "api"}, "turnComplete": true}}"#)
 
         XCTAssertEqual(asked, ["how is api"])
-        let resp = socket.sent("toolResponse").last!["toolResponse"]["functionResponses"][0]
-        XCTAssertEqual(resp["id"].string, "call-1")
-        XCTAssertEqual(resp["name"].string, "ask_supervisor")
-        XCTAssertEqual(resp["response"]["reply"].string, "API agent finished cleanly.")
-
-        socket.server(#"{"serverContent": {"outputTranscription": {"text": "API finished cleanly."}, "turnComplete": true}}"#)
-        // Authoritative stream entries come from askSupervisor / primary crewd, not duplicated by Gemini transcriptions.
+        XCTAssertEqual(tts.bodies.count, 1)
+        XCTAssertEqual(tts.bodies[0]["contents"][0]["parts"][0]["text"].string, "API agent finished cleanly.")
+        XCTAssertEqual(tts.bodies[0]["generationConfig"]["responseModalities"][0].string, "AUDIO")
+        XCTAssertEqual(tts.bodies[0]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"].string, "Puck")
+        XCTAssertEqual(playedAudio, [pcm])
         XCTAssertTrue(postedLines.isEmpty)
+        XCTAssertEqual(sock.sent("clientContent").count, 0)
+        XCTAssertEqual(sock.sent("toolResponse").count, 0)
+    }
+
+    func testBridgedVoicePureIOSuppressesLiveAudioHandlesBargeInAndTypedMessages() {
+        final class FakeTtsClient: VoiceTextClient {
+            var bodies: [JSON] = []
+            var cancelled = 0
+            var pendingCompletes: [(onEvent: (JSON) -> Void, onComplete: (Result<Void, Error>) -> Void)] = []
+            func stream(apiKey: String, body: JSON,
+                        onEvent: @escaping (JSON) -> Void,
+                        onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
+                bodies.append(body)
+                pendingCompletes.append((onEvent, onComplete))
+                return { self.cancelled += 1 }
+            }
+        }
+
+        let tts = FakeTtsClient()
+        var localSockets: [FakeSocket] = []
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var bridgeEnabled = true
+        let bridged = VoiceSession(
+            tools: VoiceTools(source: agents),
+            queue: nil,
+            now: { [unowned self] in self.clock.time },
+            after: { delay, block in scheduled.append((delay, block)) },
+            ttsClient: tts,
+            makeSocket: { _ in
+                let s = FakeSocket()
+                localSockets.append(s)
+                return s
+            })
+
+        var asked: [String] = []
+        var pendingReplies: [(String) -> Void] = []
+        var postedLines: [VoiceLine] = []
+        var playedAudio: [Data] = []
+        var interruptions = 0
+
+        bridged.onLine = { postedLines.append($0) }
+        bridged.onAudio = { playedAudio.append($0) }
+        bridged.onInterrupted = { interruptions += 1 }
+        bridged.useSupervisorBridge = { bridgeEnabled }
+        bridged.onAskSupervisor = { message, reply in
+            asked.append(message)
+            pendingReplies.append(reply)
+        }
+
+        bridged.start(configuration, voiceOn: true)
+        let sock = localSockets.last!
+        sock.server(#"{"setupComplete": {}}"#)
+        let bogusLivePcm = Data(repeating: 7, count: 400).base64EncodedString()
+
+        // 1. Gemini Live audio/outputTranscription is completely ignored; settle timer flushes verbatim transcription.
+        sock.server(#"{"serverContent": {"inputTranscription": {"text": "what branch is auneme on"}}}"#)
+        sock.server("{\"serverContent\": {\"modelTurn\": {\"parts\": [{\"inlineData\": {\"mimeType\": \"audio/pcm;rate=24000\", \"data\": \"\(bogusLivePcm)\"}}]}}}")
+        sock.server(#"{"serverContent": {"outputTranscription": {"text": "It is on master."}}}"#)
+        XCTAssertTrue(playedAudio.isEmpty)
+        XCTAssertTrue(postedLines.isEmpty)
+        XCTAssertTrue(asked.isEmpty)
+        XCTAssertEqual(scheduled.count, 1)
+        scheduled.removeFirst().1()
+        XCTAssertEqual(asked, ["what branch is auneme on"])
+        // Late turnComplete from discarded Live turn doesn't double-send.
+        sock.server(#"{"serverContent": {"turnComplete": true}}"#)
+        XCTAssertEqual(asked.count, 1)
+
+        // 2. CLI reply starts stateless TTS; barge-in (new inputTranscription) cancels TTS and flushes playback.
+        pendingReplies.removeFirst()("auneme is on feed-cards.")
+        XCTAssertEqual(tts.bodies.count, 1)
+        XCTAssertEqual(tts.bodies[0]["contents"][0]["parts"][0]["text"].string, "auneme is on feed-cards.")
+        let ttsChunk = Data(repeating: 3, count: 200)
+        tts.pendingCompletes[0].onEvent(["candidates": [["content": ["parts": [[
+            "inlineData": ["mimeType": "audio/pcm;rate=24000", "data": .string(ttsChunk.base64EncodedString())],
+        ]]]]]])
+        XCTAssertEqual(playedAudio, [ttsChunk])
+        XCTAssertEqual(bridged.state, .speaking)
+
+        // User barges in mid-stream.
+        sock.server(#"{"serverContent": {"inputTranscription": {"text": "actually stop"}, "turnComplete": true}}"#)
+        XCTAssertEqual(tts.cancelled, 1)
+        XCTAssertGreaterThanOrEqual(interruptions, 1)
+        XCTAssertEqual(asked.last, "actually stop")
+
+        // WAV-wrapped TTS response strips header and plays raw PCM only.
+        pendingReplies.removeFirst()("Stopped.")
+        XCTAssertEqual(tts.bodies.count, 2)
+        var wav = Data(repeating: 0, count: 44)
+        wav.replaceSubrange(0..<4, with: Data("RIFF".utf8))
+        wav.replaceSubrange(8..<12, with: Data("WAVE".utf8))
+        wav.replaceSubrange(36..<40, with: Data("data".utf8))
+        let rawTail = Data(repeating: 5, count: 120)
+        wav.append(rawTail)
+        tts.pendingCompletes[1].onEvent(["candidates": [["content": ["parts": [[
+            "inlineData": ["mimeType": "audio/wav", "data": .string(wav.base64EncodedString())],
+        ]]]]]])
+        tts.pendingCompletes[1].onComplete(.success(()))
+        XCTAssertEqual(playedAudio.last, rawTail)
+
+        // 3. Typed message while voice is ON routes ONLY through Supervisor bridge and speaks via stateless TTS.
+        let clientBefore = sock.sent("clientContent").count
+        bridged.sendText("check @auneme")
+        XCTAssertEqual(asked.last?.hasPrefix("check @auneme"), true)
+        XCTAssertTrue(postedLines.isEmpty)
+        XCTAssertEqual(sock.sent("clientContent").count, clientBefore)
+        pendingReplies.removeFirst()("auneme is idle.")
+        XCTAssertEqual(tts.bodies.count, 3)
+        XCTAssertEqual(tts.bodies[2]["contents"][0]["parts"][0]["text"].string, "auneme is idle.")
+        tts.pendingCompletes[2].onComplete(.success(()))
+        XCTAssertEqual(sock.sent("clientContent").count, clientBefore)
+
+        // 4. Stray tool call is refused while bridged.
+        sock.server(#"{"toolCall": {"functionCalls": [{"id": "bad1", "name": "list_agents", "args": {}}]}}"#)
+        let badResp = sock.sent("toolResponse").last!["toolResponse"]["functionResponses"][0]
+        XCTAssertFalse(badResp["response"]["error"].isNull)
+
+        // 5. Bridge availability flip reconnects with standalone declarations.
+        let socketsBeforeFlip = localSockets.count
+        bridgeEnabled = false
+        bridged.tick()
+        XCTAssertEqual(localSockets.count, socketsBeforeFlip + 1)
+        let standaloneDecls = localSockets.last!.sent[0]["setup"]["tools"][0]["functionDeclarations"].array
+        XCTAssertGreaterThan(standaloneDecls.count, 1)
     }
 }

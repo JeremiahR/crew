@@ -17,18 +17,33 @@ and confirmed-answer flow below were checked against the live model
   or `agy`) hosted by the primary computer's `crewd`, restricted to Crew's fleet
   tools via `crewd --mcp`.
   - **Typed messages:** Posted directly to the primary `crewd`'s shared stream
-    (`stream_post` with `kind: "you"`). No Gemini API key is required; replies
-    stream back as `r/<turnKey>` entries to every window and iPhone.
-  - **Voice (thin Gemini Live bridge):** Gemini Live still runs in the desktop
-    window and iPhone app for microphone audio, VAD, playback and barge-in, but
-    with a **single tool** (`ask_supervisor(message)`) and a minimal speech-relay
-    system instruction. Gemini performs no fleet reasoning and receives no raw
-    fleet tools. Each `ask_supervisor` call posts the user's message to the
-    primary stream, waits for the headless Supervisor's final `r/<turnKey>`
-    entry (`status: "done"` or `"error"`), and returns `{"reply": "..."}` for
-    Gemini to read aloud. Live audio transcriptions are not duplicated into the
-    shared stream while bridged, since the stream already carries the user turn,
-    tool actions and Supervisor reply.
+    (`stream_post` with `kind: "you"`). When voice is off, no Gemini API key is
+    required; replies stream back as `r/<turnKey>` entries to every window and
+    iPhone. When voice is on while bridged, typed messages still go ONLY to the
+    headless Supervisor and stateless TTS reads the Supervisor's exact final
+    reply aloud.
+  - **Voice (pure I/O: Gemini Live STT + stateless TTS):** The headless CLI
+    Supervisor is the sole reasoning and text-generation system; the voice layer
+    performs zero interpretation or rewriting.
+    - **Input (STT):** Gemini Live (`models/gemini-4-live`) runs with **no
+      tools**, a silent-transcriber system instruction, server-side VAD
+      (`automaticActivityDetection`), and `inputAudioTranscription` with
+      `customVocabulary` (every agent, folder, and computer name). All audio or
+      text emitted by Gemini Live is ignored and never played. When the user
+      finishes speaking (`turnComplete`, or a 250 ms settle window if Gemini
+      starts a discarded turn), the **raw `inputTranscription` text** is posted
+      verbatim as `kind: "you"` to the primary stream.
+    - **Output (Stateless TTS):** Once the headless Supervisor posts its final
+      `r/<turnKey>` reply (`status: "done"` or `"error"`), the app sends that
+      exact reply text to stateless streaming TTS
+      (`models/gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse`,
+      `responseModalities: ["AUDIO"]`, `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName`)
+      and streams the returned 24 kHz mono s16le PCM directly to the speaker.
+      Voice and text are two outputs of the exact same Supervisor reply; barge-in
+      (`inputTranscription` or `interrupted`) cancels in-flight TTS and flushes
+      playback immediately. If bridge availability changes while a Live session
+      is open, the client drops its resumption handle and reconnects so setup
+      always matches the active mode.
 - **Standalone Gemini fallback (older primary `crewd` without `welcome.supervisor`):**
   Both apps retain the full client-side Gemini Live + SSE typed mode specified
   below so older daemons continue to work seamlessly.

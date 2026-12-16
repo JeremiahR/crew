@@ -63,6 +63,9 @@ public:
         // Fast streaming text endpoint (SSE) used for typed messages while
         // voice is off. Empty falls back to the Live WebSocket.
         QUrl textUrl;
+        // Stateless streaming TTS endpoint (SSE) used to read the headless
+        // Supervisor's exact reply aloud when bridged.
+        QUrl ttsUrl;
         // Empty: GEMINI_API_KEY, else the key file.
         QString key;
         QString keyFile;
@@ -212,6 +215,12 @@ private:
     void scheduleScreenUpdate(const QString &id, qint64 delayMs);
     void tell(const QString &text);
     void tellSilent(const QString &text);
+    void syncBridgeMode();
+    void flushBridgedHeard();
+    void forwardToSupervisor(const QString &message);
+    void speakTts(const QString &text);
+    void consumeTtsSse(int gen, bool finalChunk);
+    void abortTtsRequest();
     void sendTextHttp(const QString &text, const QString &context = {});
     void startTextRequest(int gen);
     void consumeTextSse(int gen, bool finalChunk);
@@ -278,4 +287,17 @@ private:
     QString m_openWho;
     SupervisorBridge m_supervisorBridge;
     SupervisorAvailable m_supervisorAvailable;
+    // Bridged pure-I/O voice state: Gemini Live is strictly STT (VAD +
+    // inputAudioTranscription with customVocabulary); the CLI Supervisor is the
+    // only reasoning system; stateless TTS reads its exact reply aloud.
+    bool m_sessionBridged = false;
+    int m_sessionGen = 0;
+    int m_bridgedWaiting = 0;
+    QString m_bridgedHeard;
+    QTimer m_bridgedFlushTimer;
+    QPointer<QNetworkReply> m_ttsReply;
+    QByteArray m_ttsBuf;
+    bool m_ttsBusy = false;
+    bool m_ttsPlaying = false;
+    int m_ttsGen = 0;
 };

@@ -110,15 +110,20 @@ final class GeminiSocket: NSObject, VoiceSocket, URLSessionWebSocketDelegate, @u
     }
 }
 
-/// Fast streaming SSE client for Gemini `streamGenerateContent` (typed mode).
+/// Fast streaming SSE client for Gemini `streamGenerateContent` (typed mode & stateless TTS).
 /// Reuses a single URLSession so HTTP/2 + TLS connections stay warm across turns.
 final class GeminiTextClient: VoiceTextClient, @unchecked Sendable {
+    private let endpoint: URL
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 25
         config.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: config)
     }()
+
+    init(url: URL = GeminiLive.textURL) {
+        self.endpoint = url
+    }
 
     struct ClientError: LocalizedError {
         let message: String
@@ -128,7 +133,7 @@ final class GeminiTextClient: VoiceTextClient, @unchecked Sendable {
     func stream(apiKey: String, body: JSON,
                 onEvent: @escaping (JSON) -> Void,
                 onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
-        var request = URLRequest(url: GeminiLive.textURL)
+        var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue(apiKey, forHTTPHeaderField: GeminiLive.keyHeader)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -129,6 +129,7 @@ public final class VoiceSession {
 
     private let makeSocket: (_ apiKey: String) -> VoiceSocket
     private let textClient: VoiceTextClient?
+    private let ttsClient: VoiceTextClient?
     private let after: (TimeInterval, @escaping () -> Void) -> Void
     private let now: () -> Date
     /// Where the socket's callbacks are brought back to.
@@ -177,6 +178,21 @@ public final class VoiceSession {
     private var lastFocusedAgent: String?
     private var readingAnnouncement = false
     private var readingScreenUpdate = false
+    // Bridged pure-I/O voice state: Gemini Live is strictly STT (VAD +
+    // inputAudioTranscription with customVocabulary); the CLI Supervisor is the
+    // only reasoning system; stateless TTS reads its exact reply aloud.
+    private var sessionBridged = false
+    private var bridgedWaiting = 0
+    private var bridgedHeard = ""
+    private var bridgedFlushScheduled = false
+    private var bridgedFlushToken = 0
+    private var cancelTts: (() -> Void)?
+    private var ttsBusy = false
+    private var ttsPlaying = false
+    private var ttsGen = 0
+
+    /// Brief settle window after Gemini starts a discarded turn before flushing raw inputTranscription.
+    public static let bridgedSettleDelay: TimeInterval = 0.25
 
     /// How long without hearing the person before an announcement may go.
     public static let quietBeforeAnnouncing: TimeInterval = 1.5
@@ -200,12 +216,14 @@ public final class VoiceSession {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: block)
                 },
                 textClient: VoiceTextClient? = nil,
+                ttsClient: VoiceTextClient? = nil,
                 makeSocket: @escaping (_ apiKey: String) -> VoiceSocket) {
         self.tools = tools
         self.queue = queue
         self.now = now
         self.after = after
         self.textClient = textClient
+        self.ttsClient = ttsClient
         self.makeSocket = makeSocket
         tools.onAction = { [weak self] text in self?.append(.action, text, open: false) }
         tools.onActed = { [weak self] id in self?.scheduleScreenUpdate(id, delay: Self.screenSettleDelay) }
@@ -244,10 +262,14 @@ public final class VoiceSession {
     public func stop() {
         configuration = nil
         abortTextRequest()
+        abortTtsRequest()
         chatHistory.removeAll()
         dropSocket()
         handle = nil
         pendingCalls.removeAll()
+        bridgedWaiting = 0
+        cancelBridgedFlush()
+        bridgedHeard = ""
         announcements = AnnouncementQueue()
         outbox.removeAll()
         dirtyScreens.removeAll()
@@ -269,6 +291,9 @@ public final class VoiceSession {
     private func dropSocket() {
         generation += 1
         ready = false
+        bridgedWaiting = 0
+        cancelBridgedFlush()
+        bridgedHeard = ""
         socket?.close()
         socket = nil
     }
@@ -287,29 +312,14 @@ public final class VoiceSession {
         let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
         let instruction: String
         let declarations: JSON
-        if supervisorBridgeActive {
-            instruction = """
-            You are Crew's thin voice layer. You do NOT inspect or control agents yourself and must never guess \
-            agent status or claim an action succeeded on your own. Whenever the user asks about agents or asks \
-            to do anything, immediately call `ask_supervisor` with their full request, wait for its response, \
-            and speak the returned reply concisely and naturally.
-
-            Always speak \(language.name) (\(language.code)), and expect the person to speak it too.
-            """
-            declarations = [[
-                "name": "ask_supervisor",
-                "description": "Forward the user's question or instruction to Crew's Supervisor agent and return its reply.",
-                "parameters": [
-                    "type": "OBJECT",
-                    "properties": [
-                        "message": [
-                            "type": "STRING",
-                            "description": "The user's request or question for the Supervisor.",
-                        ],
-                    ],
-                    "required": ["message"],
-                ],
-            ]]
+        sessionBridged = supervisorBridgeActive
+        if sessionBridged {
+            // Pure STT input layer: Gemini Live provides VAD and customVocabulary
+            // inputAudioTranscription only. It gets zero tools, never reasons, and
+            // any audio/text it generates is ignored; stateless TTS speaks the
+            // headless CLI Supervisor's exact reply.
+            instruction = "You are a silent speech transcriber. Never answer, converse, or explain. End each turn immediately in silence."
+            declarations = []
         } else {
             var full = configuration.prompt + "\n\n" + tools.roster()
                 + "\n\nNote: The roster above is only the initial snapshot when this voice session started. Call list_agents for current agent states unless a recent [crew] update just told you."
@@ -326,7 +336,8 @@ public final class VoiceSession {
         send(GeminiLive.setup(instruction: instruction, voice: configuration.voice,
                               vocabulary: tools.vocabulary(), handle: handle,
                               declarations: declarations,
-                              language: language.code))
+                              language: language.code,
+                              outputTranscription: !sessionBridged))
     }
 
     private func onQueue(_ block: @escaping (VoiceSession) -> Void) {
@@ -403,29 +414,39 @@ public final class VoiceSession {
     }
 
     private func handle(_ event: GeminiLive.Event) {
+        let bridged = sessionBridged || supervisorBridgeActive
         switch event {
         case .setupComplete:
             ready = true
             failures = 0
             retriedFresh = false
             if !voiceOn || muted || paused { send(GeminiLive.audioStreamEnd) }
-            if !outbox.isEmpty {
-                let queued = outbox
-                outbox.removeAll()
-                for message in queued {
-                    send(GeminiLive.text(message))
-                    awaitingReplySince = now()
+            if !bridged {
+                if !outbox.isEmpty {
+                    let queued = outbox
+                    outbox.removeAll()
+                    for message in queued {
+                        send(GeminiLive.text(message))
+                        awaitingReplySince = now()
+                    }
                 }
-            }
-            // Surface any agents already waiting for permission/input when voice starts fresh.
-            if voiceOn && !usedHandle {
-                seedWaitingAnnouncements()
-            }
-            if let focused = tools.source?.focusedAgent, !focused.isEmpty, lastSentScreen[focused] == nil {
-                scheduleScreenUpdate(focused, delay: 0.3)
+                // Surface any agents already waiting for permission/input when voice starts fresh (standalone only).
+                if voiceOn && !usedHandle {
+                    seedWaitingAnnouncements()
+                }
+                if let focused = tools.source?.focusedAgent, !focused.isEmpty, lastSentScreen[focused] == nil {
+                    scheduleScreenUpdate(focused, delay: 0.3)
+                }
+            } else {
+                outbox.removeAll()
             }
             updateState()
         case .audio(let pcm):
+            if bridged {
+                // Bridged mode: Gemini Live is strictly STT; never play its audio.
+                scheduleBridgedFlushIfHeard()
+                return
+            }
             lastSupervisor = now()
             modelTurn = true
             awaitingReplySince = nil
@@ -433,30 +454,49 @@ public final class VoiceSession {
             if voiceOn { onAudio?(pcm) }
             updateState()
         case .outputTranscription(let text):
+            if bridged {
+                scheduleBridgedFlushIfHeard()
+                return
+            }
             lastSupervisor = now()
             modelTurn = true
             awaitingReplySince = nil
-            if !supervisorBridgeActive {
-                append(.supervisor, text)
-            }
+            append(.supervisor, text)
             updateState()
         case .inputTranscription(let text):
             lastSpeech = now()
             silentSinceTurn = 0
             heardPieces += 1
-            if !supervisorBridgeActive {
+            if bridged {
+                // Barge-in: user started speaking while stateless TTS is active.
+                if ttsBusy || ttsPlaying || playing {
+                    abortTtsRequest()
+                    onInterrupted?()
+                    playing = false
+                    updateState()
+                }
+                bridgedHeard += text
+            } else {
                 append(.you, text)
             }
         case .interrupted:
             modelTurn = false
+            if bridged {
+                abortTtsRequest()
+                playing = false
+            }
             onInterrupted?()
-            closeLines()
+            if !bridged { closeLines() }
             updateState()
         case .generationComplete:
             break
         case .turnComplete:
             modelTurn = false
-            closeLines()
+            if bridged {
+                flushBridgedHeard()
+            } else {
+                closeLines()
+            }
             updateState()
         case .toolCall(let calls):
             closeLines()
@@ -485,15 +525,9 @@ public final class VoiceSession {
             self.awaitingReplySince = self.now()
             self.updateState()
         }
-        if call.name == "ask_supervisor", supervisorBridgeActive, let ask = onAskSupervisor {
-            let message = (call.args["message"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if message.isEmpty {
-                finish(["error": "Empty request."])
-            } else {
-                ask(message) { [weak self] reply in
-                    self?.onQueue { _ in finish(["reply": .string(reply)]) }
-                }
-            }
+        if sessionBridged || supervisorBridgeActive {
+            // Bridged mode declares no tools; refuse any stray tool call.
+            finish(["error": "Tools are disabled in bridged voice mode."])
             return
         }
         tools.run(call.name, call.args, completion: finish)
@@ -519,6 +553,9 @@ public final class VoiceSession {
                 connect()
             }
         } else {
+            abortTtsRequest()
+            cancelBridgedFlush()
+            bridgedHeard = ""
             if playing || state == .speaking { onInterrupted?() }
             playing = false
             if ready { send(GeminiLive.audioStreamEnd) }
@@ -535,10 +572,21 @@ public final class VoiceSession {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         silentSinceTurn = 0
-        append(.you, text, open: false)
         let agents = tools.source?.voiceAgents ?? []
         let resolved = VoiceSession.resolveMentions(text, agents: agents)
         let baseMessage = resolved.text
+        // With the primary headless Supervisor, the CLI is the sole reasoning
+        // system. Post directly to the shared stream and, when voice is on, read
+        // the Supervisor's exact final reply aloud via stateless TTS.
+        if supervisorBridgeActive, let ask = onAskSupervisor {
+            if !voiceOn {
+                ask(baseMessage) { _ in }
+                return
+            }
+            forwardToSupervisor(baseMessage)
+            return
+        }
+        append(.you, text, open: false)
         let target: VoiceAgent?
         if let firstMentioned = resolved.ids.first {
             target = agents.first { $0.id == firstMentioned }
@@ -847,6 +895,7 @@ public final class VoiceSession {
         guard paused != self.paused else { return }
         self.paused = paused
         if paused {
+            abortTtsRequest()
             if ready && !muted { send(GeminiLive.audioStreamEnd) }
             onInterrupted?()
             playing = false
@@ -907,6 +956,7 @@ public final class VoiceSession {
             noticedWaiting.remove(agent.id)
         }
         guard isOn else { return }
+        syncBridgeMode()
         if supervisorBridgeActive {
             _ = announcements.takeItems(stillTrue: { _ in false })
             return
@@ -996,7 +1046,7 @@ public final class VoiceSession {
     /// Rendered terminal output changed for agent `id`. Schedules a debounced
     /// silent screen update if it's the focused or most recently acted-on agent.
     public func screenChanged(_ id: String) {
-        guard isOn, !id.isEmpty else { return }
+        guard isOn, !id.isEmpty, !supervisorBridgeActive else { return }
         if id == tools.source?.focusedAgent || id == tools.lastActedOn {
             scheduleScreenUpdate(id, delay: Self.screenSettleDelay)
         }
@@ -1005,7 +1055,7 @@ public final class VoiceSession {
     /// The focused agent changed: schedule a brief silent screen update for the
     /// newly focused agent so the supervisor sees what's on screen.
     public func focusChanged() {
-        guard isOn else { return }
+        guard isOn, !supervisorBridgeActive else { return }
         let focused = tools.source?.focusedAgent
         guard focused != lastFocusedAgent else { return }
         lastFocusedAgent = focused
@@ -1025,12 +1075,138 @@ public final class VoiceSession {
     /// moment comes, pushes settled silent screen updates, and gives up on
     /// replies that don't.
     public func tick() {
-        if let since = awaitingReplySince, now().timeIntervalSince(since) > VoiceSession.replyTimeout {
+        syncBridgeMode()
+        if let since = awaitingReplySince, pendingCalls.isEmpty, bridgedWaiting == 0, !ttsBusy,
+           now().timeIntervalSince(since) > VoiceSession.replyTimeout {
             awaitingReplySince = nil
             updateState()
         }
         deliver()
         flushScreenUpdates()
+    }
+
+    private func syncBridgeMode() {
+        guard isOn, socket != nil, ready, pendingCalls.isEmpty, bridgedWaiting == 0 else { return }
+        guard sessionBridged != supervisorBridgeActive else { return }
+        abortTtsRequest()
+        handle = nil
+        lastSentScreen.removeAll()
+        if playing || state == .speaking { onInterrupted?() }
+        playing = false
+        connect()
+    }
+
+    private func cancelBridgedFlush() {
+        bridgedFlushScheduled = false
+        bridgedFlushToken += 1
+    }
+
+    private func scheduleBridgedFlushIfHeard() {
+        guard !bridgedFlushScheduled else { return }
+        guard !bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        bridgedFlushScheduled = true
+        bridgedFlushToken += 1
+        let token = bridgedFlushToken
+        after(Self.bridgedSettleDelay) { [weak self] in
+            guard let self, self.bridgedFlushToken == token else { return }
+            self.flushBridgedHeard()
+        }
+    }
+
+    private func flushBridgedHeard() {
+        cancelBridgedFlush()
+        let heard = bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines)
+        bridgedHeard = ""
+        guard !heard.isEmpty, supervisorBridgeActive else { return }
+        forwardToSupervisor(heard)
+    }
+
+    private func forwardToSupervisor(_ message: String) {
+        let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, supervisorBridgeActive, let ask = onAskSupervisor else { return }
+        let current = generation
+        bridgedWaiting += 1
+        updateState()
+        ask(clean) { [weak self] reply in
+            self?.onQueue { session in
+                guard session.generation == current else { return }
+                if session.bridgedWaiting > 0 { session.bridgedWaiting -= 1 }
+                guard session.isOn, session.voiceOn, session.supervisorBridgeActive else {
+                    session.updateState()
+                    return
+                }
+                session.speakTts(reply)
+            }
+        }
+    }
+
+    private func abortTtsRequest() {
+        ttsGen += 1
+        ttsBusy = false
+        ttsPlaying = false
+        let cancel = cancelTts
+        cancelTts = nil
+        cancel?()
+    }
+
+    private func speakTts(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        abortTtsRequest()
+        if playing || state == .speaking { onInterrupted?() }
+        playing = false
+        guard !clean.isEmpty, isOn, voiceOn, !paused, let configuration, let ttsClient else {
+            updateState()
+            return
+        }
+        let gen = ttsGen
+        ttsBusy = true
+        ttsPlaying = false
+        updateState()
+        let body = GeminiLive.ttsBody(text: clean, voice: configuration.voice)
+        cancelTts = ttsClient.stream(
+            apiKey: configuration.apiKey,
+            body: body,
+            onEvent: { [weak self] event in
+                self?.onQueue { session in
+                    guard session.ttsGen == gen else { return }
+                    session.handleTtsEvent(event)
+                }
+            },
+            onComplete: { [weak self] result in
+                self?.onQueue { session in
+                    guard session.ttsGen == gen else { return }
+                    session.cancelTts = nil
+                    session.ttsBusy = false
+                    session.ttsPlaying = false
+                    if case .failure(let error) = result {
+                        let msg = error.localizedDescription
+                        if msg.lowercased().contains("api key") {
+                            session.configuration = nil
+                            session.setState(.error(msg))
+                            return
+                        }
+                        session.append(.notice, "Couldn't speak reply: \(msg)", open: false)
+                    }
+                    session.updateState()
+                }
+            }
+        )
+    }
+
+    private func handleTtsEvent(_ event: JSON) {
+        let parts = event["candidates"][0]["content"]["parts"].array
+        for part in parts {
+            let inline = part["inlineData"]
+            guard let mime = inline["mimeType"].string,
+                  let base64 = inline["data"].string,
+                  let raw = Data(base64Encoded: base64),
+                  let pcm = GeminiLive.extractPCM(mimeType: mime, data: raw),
+                  !pcm.isEmpty else { continue }
+            lastSupervisor = now()
+            ttsPlaying = true
+            if voiceOn && !paused { onAudio?(pcm) }
+            updateState()
+        }
     }
 
     /// Whether an announcement may go now: connected, quiet, and the person
@@ -1156,9 +1332,9 @@ public final class VoiceSession {
         }
         if !ready {
             setState(.connecting)
-        } else if playing {
+        } else if playing || ttsPlaying {
             setState(.speaking)
-        } else if !pendingCalls.isEmpty || awaitingReplySince != nil || modelTurn {
+        } else if !pendingCalls.isEmpty || bridgedWaiting > 0 || ttsBusy || awaitingReplySince != nil || modelTurn {
             setState(.thinking)
         } else {
             setState(.listening)

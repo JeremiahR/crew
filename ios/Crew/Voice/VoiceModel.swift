@@ -34,7 +34,9 @@ final class VoiceModel {
         self.config = config
         stream = StreamModel(app: app, config: config)
         source = AppAgents(app: app, config: config)
-        session = VoiceSession(tools: VoiceTools(source: source), textClient: GeminiTextClient()) { key in
+        session = VoiceSession(tools: VoiceTools(source: source),
+                               textClient: GeminiTextClient(url: GeminiLive.textURL),
+                               ttsClient: GeminiTextClient(url: GeminiLive.ttsURL)) { key in
             GeminiSocket(apiKey: key)
         }
 
