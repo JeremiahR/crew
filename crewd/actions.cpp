@@ -75,13 +75,17 @@ void Daemon::handleFleetAction(Client *client, const Value &message) {
     };
 
     if (action != "peek" && action != "answer" && action != "start"
-        && action != "close" && action != "restart" && action != "rename") {
+        && action != "close" && action != "restart" && action != "rename" && action != "focus") {
         reply(actionFailure("Unknown fleet action \"" + action + "\"."));
         return;
     }
 
     Client *handler = findActionHandler(nullptr);
     if (!handler) {
+        if (action == "focus") {
+            reply(actionFailure("No Crew window or phone is connected to focus an agent."));
+            return;
+        }
         const std::string computer = trimmed(message["computer"].toString());
         if (!computer.empty()
             && lowercase(computer) != lowercase(hostName())

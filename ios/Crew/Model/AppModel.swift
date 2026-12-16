@@ -296,6 +296,15 @@ final class AppModel {
         if !agent.title.isEmpty { obj["title"] = .string(agent.title) }
         let req = agent.observation["request"]
         if case .object = req { obj["request"] = req }
+        if let screen = host.connection.screens[agent.id] {
+            let tail = screen.text
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                .suffix(10)
+                .joined(separator: "\n")
+            if !tail.isEmpty { obj["screen_tail"] = .string(tail) }
+        }
         return .object(obj)
     }
 
@@ -305,10 +314,24 @@ final class AppModel {
         }
     }
 
+    private func fleetComputersJson() -> [JSON] {
+        orderedHosts.map { host in
+            .object([
+                "id": .string(host.connection.welcome?.id ?? host.computer.id),
+                "key": .string(host.computer.id),
+                "name": .string(host.name),
+                "local": .bool(false),
+                "connected": .bool(host.state == .connected),
+                "recent": .array(host.recent.map { .string($0) }),
+            ])
+        }
+    }
+
     private func fleetSnapshotResponse() -> JSON {
         .object([
             "scope": .string("fleet"),
             "agents": .array(fleetAgentsJson()),
+            "computers": .array(fleetComputersJson()),
         ])
     }
 
@@ -501,11 +524,24 @@ final class AppModel {
             return
         }
         var found: [(HostModel, Agent)] = []
+        let normSpec = spec.lowercased().filter { $0.isLetter || $0.isNumber }
         for host in orderedHosts {
             guard hostMatches(host, computer: computer) else { continue }
             for agent in host.agents {
                 if agent.id == spec || agent.name.caseInsensitiveCompare(spec) == .orderedSame {
                     found.append((host, agent))
+                }
+            }
+        }
+        if found.isEmpty && !normSpec.isEmpty {
+            for host in orderedHosts {
+                guard hostMatches(host, computer: computer) else { continue }
+                for agent in host.agents {
+                    let normName = agent.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                    let normDir = URL(fileURLWithPath: agent.directory).lastPathComponent.lowercased().filter { $0.isLetter || $0.isNumber }
+                    if normName == normSpec || normDir == normSpec || normName.contains(normSpec) {
+                        found.append((host, agent))
+                    }
                 }
             }
         }
@@ -612,6 +648,10 @@ final class AppModel {
             }
             host.connection.rename(target.id, to: newName)
             reply(["ok": true, "id": .string(target.id), "name": .string(newName),
+                   "host": .string(crewdId), "computer": .string(host.name)])
+        case "focus":
+            path = [AgentRef(computer: host.computer.id, agent: target.id)]
+            reply(["ok": true, "id": .string(target.id), "name": .string(target.name),
                    "host": .string(crewdId), "computer": .string(host.name)])
         default:
             reply(["ok": false, "error": .string("Unknown fleet action \"\(action)\".")])

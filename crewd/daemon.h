@@ -193,6 +193,10 @@ private:
     void broadcastSupervisorStatus();
     void loadStream();
     void saveStream();
+    Value pendingDecisions() const;
+    Value streamTail(int limit) const;
+    std::string buildSupervisorContext() const;
+    std::string resolveAgentDisplayName(const std::string &spec) const;
     void handleConfigRequest(Client *client, const Value &message);
     Value handleLocalConfig(const Value &message);
     void handleFleetList(Client *client, const Value &message);
@@ -204,6 +208,7 @@ private:
     bool hasEventSubscribers() const;
     Value localAgentInfo(const Terminal *terminal) const;
     Value localFleetAgents() const;
+    Value localComputers() const;
     void syncLocalEvents(bool sendSnapshots);
     void input(Terminal *terminal, const Value &message);
     void stateChanged(Terminal *terminal);

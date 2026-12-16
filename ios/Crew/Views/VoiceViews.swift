@@ -635,7 +635,24 @@ struct VoiceSettingsView: View {
                         Text("Codex").tag("codex")
                         Text("Antigravity").tag("agy")
                     }
-                    TextField("Model (optional)", text: Binding(
+                    if config.supervisorAgent == "claude" || config.supervisorAgent == "codex" {
+                        let presets: [(String, String)] = config.supervisorAgent == "claude"
+                            ? [("", "Default"), ("sonnet", "sonnet"), ("opus", "opus"), ("haiku", "haiku")]
+                            : [("", "Default"), ("gpt-5.4", "gpt-5.4"), ("o3", "o3")]
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(presets, id: \.0) { id, label in
+                                    Button(label) {
+                                        config.supervisorModel = id
+                                        voice.stream.syncSupervisorConfig()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(config.supervisorModel == id ? .accentColor : .secondary)
+                                }
+                            }
+                        }
+                    }
+                    TextField(config.supervisorAgent == "claude" ? "Model ID (e.g. sonnet, opus)" : "Model (optional)", text: Binding(
                         get: { config.supervisorModel },
                         set: { config.supervisorModel = $0; voice.stream.syncSupervisorConfig() }
                     ))

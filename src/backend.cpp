@@ -332,7 +332,8 @@ void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::stateChanged, this, &Backend::approvalsChanged);
     host->setFleetHandler([this] {
         return QCborMap{{QStringLiteral("scope"), QStringLiteral("fleet")},
-                        {QStringLiteral("agents"), fleetAgentsCbor()}};
+                        {QStringLiteral("agents"), fleetAgentsCbor()},
+                        {QStringLiteral("computers"), fleetComputersCbor()}};
     });
     host->setFleetWatchHandler([this, host](bool active) { setHostFleetWatch(host, active); });
 }
@@ -368,6 +369,19 @@ QCborMap Backend::fleetAgentInfo(const Session *session) const {
     const QCborValue req = session->observation().value(QStringLiteral("request"));
     if (req.isMap())
         info.insert(QStringLiteral("request"), req);
+    if (session->hasScreen() && session->cols() > 0) {
+        const int total = session->scrollbackLines() + session->rows();
+        QStringList tail;
+        for (int line = total - 1; line >= 0 && tail.size() < 10; --line) {
+            QString row = session->text(line, 0, line, session->cols() - 1);
+            while (!row.isEmpty() && row.back().isSpace())
+                row.chop(1);
+            if (!row.trimmed().isEmpty())
+                tail.prepend(row);
+        }
+        if (!tail.isEmpty())
+            info.insert(QStringLiteral("screen_tail"), tail.join('\n'));
+    }
     return info;
 }
 
@@ -375,6 +389,22 @@ QCborArray Backend::fleetAgentsCbor() const {
     QCborArray list;
     for (const Session *session : m_sessions)
         list.append(fleetAgentInfo(session));
+    return list;
+}
+
+QCborArray Backend::fleetComputersCbor() const {
+    QCborArray list;
+    for (const Host *host : m_hosts) {
+        QCborArray recent;
+        for (const QString &dir : host->recentDirectories())
+            recent.append(dir);
+        list.append(QCborMap{{QStringLiteral("id"), host->crewdId().isEmpty() ? host->directoryId() : host->crewdId()},
+                             {QStringLiteral("key"), host->key()},
+                             {QStringLiteral("name"), host->name()},
+                             {QStringLiteral("local"), host->isLocal()},
+                             {QStringLiteral("connected"), host->connected()},
+                             {QStringLiteral("recent"), recent}});
+    }
     return list;
 }
 

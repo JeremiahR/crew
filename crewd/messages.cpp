@@ -115,18 +115,129 @@ void Daemon::finishSend(int64_t id, const Value &result) {
     send(requester, reply);
 }
 
+std::string normalizeAgentName(const std::string &raw) {
+    std::string s = lowercase(trimmed(raw));
+    if (s.rfind("the ", 0) == 0)
+        s.erase(0, 4);
+    if (s.size() > 6 && s.compare(s.size() - 6, 6, " agent") == 0)
+        s.erase(s.size() - 6);
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            out += char(c);
+    }
+    return out;
+}
+
+std::string pathBasename(const std::string &path) {
+    size_t end = path.size();
+    while (end > 1 && path[end - 1] == '/')
+        --end;
+    const size_t slash = path.rfind('/', end - 1);
+    return slash == std::string::npos ? path.substr(0, end) : path.substr(slash + 1, end - slash - 1);
+}
+
+int editDistance(const std::string &a, const std::string &b) {
+    const size_t m = a.size(), n = b.size();
+    std::vector<int> prev(n + 1), cur(n + 1);
+    for (size_t j = 0; j <= n; ++j)
+        prev[j] = int(j);
+    for (size_t i = 1; i <= m; ++i) {
+        cur[0] = int(i);
+        for (size_t j = 1; j <= n; ++j) {
+            const int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        prev.swap(cur);
+    }
+    return prev[n];
+}
+
 Terminal *Daemon::findAgent(const std::string &spec, const Terminal *except, std::string *problem) const {
-    const std::string want = lowercase(spec);
-    std::vector<Terminal *> found;
+    const std::string want = lowercase(trimmed(spec));
+    std::vector<Terminal *> candidates;
     for (Terminal *t : m_terminals)
-        if (t != except && (t->id() == spec || lowercase(t->name()) == want))
-            found.push_back(t);
-    if (found.size() == 1)
-        return found.front();
-    if (found.empty())
+        if (t != except)
+            candidates.push_back(t);
+
+    auto pick = [&](const std::vector<Terminal *> &hits) -> Terminal * {
+        if (hits.size() == 1)
+            return hits.front();
+        if (hits.size() > 1) {
+            std::string names;
+            for (size_t i = 0; i < hits.size(); ++i) {
+                if (i)
+                    names += ", ";
+                names += hits[i]->name() + " (" + hits[i]->id() + ")";
+            }
+            if (problem)
+                *problem = "Several agents match \"" + spec + "\": " + names + ". Use the id from `crewd --agents`.";
+        }
+        return nullptr;
+    };
+
+    // 1. Exact id.
+    for (Terminal *t : candidates)
+        if (t->id() == spec)
+            return t;
+
+    // 2. Exact case-insensitive name.
+    std::vector<Terminal *> hits;
+    for (Terminal *t : candidates)
+        if (lowercase(t->name()) == want)
+            hits.push_back(t);
+    if (!hits.empty())
+        return pick(hits);
+
+    const std::string norm = normalizeAgentName(spec);
+    if (!norm.empty()) {
+        // 3. Normalized equality with name or folder basename.
+        for (Terminal *t : candidates) {
+            if (normalizeAgentName(t->name()) == norm || normalizeAgentName(pathBasename(t->directory())) == norm)
+                hits.push_back(t);
+        }
+        if (!hits.empty())
+            return pick(hits);
+
+        // 4. Drop trailing 's' or substring match on normalized name/folder.
+        const std::string singular = (norm.size() > 2 && norm.back() == 's') ? norm.substr(0, norm.size() - 1) : norm;
+        for (Terminal *t : candidates) {
+            const std::string tn = normalizeAgentName(t->name());
+            const std::string td = normalizeAgentName(pathBasename(t->directory()));
+            const std::string tns = (tn.size() > 2 && tn.back() == 's') ? tn.substr(0, tn.size() - 1) : tn;
+            const std::string tds = (td.size() > 2 && td.back() == 's') ? td.substr(0, td.size() - 1) : td;
+            if (tns == singular || tds == singular || tn.find(norm) != std::string::npos
+                || td.find(norm) != std::string::npos) {
+                hits.push_back(t);
+            }
+        }
+        if (!hits.empty())
+            return pick(hits);
+
+        // 5. Small edit distance fallback.
+        const int maxDist = norm.size() >= 5 ? 2 : 1;
+        int best = maxDist + 1;
+        for (Terminal *t : candidates) {
+            const std::string tn = normalizeAgentName(t->name());
+            const std::string td = normalizeAgentName(pathBasename(t->directory()));
+            const int d = std::min(tn.empty() ? 99 : editDistance(norm, tn),
+                                   td.empty() ? 99 : editDistance(norm, td));
+            if (d <= maxDist) {
+                if (d < best) {
+                    best = d;
+                    hits.clear();
+                }
+                if (d == best)
+                    hits.push_back(t);
+            }
+        }
+        if (!hits.empty())
+            return pick(hits);
+    }
+
+    if (problem)
         *problem = "No agent called \"" + spec + "\". `crewd --agents` lists them.";
-    else
-        *problem = "Several agents are called \"" + spec + "\". Use the id from `crewd --agents`.";
     return nullptr;
 }
 
@@ -153,7 +264,12 @@ Value Daemon::enqueueMessage(const Value &from, Terminal *target, const std::str
         message.reason = "destructive";
     else if (target->skipPermissions())
         message.reason = "unprompted";
-    message.approved = !m_askBeforeMessages && message.reason.empty();
+    // Direct non-destructive messages sent on behalf of the user by the
+    // Supervisor deliver immediately instead of asking a second time;
+    // destructive commands, bursts, Auto targets, and unsolicited agent-to-
+    // agent messages still gate behind approval cards.
+    const bool fromSupervisor = from["id"].toString() == "supervisor";
+    message.approved = (fromSupervisor || !m_askBeforeMessages) && message.reason.empty();
 
     const Value to = Value::map({{"id", target->id()}, {"name", target->name()}, {"computer", hostName()}});
     const std::string id = message.id;

@@ -203,6 +203,9 @@ signals:
 private:
     void handleAgentSend(Host *source, const QCborMap &message);
     void handleFleetAction(Host *source, const QCborMap &message);
+    QList<Session *> matchSessions(const QString &spec, const QString &computer = {},
+                                   const Host *excludeHost = nullptr, const QString &excludeId = {}) const;
+    QCborArray fleetComputersCbor() const;
     void sendMessagePolicy(Host *host);
     void notePhase(Session *session);
     void syncDecisions();

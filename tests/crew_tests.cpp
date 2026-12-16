@@ -5500,7 +5500,9 @@ JSON
 
             sub.terminate();
             QTRY_VERIFY_WITH_TIMEOUT(sub.state() == QProcess::NotRunning, 5000);
-            QTRY_VERIFY_WITH_TIMEOUT(!rig.local()->fleetWatchActive(), 5000);
+            // Primary crewd keeps fleet watch active for live Supervisor context;
+            // non-primary `remote` below verifies watch turns off when unused.
+            QVERIFY(rig.local()->fleetWatchActive());
         }
 
         // 3. One-shot `crewd --events --once --state done` on remote wakes up on local agent finishing.
@@ -6390,6 +6392,230 @@ JSON
         QTRY_VERIFY_WITH_TIMEOUT(cli.state() == QProcess::NotRunning, 5000);
         QCOMPARE(cli.exitCode(), 0);
         QTRY_COMPARE(rig.backend->askBeforeAgentMessages(), true);
+    }
+
+    void supervisorUpgradeContextFuzzyFocusStreamAndNoSplitBrain() {
+        QTemporaryDir dir;
+        const QString stdinDump = dir.path() + "/sup-stdin.txt";
+        const QString fakeClaude = dir.path() + "/fake-claude.sh";
+        // Echoes stdin to a file, calls read_screen & focus_agent using the agent's UUID,
+        // and replies with whether [crew context] was injected.
+        write(fakeClaude,
+              "#!/bin/sh\n"
+              "while IFS= read -r line; do\n"
+              "  printf '%s\\n' \"$line\" >> '" + stdinDump.toUtf8() + "'\n"
+              "  if printf '%s' \"$line\" | grep -q 'badmodel'; then\n"
+              "    printf '{\"type\":\"result\",\"is_error\":true,\"result\":\"There is an issue with the selected model (Opus 5.5).\"}\\n'\n"
+              "    continue\n"
+              "  fi\n"
+              "  agents_out=$(printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_agents\",\"arguments\":{}}}\\n' | '" CREWD_PROGRAM "' --mcp --socket \"$CREW_SOCKET\")\n"
+              "  mac_id=$(printf '%s' \"$agents_out\" | sed -n 's/.*\\\\\"id\\\\\":\\\\\"\\([^\\\\\"]*\\)\\\\\",\\\\\"name\\\\\":\\\\\"Mac!\\\\\".*/\\1/p')\n"
+              "  [ -z \"$mac_id\" ] && mac_id=$(printf '%s' \"$agents_out\" | python3 -c 'import sys,json; r=json.loads(sys.stdin.read()); d=json.loads(r[\"result\"][\"content\"][0][\"text\"]); print(next((a[\"id\"] for a in d.get(\"agents\",[]) if a.get(\"name\")==\"Mac!\"), \"\"))')\n"
+              "  printf '{\"type\":\"system\",\"session_id\":\"upg-conv-1\"}\\n'\n"
+              "  printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"mcp__crew__read_screen\",\"input\":{\"agent\":\"%s\"}},{\"type\":\"tool_use\",\"name\":\"mcp__crew__focus_agent\",\"input\":{\"agent\":\"%s\"}}]}}\\n' \"$mac_id\" \"$mac_id\"\n"
+              "  if printf '%s' \"$line\" | grep -q '\\[crew context\\]' && printf '%s' \"$line\" | grep -q 'Mac!'; then\n"
+              "    printf '{\"type\":\"result\",\"session_id\":\"upg-conv-1\",\"result\":\"Mac! is ready.\"}\\n'\n"
+              "  else\n"
+              "    printf '{\"type\":\"result\",\"session_id\":\"upg-conv-1\",\"result\":\"Missing context.\"}\\n'\n"
+              "  fi\n"
+              "done\n");
+        QFile::setPermissions(fakeClaude, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'mac-screen-ready\\n'; sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        rig.daemon->daemon().setHookProgram(CREWD_PROGRAM);
+        rig.daemon->daemon().supervisor()->setProgramOverride("claude", {fakeClaude.toStdString()});
+        QTRY_VERIFY_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().primary, 5000);
+
+        QTemporaryDir work1, work2;
+        QCOMPARE(create(*rig.backend, "local", "claude", work1.path(), "Mac!"), QString());
+        QCOMPARE(create(*rig.backend, "local", "claude", work2.path(), "Crew Too"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->sessions().size(), 2, 5000);
+
+        Session *mac = nullptr;
+        Session *crewToo = nullptr;
+        for (QObject *o : rig.backend->sessions()) {
+            auto *s = qobject_cast<Session *>(o);
+            if (s && s->name() == "Mac!")
+                mac = s;
+            if (s && s->name() == "Crew Too")
+                crewToo = s;
+        }
+        QVERIFY(mac && crewToo);
+        mac->attach(24, 80);
+        crewToo->attach(24, 80);
+        QTRY_VERIFY_WITH_TIMEOUT(mac->running() && crewToo->running(), 5000);
+        // Focus Crew Too initially so focus_agent("mac") clearly changes focus.
+        const int macIdx = rig.backend->sessions().indexOf(mac);
+        const int crewIdx = rig.backend->sessions().indexOf(crewToo);
+        rig.backend->setCurrent(crewIdx);
+        QCOMPARE(rig.backend->current(), crewIdx);
+
+        // 1. No split-brain: when Voice uses the Supervisor bridge, agent state changes
+        //    do NOT trigger client-side Gemini SSE announcements.
+        FakeGemini gemini;
+        FakeTextSse sse;
+        BackendAgents voiceAgents(rig.backend.get());
+        Voice::Options voiceOpts;
+        voiceOpts.url = gemini.url();
+        voiceOpts.textUrl = sse.url();
+        voiceOpts.key = "test-key";
+        voiceOpts.audio = false;
+        Voice voice(&voiceAgents, voiceOpts);
+        rig.backend->attachVoice(&voice);
+        QVERIFY(voice.usingSupervisorBridge());
+        voice.setPanelOpen(true);
+        emit voiceAgents.changed();
+        QTest::qWait(200);
+        QCOMPARE(sse.bodies.size(), 0);
+        QCOMPARE(gemini.connections, 0);
+
+        // 2. MCP tools: fuzzy matching ("mac" -> "Mac!"), rich list_agents, focus_agent,
+        //    direct non-destructive Supervisor send_message even with askBeforeAgentMessages=true,
+        //    while destructive send_message AND agent-to-agent crewd --send still gate.
+        QCOMPARE(rig.backend->askBeforeAgentMessages(), true);
+
+        QProcess mcp;
+        mcp.start(CREWD_PROGRAM, {"--mcp", "--socket", rig.daemon->socketPath()});
+        QVERIFY(mcp.waitForStarted(5000));
+        auto stopMcp = qScopeGuard([&] {
+            mcp.closeWriteChannel();
+            if (!mcp.waitForFinished(3000)) {
+                mcp.kill();
+                mcp.waitForFinished(2000);
+            }
+        });
+        int rpcId = 1;
+        auto callTool = [&](const QString &name, const QJsonObject &args) -> QJsonObject {
+            const QJsonObject req{
+                {"jsonrpc", "2.0"},
+                {"id", rpcId++},
+                {"method", "tools/call"},
+                {"params", QJsonObject{{"name", name}, {"arguments", args}}},
+            };
+            mcp.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n");
+            mcp.waitForBytesWritten(3000);
+            QByteArray buf;
+            const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 10000;
+            while (!buf.contains('\n') && QDateTime::currentMSecsSinceEpoch() < deadline) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (mcp.bytesAvailable() > 0 || mcp.waitForReadyRead(50))
+                    buf += mcp.readAllStandardOutput();
+            }
+            const int nl = buf.indexOf('\n');
+            const QJsonObject rpc = nl >= 0 ? QJsonDocument::fromJson(buf.left(nl)).object() : QJsonObject();
+            const QString text = rpc.value("result").toObject().value("content").toArray().first().toObject().value("text").toString();
+            return QJsonDocument::fromJson(text.toUtf8()).object();
+        };
+
+        // Fuzzy read_screen("mac") finds "Mac!".
+        QTRY_VERIFY_WITH_TIMEOUT(callTool("read_screen", {{"agent", "mac"}})
+                                     .value("lines").toArray().contains("mac-screen-ready"),
+                                 5000);
+
+        // Fuzzy focus_agent("mac") switches active tab to Mac!.
+        const QJsonObject focused = callTool("focus_agent", {{"agent", "mac"}});
+        QVERIFY2(focused.value("ok").toBool(), qPrintable(QJsonDocument(focused).toJson(QJsonDocument::Compact)));
+        QTRY_COMPARE(rig.backend->current(), macIdx);
+
+        // Non-destructive Supervisor send_message delivers immediately even when askBeforeAgentMessages=true.
+        const QJsonObject safeSupSend = callTool("send_message", {{"agent", "mac"}, {"text", "check git status"}});
+        QVERIFY2(safeSupSend.value("ok").toBool(), qPrintable(QJsonDocument(safeSupSend).toJson(QJsonDocument::Compact)));
+        QVERIFY2(safeSupSend.value("status").toString() == "delivered" || safeSupSend.value("status").toString() == "queued",
+                 qPrintable(QJsonDocument(safeSupSend).toJson(QJsonDocument::Compact)));
+
+        // Destructive Supervisor send_message STILL requires human approval.
+        const QJsonObject badSupSend = callTool("send_message", {{"agent", "mac"}, {"text", "git push --force origin master"}});
+        QVERIFY(badSupSend.value("ok").toBool());
+        QCOMPARE(badSupSend.value("status").toString(), QString("approval"));
+
+        // Unsolicited agent-to-agent `crewd --send` STILL requires approval when askBeforeAgentMessages=true.
+        QProcess agentSend;
+        QProcessEnvironment sendEnv = QProcessEnvironment::systemEnvironment();
+        sendEnv.insert("CREW_SESSION", crewToo->id());
+        agentSend.setProcessEnvironment(sendEnv);
+        agentSend.start(CREWD_PROGRAM, {"--send", "--socket", rig.daemon->socketPath(), "mac", "hey from crew too"});
+        QTRY_VERIFY_WITH_TIMEOUT(agentSend.state() == QProcess::NotRunning, 5000);
+        QCOMPARE(agentSend.exitCode(), 0);
+        const QByteArray sendOut = agentSend.readAllStandardOutput();
+        QVERIFY2(sendOut.toLower().contains("approve") || sendOut.toLower().contains("waiting"), sendOut.constData());
+
+        // list_agents includes screen_tail, computers (with recent), and pending_decisions.
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QJsonObject listed = callTool("list_agents", {});
+            if (listed.value("computers").toArray().isEmpty())
+                return false;
+            if (listed.value("pending_decisions").toArray().isEmpty())
+                return false;
+            for (const QJsonValue &v : listed.value("agents").toArray()) {
+                const QJsonObject a = v.toObject();
+                if (a.value("name").toString() == "Mac!" && a.value("screen_tail").toString().contains("mac-screen-ready"))
+                    return true;
+            }
+            return false;
+        })(), 5000);
+
+        // 3. Headless Supervisor receives [crew context], resolves raw UUIDs in tool-action
+        //    rows to human names ("Read Mac!", "Switched to Mac!"), and read_stream sees them.
+        auto findEntry = [&](const QString &key) -> QVariantMap {
+            for (const QVariant &v : rig.backend->feed()) {
+                const QVariantMap m = v.toMap();
+                if (m.value("key").toString() == key)
+                    return m;
+            }
+            return {};
+        };
+
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/ctx1"}, {"kind", "you"}, {"text", "how is mac?"}}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/ctx1").value("status").toString(), QString("done"), 5000);
+        QCOMPARE(findEntry("r/u/ctx1").value("text").toString(), QString("Mac! is ready."));
+        QCOMPARE(findEntry("t/u/ctx1/1").value("text").toString(), QString("Read Mac!"));
+        QCOMPARE(findEntry("t/u/ctx1/2").value("text").toString(), QString("Switched to Mac!"));
+
+        // read_stream returns recent entries and open decisions.
+        const QJsonObject streamRes = callTool("read_stream", {{"limit", 10}});
+        QVERIFY(streamRes.value("ok").toBool());
+        QVERIFY(!streamRes.value("entries").toArray().isEmpty());
+        QVERIFY(!streamRes.value("pending_decisions").toArray().isEmpty());
+
+        // 4. Invalid model error includes an actionable Settings preset hint.
+        rig.backend->setSupervisorModel("Opus 5.5");
+        QTRY_COMPARE_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().model, std::string("Opus 5.5"), 5000);
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/badm"}, {"kind", "you"}, {"text", "badmodel"}}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/badm").value("status").toString(), QString("error"), 5000);
+        QVERIFY2(findEntry("r/u/badm").value("text").toString().contains("Settings"),
+                 qPrintable(findEntry("r/u/badm").value("text").toString()));
+
+        // 5. Settings.qml model presets render without warnings and set supervisorModel.
+        Theme theme(dir.path());
+        Translator translator(dir.path() + "/no-language");
+        QCoreApplication::installTranslator(&translator);
+        auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+        Updater updater(Updater::Options{});
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", rig.backend.get());
+        engine.rootContext()->setContextProperty("sync", rig.backend->sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", &updater);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *sonnetPreset = item(window->contentItem(), "supervisorModelPreset:sonnet");
+        QVERIFY(sonnetPreset);
+        QMetaObject::invokeMethod(sonnetPreset, "clicked");
+        QCOMPARE(rig.backend->supervisorModel(), QString("sonnet"));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 };
 

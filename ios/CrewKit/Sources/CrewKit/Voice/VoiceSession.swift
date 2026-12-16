@@ -879,6 +879,7 @@ public final class VoiceSession {
     }
 
     private func noticeAlreadyWaiting() {
+        guard !supervisorBridgeActive else { return }
         let all = tools.source?.voiceAgents ?? []
         for agent in all where agent.state == .needsYou && !noticedWaiting.contains(agent.id) {
             noticedWaiting.insert(agent.id)
@@ -906,6 +907,10 @@ public final class VoiceSession {
             noticedWaiting.remove(agent.id)
         }
         guard isOn else { return }
+        if supervisorBridgeActive {
+            _ = announcements.takeItems(stillTrue: { _ in false })
+            return
+        }
         for announcement in tools.update() { announcements.add(announcement) }
         if !voiceOn && textClient != nil && socket == nil {
             if !panelOpen && chatHistory.isEmpty {
@@ -926,6 +931,10 @@ public final class VoiceSession {
     /// text summary with a 150ms-bounded screen tail for every announced agent
     /// so both `needsYou` and `done` updates say concisely what happened.
     private func deliverTyped() {
+        if supervisorBridgeActive {
+            _ = announcements.takeItems(stillTrue: { _ in false })
+            return
+        }
         guard !textBusy, !readingAnnouncement, !announcements.isEmpty else { return }
         let ordered = announcements.takeItems(stillTrue: tools.stillTrue)
         guard !ordered.isEmpty else { return }
@@ -1033,6 +1042,10 @@ public final class VoiceSession {
     }
 
     private func deliver() {
+        if supervisorBridgeActive {
+            _ = announcements.takeItems(stillTrue: { _ in false })
+            return
+        }
         guard !announcements.isEmpty, canAnnounce, !readingAnnouncement else { return }
         let ordered = announcements.takeItems(stillTrue: tools.stillTrue)
         guard !ordered.isEmpty else { return }
@@ -1093,6 +1106,10 @@ public final class VoiceSession {
     }
 
     private func flushScreenUpdates() {
+        if supervisorBridgeActive {
+            dirtyScreens.removeAll()
+            return
+        }
         guard ready, !paused, !playing, !modelTurn, pendingCalls.isEmpty, awaitingReplySince == nil,
               !readingAnnouncement, !readingScreenUpdate, !dirtyScreens.isEmpty else { return }
         guard silentSinceTurn < 3 else { return }

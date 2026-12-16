@@ -117,4 +117,22 @@ void Daemon::saveStream() {
     writeFileAtomically(m_streamFile, Value::map({{"stream", Value::array(m_stream)}}).toJson());
 }
 
+Value Daemon::pendingDecisions() const {
+    Value out = Value::array();
+    for (const Value &entry : m_stream) {
+        if (entry["kind"].toString() == "decision" && entry["state"].toString() == "open")
+            out.append(entry);
+    }
+    return out;
+}
+
+Value Daemon::streamTail(int limit) const {
+    Value out = Value::array();
+    const size_t n = m_stream.size();
+    const size_t start = n > size_t(limit) ? n - size_t(limit) : 0;
+    for (size_t i = start; i < n; ++i)
+        out.append(m_stream[i]);
+    return out;
+}
+
 } // namespace crewd

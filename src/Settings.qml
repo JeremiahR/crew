@@ -991,52 +991,83 @@ Rectangle {
                                     }
                                 }
                                 RowDivider {}
-                                RowLayout {
+                                ColumnLayout {
+                                    id: supervisorModelRow
                                     Layout.fillWidth: true
                                     Layout.margins: 12
                                     Layout.leftMargin: 14
                                     Layout.rightMargin: 14
-                                    spacing: 12
+                                    spacing: 8
 
-                                    RowLabels {
-                                        title: qsTr("Model override")
-                                        subtitle: qsTr("Leave blank to use the CLI's default model")
-                                    }
-                                    Rectangle {
-                                        Layout.preferredWidth: 196
-                                        Layout.preferredHeight: 30
-                                        radius: win.smallRadius + 1
-                                        color: settings.fieldBg
-                                        border.width: 1
-                                        border.color: supervisorModelField.activeFocus ? theme.accent : settings.lineStrong
-                                        TextInput {
-                                            id: supervisorModelField
-                                            objectName: "supervisorModelField"
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 10
-                                            anchors.rightMargin: 10
-                                            verticalAlignment: TextInput.AlignVCenter
-                                            color: win.ink
-                                            selectionColor: theme.accent
-                                            selectedTextColor: theme.accentForeground
-                                            font.pixelSize: 13
-                                            font.family: theme.fixedFamily
-                                            clip: true
-                                            selectByMouse: true
-                                            text: backend.supervisorModel
-                                            onEditingFinished: backend.supervisorModel = text
-                                            Keys.onReturnPressed: { backend.supervisorModel = text; focus = false }
-                                            Keys.onEnterPressed: { backend.supervisorModel = text; focus = false }
-                                            Keys.onEscapePressed: win.dismiss()
+                                    readonly property var modelPresets: backend.supervisorAgent === "claude"
+                                        ? [{ id: "", label: qsTr("Default") },
+                                           { id: "sonnet", label: "sonnet" },
+                                           { id: "opus", label: "opus" },
+                                           { id: "haiku", label: "haiku" }]
+                                        : backend.supervisorAgent === "codex"
+                                        ? [{ id: "", label: qsTr("Default") },
+                                           { id: "gpt-5.4", label: "gpt-5.4" },
+                                           { id: "o3", label: "o3" }]
+                                        : [{ id: "", label: qsTr("Default") }]
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 12
+
+                                        RowLabels {
+                                            title: qsTr("Model override")
+                                            subtitle: qsTr("Pick a preset or enter a CLI model ID")
                                         }
-                                        Text {
-                                            anchors.fill: supervisorModelField
-                                            verticalAlignment: Text.AlignVCenter
-                                            visible: !supervisorModelField.text.length
-                                            text: qsTr("CLI default")
-                                            color: win.faint
-                                            font.pixelSize: 13
-                                            font.family: theme.fixedFamily
+                                        Rectangle {
+                                            Layout.preferredWidth: 196
+                                            Layout.preferredHeight: 30
+                                            radius: win.smallRadius + 1
+                                            color: settings.fieldBg
+                                            border.width: 1
+                                            border.color: supervisorModelField.activeFocus ? theme.accent : settings.lineStrong
+                                            TextInput {
+                                                id: supervisorModelField
+                                                objectName: "supervisorModelField"
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 10
+                                                verticalAlignment: TextInput.AlignVCenter
+                                                color: win.ink
+                                                selectionColor: theme.accent
+                                                selectedTextColor: theme.accentForeground
+                                                font.pixelSize: 13
+                                                font.family: theme.fixedFamily
+                                                clip: true
+                                                selectByMouse: true
+                                                text: backend.supervisorModel
+                                                onEditingFinished: backend.supervisorModel = text
+                                                Keys.onReturnPressed: { backend.supervisorModel = text; focus = false }
+                                                Keys.onEnterPressed: { backend.supervisorModel = text; focus = false }
+                                                Keys.onEscapePressed: win.dismiss()
+                                            }
+                                            Text {
+                                                anchors.fill: supervisorModelField
+                                                verticalAlignment: Text.AlignVCenter
+                                                visible: !supervisorModelField.text.length
+                                                text: backend.supervisorAgent === "claude" ? "sonnet / opus" : qsTr("CLI default")
+                                                color: win.faint
+                                                font.pixelSize: 13
+                                                font.family: theme.fixedFamily
+                                            }
+                                        }
+                                    }
+
+                                    SegmentedBar {
+                                        visible: supervisorModelRow.modelPresets.length > 1
+                                        Repeater {
+                                            model: supervisorModelRow.modelPresets
+                                            delegate: SegmentItem {
+                                                required property var modelData
+                                                objectName: "supervisorModelPreset:" + modelData.id
+                                                label: modelData.label
+                                                checked: backend.supervisorModel === modelData.id
+                                                onClicked: backend.supervisorModel = modelData.id
+                                            }
                                         }
                                     }
                                 }

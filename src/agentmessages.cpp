@@ -41,17 +41,7 @@ void Backend::handleAgentSend(Host *source, const QCborMap &message) {
     const QString to = message.value("to").toString().trimmed();
     const QString computer = message.value("computer").toString().trimmed();
 
-    QList<Session *> found;
-    for (Session *s : std::as_const(m_sessions)) {
-        Host *host = s->host();
-        if (!host || (host == source && s->id() == fromId))
-            continue;
-        if (!computer.isEmpty() && host->key().compare(computer, Qt::CaseInsensitive) != 0 &&
-            !host->name().contains(computer, Qt::CaseInsensitive))
-            continue;
-        if (s->id() == to || s->name().compare(to, Qt::CaseInsensitive) == 0)
-            found.append(s);
-    }
+    const QList<Session *> found = matchSessions(to, computer, source, fromId);
     if (found.isEmpty()) {
         fail(QStringLiteral("No agent called \"%1\"%2. `crewd --agents` lists them.")
                  .arg(to, computer.isEmpty() ? QString() : QStringLiteral(" on ") + computer));

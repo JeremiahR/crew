@@ -102,6 +102,10 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
             if (agent.state != QLatin1String("needs you"))
                 m_noticedWaiting.remove(agent.id);
         m_announcer.update(list, now());
+        if (usingSupervisorBridge()) {
+            m_announcer.clear();
+            return;
+        }
         if (!m_on) {
             if (!m_panelOpen && m_chatHistory.isEmpty()) {
                 m_announcer.clear();
@@ -541,6 +545,8 @@ void Voice::setPanelOpen(bool open) {
 }
 
 void Voice::noticeAlreadyWaiting() {
+    if (usingSupervisorBridge())
+        return;
     for (const voice::Agent &agent : m_agents->agents()) {
         if (agent.state != QLatin1String("needs you") || m_noticedWaiting.contains(agent.id))
             continue;
@@ -1168,6 +1174,10 @@ void Voice::toolCall(const QJsonObject &call) {
 
 // Tells the supervisor what changed, once nobody's talking.
 void Voice::announce() {
+    if (usingSupervisorBridge()) {
+        m_announcer.clear();
+        return;
+    }
     if (!m_ready || m_state != "listening" || m_announcing || !m_announcer.pending())
         return;
     if (now() - m_lastHeard < 1500 || now() - m_lastSpoke < 500)
@@ -1240,6 +1250,10 @@ void Voice::announce() {
 // each announced agent's screen tail so both `needs you` and `done` updates say
 // concisely what happened.
 void Voice::announceTyped() {
+    if (usingSupervisorBridge()) {
+        m_announcer.clear();
+        return;
+    }
     if (m_textBusy || m_announcing || !m_announcer.pending())
         return;
     QStringList ids;
@@ -1332,6 +1346,10 @@ void Voice::scheduleScreenUpdate(const QString &id, qint64 delayMs) {
 }
 
 void Voice::flushScreenUpdates() {
+    if (usingSupervisorBridge()) {
+        m_dirtyScreens.clear();
+        return;
+    }
     if (!m_ready || m_state != "listening" || !m_calls.isEmpty() || m_awaitingReply || m_expectingReply
         || m_modelTalking || m_announcing || m_sendingScreenUpdate || m_dirtyScreens.isEmpty())
         return;

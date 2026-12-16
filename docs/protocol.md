@@ -231,9 +231,11 @@ state transitions across **every** computer connected to Crew:
 - **One-shot snapshot (`crewd --agents`):** the CLI sends `{t: "fleet_list", r: 1}`
   over `crewd`'s Unix socket (no `hello` needed). If a connected client advertised
   `fleet: true`, `crewd` relays `{t: "fleet_req", r}` to it and returns its
-  `{t: "fleet_res", r, ok: true, scope: "fleet", agents: [...]}` reply. If no
-  fleet client is connected (or it disconnects/times out), `crewd` replies with
-  its own local terminals (`scope: "local"`).
+  `{t: "fleet_res", r, ok: true, scope: "fleet", agents: [...], computers: [...], pending_decisions: [...]}`
+  reply (each agent includes a short `screen_tail` when attached, and each
+  computer includes its `recent` directories). If no fleet client is connected
+  (or it disconnects/times out), `crewd` replies with its own local terminals
+  (`scope: "local"`).
 - **Live push subscription (`crewd --events`):** the CLI sends `{t: "events_sub"}`
   over `crewd`'s Unix socket and receives `{t: "event", ts, event, scope, ...}`
   frames until it closes the socket. When subscriber count goes `0 → 1`, `crewd`
@@ -264,10 +266,12 @@ replies like `agent_sent`. Without such a client, crewd looks only at its own
 agents, by id or exact name.
 
 The crewd where the agent runs keeps the message. Text is one line of at
-most 4000 bytes. A message needs approval when the person asked for it, when
-the sender sent more than 8 in 5 minutes (`reason: "many"`), when the text
-looks destructive (`reason: "destructive"`), or when the agent runs without
-permission prompts (`reason: "unprompted"`). `agent_send` may also set
+most 4000 bytes. A message needs approval when the person asked for it
+(`agents.askBeforeMessages`, except non-destructive messages sent with
+`supervisor: true` on the user's behalf), when the sender sent more than 8 in
+5 minutes (`reason: "many"`), when the text looks destructive
+(`reason: "destructive"`), or when the agent runs without permission prompts
+(`reason: "unprompted"`). `agent_send` may also set
 `supervisor: true` instead of `from` when sent on behalf of the Supervisor. An
 approved message is typed in with a header naming the sender, then Enter, when
 the agent is idle with no draft and no pending question; one at a time, in
@@ -314,11 +318,14 @@ the primary is away, or just before quitting, is lost.
 ### Fleet actions & MCP (`actions`, `crewd --mcp`)
 
 `crewd --mcp` runs a stdio JSON-RPC 2.0 MCP server exposing Crew's fleet tools
-(`list_agents`, `read_screen`, `send_message`, `answer_question`, `start_agent`,
-`close_agent`, `restart_agent`, `rename_agent`, `get_config`, `set_config`).
+(`list_agents`, `read_screen`, `send_message`, `answer_question`, `focus_agent`,
+`read_stream`, `start_agent`, `close_agent`, `restart_agent`, `rename_agent`,
+`get_config`, `set_config`). Non-greeted `{t: "stream_tail", r, limit?}` reads
+recent stream entries and open decisions (`stream_tail_res`).
 `crewd` advertises `actions: true` in `welcome`; a desktop window or iPhone
 that sets `actions: true` in `hello` resolves relayed `fleet_action_req`
-requests across all its connected computers.
+requests across all its connected computers (matching agents by UUID, exact or
+normalized name, folder name, or unambiguous fuzzy match).
 
 ```
 MCP/CLI → crewd:   {t: "fleet_action", r, action, agent?, computer?, ...}

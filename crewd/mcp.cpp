@@ -37,7 +37,7 @@ Value allTools() {
     Value list = Value::array();
     list.append(toolSpec(
         "list_agents",
-        "List all Crew agents across every connected computer with their state, phase, folder, and any pending prompt.",
+        "List all Crew agents across every connected computer with state, phase, folder, recent screen_tail, pending prompt request, connected computers with recent folders, and open pending_decisions.",
         schema(Value::map({
             {"computer", prop("string", "Optional computer name or host key filter (case-insensitive substring).")},
             {"state", prop("string", "Optional state filter (e.g. working, needs you, done, idle, failed, exited).")},
@@ -54,9 +54,9 @@ Value allTools() {
                {"agent"})));
     list.append(toolSpec(
         "send_message",
-        "Queue a one-line message to type into an agent once it is idle. Honors Crew's approval setting and requires human approval for destructive commands, bursts, or skip-permissions agents.",
+        "Send a one-line instruction to an agent once it is idle. Safe user-requested instructions deliver immediately; destructive commands, bursts, or skip-permissions (Auto) targets post a confirmation card for human approval.",
         schema(Value::map({
-                   {"agent", prop("string", "Target agent name or UUID.")},
+                   {"agent", prop("string", "Target agent name (fuzzy matched) or UUID.")},
                    {"text", prop("string", "Short, self-contained message to send.")},
                    {"computer", prop("string", "Optional computer name or host key when agent names repeat.")},
                }),
@@ -76,12 +76,26 @@ Value allTools() {
         "Start a new Crew agent in a directory on a computer.",
         schema(Value::map({
                    {"agent_type", prop("string", "CLI to run: claude, codex, or agy.")},
-                   {"directory", prop("string", "Working directory path (may start with ~).")},
+                   {"directory", prop("string", "Optional working directory path (may start with ~, or a bare project name matched against that computer's recent folders; defaults to home).")},
                    {"name", prop("string", "Optional display name for the agent.")},
                    {"computer", prop("string", "Optional computer name or host key (defaults to the primary computer).")},
                    {"skip_permissions", prop("boolean", "Run without permission prompts (requires human approval).")},
                }),
-               {"agent_type", "directory"})));
+               {"agent_type"})));
+    list.append(toolSpec(
+        "focus_agent",
+        "Bring an agent to the foreground in the active Crew desktop window or iPhone app.",
+        schema(Value::map({
+                   {"agent", prop("string", "Target agent name (fuzzy matched) or UUID.")},
+                   {"computer", prop("string", "Optional computer name or host key when agent names repeat.")},
+               }),
+               {"agent"})));
+    list.append(toolSpec(
+        "read_stream",
+        "Read recent entries from the shared Supervisor stream (user turns, Supervisor replies, agent finished/needs-you/failed events, and open/resolved decision cards).",
+        schema(Value::map({
+            {"limit", prop("integer", "Number of most recent entries to return (1-100, default 20).")},
+        }))));
     list.append(toolSpec(
         "close_agent",
         "Close an agent. If the agent is currently running, posts a decision card for human approval instead of closing immediately.",
@@ -165,9 +179,14 @@ Value filterAgents(const Value &daemonReply, const Value &args) {
         }
         filtered.append(a);
     }
-    return Value::map({{"ok", true},
-                       {"scope", daemonReply["scope"].toString().empty() ? "local" : daemonReply["scope"].toString()},
-                       {"agents", std::move(filtered)}});
+    Value out = Value::map({{"ok", true},
+                            {"scope", daemonReply["scope"].toString().empty() ? "local" : daemonReply["scope"].toString()},
+                            {"agents", std::move(filtered)}});
+    if (daemonReply["computers"].isArray())
+        out.insert("computers", daemonReply["computers"]);
+    if (daemonReply["pending_decisions"].isArray())
+        out.insert("pending_decisions", daemonReply["pending_decisions"]);
+    return out;
 }
 
 Value callTool(const std::string &name, const Value &args, const DaemonRequestFn &daemonRequest) {
@@ -204,8 +223,22 @@ Value callTool(const std::string &name, const Value &args, const DaemonRequestFn
         return toolOutput(out, !ok);
     }
 
+    if (name == "read_stream") {
+        Value req = Value::map({{"t", "stream_tail"}, {"r", 1}});
+        if (args.contains("limit"))
+            req.insert("limit", args["limit"].toInt(20));
+        Value reply;
+        if (!sendReq(req, &reply) || !reply["ok"].toBool())
+            return toolError(reply["error"].toString().empty() ? "Couldn't reach crewd." : reply["error"].toString());
+        return toolOutput(Value::map({{"ok", true},
+                                      {"entries", reply["entries"]},
+                                      {"pending_decisions", reply["pending_decisions"]}}),
+                          false);
+    }
+
     if (name == "read_screen" || name == "answer_question" || name == "start_agent"
-        || name == "close_agent" || name == "restart_agent" || name == "rename_agent") {
+        || name == "close_agent" || name == "restart_agent" || name == "rename_agent"
+        || name == "focus_agent") {
         Value req = Value::map({{"t", "fleet_action"}, {"r", 1}});
         if (name == "read_screen") {
             req.insert("action", "peek");
@@ -237,6 +270,9 @@ Value callTool(const std::string &name, const Value &args, const DaemonRequestFn
             req.insert("action", "rename");
             req.insert("agent", trimmed(args["agent"].toString()));
             req.insert("name", trimmed(args["name"].toString()));
+        } else if (name == "focus_agent") {
+            req.insert("action", "focus");
+            req.insert("agent", trimmed(args["agent"].toString()));
         }
         if (args.contains("computer") && !trimmed(args["computer"].toString()).empty())
             req.insert("computer", trimmed(args["computer"].toString()));

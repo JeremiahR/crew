@@ -5,6 +5,7 @@
 
 #include "backend.h"
 
+#include <QFileInfo>
 #include <QPointer>
 
 namespace {
@@ -14,7 +15,53 @@ bool hostMatches(const Host *host, const QString &computer) {
         return true;
     return host->key().compare(computer, Qt::CaseInsensitive) == 0
         || host->crewdId().compare(computer, Qt::CaseInsensitive) == 0
+        || host->directoryId().compare(computer, Qt::CaseInsensitive) == 0
         || host->name().contains(computer, Qt::CaseInsensitive);
+}
+
+QString normalizeAgentName(const QString &raw) {
+    QString s = raw.trimmed().toLower();
+    if (s.startsWith(QLatin1String("the ")))
+        s.remove(0, 4);
+    if (s.endsWith(QLatin1String(" agent")) && s.size() > 6)
+        s.chop(6);
+    QString out;
+    out.reserve(s.size());
+    for (const QChar c : s) {
+        if (c.isLetterOrNumber())
+            out += c;
+    }
+    return out;
+}
+
+int editDistance(const QString &a, const QString &b) {
+    const int m = int(a.size()), n = int(b.size());
+    QVector<int> prev(n + 1), cur(n + 1);
+    for (int j = 0; j <= n; ++j)
+        prev[j] = j;
+    for (int i = 1; i <= m; ++i) {
+        cur[0] = i;
+        for (int j = 1; j <= n; ++j) {
+            const int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        prev.swap(cur);
+    }
+    return prev[n];
+}
+
+QString resolveRecentDirectory(const Host *host, const QString &dir) {
+    if (!host || dir.isEmpty() || dir.contains('/') || dir.startsWith('~'))
+        return dir;
+    const QString norm = normalizeAgentName(dir);
+    if (norm.isEmpty())
+        return dir;
+    for (const QString &recent : host->recentDirectories()) {
+        const QString base = QFileInfo(recent).fileName();
+        if (base.compare(dir, Qt::CaseInsensitive) == 0 || normalizeAgentName(base) == norm)
+            return recent;
+    }
+    return dir;
 }
 
 QString formatCreateProblem(const QCborMap &problem) {
@@ -32,6 +79,77 @@ QString formatCreateProblem(const QCborMap &problem) {
 }
 
 } // namespace
+
+QList<Session *> Backend::matchSessions(const QString &spec, const QString &computer,
+                                        const Host *excludeHost, const QString &excludeId) const {
+    QList<Session *> candidates;
+    for (Session *s : m_sessions) {
+        Host *h = s->host();
+        if (!h || !hostMatches(h, computer))
+            continue;
+        if (excludeHost && h == excludeHost && s->id() == excludeId)
+            continue;
+        candidates.append(s);
+    }
+
+    // 1. Exact id.
+    for (Session *s : candidates)
+        if (s->id() == spec)
+            return {s};
+
+    // 2. Exact case-insensitive name.
+    QList<Session *> hits;
+    for (Session *s : candidates)
+        if (s->name().compare(spec, Qt::CaseInsensitive) == 0)
+            hits.append(s);
+    if (!hits.isEmpty())
+        return hits;
+
+    const QString norm = normalizeAgentName(spec);
+    if (norm.isEmpty())
+        return {};
+
+    // 3. Normalized equality with name or folder basename (e.g. "mac" -> "Mac!").
+    for (Session *s : candidates) {
+        const QString base = QFileInfo(s->directory()).fileName();
+        if (normalizeAgentName(s->name()) == norm || normalizeAgentName(base) == norm)
+            hits.append(s);
+    }
+    if (!hits.isEmpty())
+        return hits;
+
+    // 4. Singular / substring match on normalized name or folder basename.
+    const QString singular = (norm.size() > 2 && norm.endsWith('s')) ? norm.left(norm.size() - 1) : norm;
+    for (Session *s : candidates) {
+        const QString sn = normalizeAgentName(s->name());
+        const QString sd = normalizeAgentName(QFileInfo(s->directory()).fileName());
+        const QString sns = (sn.size() > 2 && sn.endsWith('s')) ? sn.left(sn.size() - 1) : sn;
+        const QString sds = (sd.size() > 2 && sd.endsWith('s')) ? sd.left(sd.size() - 1) : sd;
+        if (sns == singular || sds == singular || sn.contains(norm) || sd.contains(norm))
+            hits.append(s);
+    }
+    if (!hits.isEmpty())
+        return hits;
+
+    // 5. Small edit distance fallback.
+    const int maxDist = norm.size() >= 5 ? 2 : 1;
+    int best = maxDist + 1;
+    for (Session *s : candidates) {
+        const QString sn = normalizeAgentName(s->name());
+        const QString sd = normalizeAgentName(QFileInfo(s->directory()).fileName());
+        const int d = std::min(sn.isEmpty() ? 99 : editDistance(norm, sn),
+                               sd.isEmpty() ? 99 : editDistance(norm, sd));
+        if (d <= maxDist) {
+            if (d < best) {
+                best = d;
+                hits.clear();
+            }
+            if (d == best)
+                hits.append(s);
+        }
+    }
+    return hits;
+}
 
 void Backend::handleFleetAction(Host *source, const QCborMap &message) {
     QPointer<Host> origin(source);
@@ -72,7 +190,7 @@ void Backend::handleFleetAction(Host *source, const QCborMap &message) {
             return;
         }
         const QString agentType = message.value("agent").toString().trimmed();
-        const QString dir = message.value("dir").toString().trimmed();
+        const QString dir = resolveRecentDirectory(targetHost, message.value("dir").toString().trimmed());
         const QString name = message.value("name").toString().trimmed();
         const bool skip = message.value("skip").toBool();
         if (skip && !confirmed) {
@@ -115,14 +233,7 @@ void Backend::handleFleetAction(Host *source, const QCborMap &message) {
         fail(QStringLiteral("Specify which agent."));
         return;
     }
-    QList<Session *> found;
-    for (Session *s : std::as_const(m_sessions)) {
-        Host *h = s->host();
-        if (!h || !hostMatches(h, computer))
-            continue;
-        if (s->id() == spec || s->name().compare(spec, Qt::CaseInsensitive) == 0)
-            found.append(s);
-    }
+    const QList<Session *> found = matchSessions(spec, computer);
     if (found.isEmpty()) {
         fail(QStringLiteral("No agent called \"%1\"%2.")
                  .arg(spec, computer.isEmpty() ? QString() : QStringLiteral(" on ") + computer));
@@ -243,6 +354,15 @@ void Backend::handleFleetAction(Host *source, const QCborMap &message) {
         }
         host->send({{"t", "rename"}, {"id", target->id()}, {"name", name}});
         reply({{"ok", true}, {"id", target->id()}, {"name", name},
+               {"host", host->crewdId()}, {"computer", host->name()}});
+        return;
+    }
+
+    if (action == QLatin1String("focus")) {
+        const int idx = int(m_sessions.indexOf(target));
+        if (idx >= 0)
+            setCurrent(idx);
+        reply({{"ok", true}, {"id", target->id()}, {"name", target->name()},
                {"host", host->crewdId()}, {"computer", host->name()}});
         return;
     }

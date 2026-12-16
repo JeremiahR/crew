@@ -238,7 +238,10 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     m_supervisor = std::make_unique<SupervisorAgent>(
         m_stateDirectory, m_socketPath, m_hookProgram, hostName(),
         [this](const Value &entries) { postToStream(nullptr, entries); },
-        [this](const Value &) { broadcastSupervisorStatus(); });
+        [this](const Value &) { broadcastSupervisorStatus(); },
+        [this]() { return buildSupervisorContext(); },
+        [this](const std::string &spec) { return resolveAgentDisplayName(spec); });
+    syncFleetWatch();
 }
 
 Daemon::~Daemon() {
@@ -556,9 +559,19 @@ void Daemon::handle(Client *client, const Value &message) {
         agentSend(client, message);
         return;
     }
-    // `crewd --mcp`: fleet-wide agent action (peek, answer, start, close, restart, rename).
+    // `crewd --mcp`: fleet-wide agent action (peek, answer, start, close, restart, rename, focus).
     if (type == "fleet_action") {
         handleFleetAction(client, message);
+        return;
+    }
+    // `crewd --mcp`: read recent Supervisor stream entries and open decisions.
+    if (type == "stream_tail") {
+        const int limit = std::clamp(int(message.contains("limit") ? message["limit"].toInt(20) : 20), 1, 100);
+        send(client, Value::map({{"t", "stream_tail_res"},
+                                 {"r", message["r"]},
+                                 {"ok", true},
+                                 {"entries", streamTail(limit)},
+                                 {"pending_decisions", pendingDecisions()}}));
         return;
     }
     // `crewd --events`: streaming fleet-wide agent state-change subscription.
@@ -706,6 +719,7 @@ void Daemon::handle(Client *client, const Value &message) {
             if (message.contains("model"))
                 cfg.model = message["model"].toString();
             m_supervisor->configure(cfg);
+            syncFleetWatch();
         }
         return;
     }
@@ -1116,10 +1130,89 @@ Value Daemon::handleLocalConfig(const Value &message) {
 }
 
 bool Daemon::hasEventSubscribers() const {
+    if (m_supervisor && m_supervisor->config().primary)
+        return true;
     for (const auto &c : m_clients)
         if (!c->gone && c->subscribedEvents)
             return true;
     return false;
+}
+
+std::string Daemon::resolveAgentDisplayName(const std::string &spec) const {
+    const std::string want = trimmed(spec);
+    if (want.empty())
+        return {};
+    for (const Value &a : m_fleetCache) {
+        if (a["id"].toString() == want && !a["name"].toString().empty())
+            return a["name"].toString();
+    }
+    for (const Terminal *t : m_terminals) {
+        if (t->id() == want && !t->name().empty())
+            return t->name();
+    }
+    return want;
+}
+
+std::string Daemon::buildSupervisorContext() const {
+    const Value::List agents = m_hasFleetCache ? m_fleetCache : localFleetAgents().list();
+    std::string out = "[crew context]\nAgents right now: ";
+    if (agents.empty()) {
+        out += "none.";
+    } else {
+        for (size_t i = 0; i < agents.size(); ++i) {
+            if (i)
+                out += "; ";
+            const Value &a = agents[i];
+            out += a["name"].toString() + " (" + a["agent"].toString() + ", " + a["folder"].toString()
+                + ", on " + a["computer"].toString() + "): " + a["state"].toString();
+            if (a["focused"].toBool())
+                out += " [focused]";
+            if (!a["question"].toString().empty())
+                out += " — " + a["question"].toString();
+            else if (!a["title"].toString().empty())
+                out += " — " + a["title"].toString();
+        }
+        out += ".";
+    }
+
+    const Value decisions = pendingDecisions();
+    if (!decisions.list().empty()) {
+        out += "\nOpen decisions waiting for human click:";
+        for (const Value &d : decisions.list()) {
+            const Value &item = d["item"];
+            const std::string summary = !item["summary"].toString().empty()
+                ? item["summary"].toString()
+                : (!item["text"].toString().empty() ? item["text"].toString() : item["question"].toString());
+            out += "\n- [" + item["kind"].toString() + "] " + item["agent"].toString()
+                + (summary.empty() ? std::string() : ": " + summary);
+        }
+    }
+
+    // Recent non-chat events since the previous user turn (up to 5).
+    std::vector<std::string> recentEvents;
+    int seenUserTurns = 0;
+    for (auto it = m_stream.rbegin(); it != m_stream.rend() && recentEvents.size() < 5; ++it) {
+        const std::string kind = (*it)["kind"].toString();
+        if (kind == "you") {
+            if (++seenUserTurns >= 2)
+                break;
+            continue;
+        }
+        if (kind == "event") {
+            const std::string label = (*it)["agent"].toString()
+                + ((*it)["computer"].toString().empty() ? std::string() : " (" + (*it)["computer"].toString() + ")")
+                + ": " + (*it)["phase"].toString()
+                + ((*it)["text"].toString().empty() ? std::string() : " — " + (*it)["text"].toString());
+            recentEvents.push_back(label);
+        }
+    }
+    if (!recentEvents.empty()) {
+        std::reverse(recentEvents.begin(), recentEvents.end());
+        out += "\nRecent events:";
+        for (const std::string &ev : recentEvents)
+            out += "\n- " + ev;
+    }
+    return out;
 }
 
 Value Daemon::localAgentInfo(const Terminal *terminal) const {
@@ -1179,6 +1272,30 @@ Value Daemon::localAgentInfo(const Terminal *terminal) const {
         info.insert("title", terminal->title());
     if (obs["request"].isMap())
         info.insert("request", obs["request"]);
+    if (terminal->started()) {
+        const int total = terminal->scrollbackLines() + terminal->rows();
+        const int cols = terminal->cols();
+        if (cols > 0 && total > 0) {
+            Strings lines;
+            for (int line = total - 1; line >= 0 && int(lines.size()) < 10; --line) {
+                std::string row = terminal->text(line, 0, line, cols - 1);
+                while (!row.empty() && (row.back() == ' ' || row.back() == '\t' || row.back() == '\r'))
+                    row.pop_back();
+                if (!trimmed(row).empty())
+                    lines.push_back(std::move(row));
+            }
+            if (!lines.empty()) {
+                std::reverse(lines.begin(), lines.end());
+                std::string joined;
+                for (size_t i = 0; i < lines.size(); ++i) {
+                    if (i)
+                        joined += '\n';
+                    joined += lines[i];
+                }
+                info.insert("screen_tail", joined);
+            }
+        }
+    }
     return info;
 }
 
@@ -1190,6 +1307,18 @@ Value Daemon::localFleetAgents() const {
     return Value(std::move(list));
 }
 
+Value Daemon::localComputers() const {
+    Strings recents;
+    for (const std::string &dir : m_recent)
+        recents.push_back(displayPath(dir));
+    return Value::array({Value::map({{"id", m_id},
+                                     {"key", "local"},
+                                     {"name", hostName()},
+                                     {"local", true},
+                                     {"connected", true},
+                                     {"recent", Value::strings(recents)}})});
+}
+
 void Daemon::handleFleetList(Client *client, const Value &message) {
     Client *handler = nullptr;
     for (const auto &candidate : m_clients) {
@@ -1199,8 +1328,13 @@ void Daemon::handleFleetList(Client *client, const Value &message) {
         }
     }
     if (!handler) {
-        send(client, Value::map({{"t", "fleet_res"}, {"r", message["r"]}, {"ok", true},
-                                 {"scope", "local"}, {"agents", localFleetAgents()}}));
+        send(client, Value::map({{"t", "fleet_res"},
+                                 {"r", message["r"]},
+                                 {"ok", true},
+                                 {"scope", "local"},
+                                 {"agents", localFleetAgents()},
+                                 {"computers", localComputers()},
+                                 {"pending_decisions", pendingDecisions()}}));
         return;
     }
     const int64_t relayId = ++m_nextRelay;
@@ -1217,8 +1351,13 @@ void Daemon::handleFleetList(Client *client, const Value &message) {
         const Value reqId = it->second.requestId;
         m_pendingFleet.erase(it);
         if (requester && !requester->gone)
-            send(requester, Value::map({{"t", "fleet_res"}, {"r", reqId}, {"ok", true},
-                                        {"scope", "local"}, {"agents", localFleetAgents()}}));
+            send(requester, Value::map({{"t", "fleet_res"},
+                                        {"r", reqId},
+                                        {"ok", true},
+                                        {"scope", "local"},
+                                        {"agents", localFleetAgents()},
+                                        {"computers", localComputers()},
+                                        {"pending_decisions", pendingDecisions()}}));
     });
     timer->start();
     m_pendingFleet.emplace(relayId, PendingRelay{client, message["r"], handler, std::move(timer)});
@@ -1235,11 +1374,17 @@ void Daemon::handleFleetResponse(const Value &message) {
     m_pendingFleet.erase(it);
     if (requester && !requester->gone) {
         const std::string scope = message["scope"].toString().empty() ? "fleet" : message["scope"].toString();
-        send(requester, Value::map({{"t", "fleet_res"},
-                                    {"r", reqId},
-                                    {"ok", true},
-                                    {"scope", scope},
-                                    {"agents", message["agents"].isArray() ? message["agents"] : Value::array()}}));
+        Value res = Value::map({{"t", "fleet_res"},
+                                {"r", reqId},
+                                {"ok", true},
+                                {"scope", scope},
+                                {"agents", message["agents"].isArray() ? message["agents"] : Value::array()},
+                                {"pending_decisions", pendingDecisions()}});
+        if (message["computers"].isArray())
+            res.insert("computers", message["computers"]);
+        else
+            res.insert("computers", localComputers());
+        send(requester, res);
     }
 }
 

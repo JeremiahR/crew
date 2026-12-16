@@ -25,13 +25,17 @@ public:
 
     using PostFn = std::function<void(const Value &entries)>;
     using StatusFn = std::function<void(const Value &status)>;
+    using ContextFn = std::function<std::string()>;
+    using NameResolverFn = std::function<std::string(const std::string &)>;
 
     SupervisorAgent(const std::string &stateDirectory,
                     const std::string &socketPath,
                     const std::string &crewdProgram,
                     const std::string &hostName,
                     PostFn postToStream,
-                    StatusFn onStatusChanged);
+                    StatusFn onStatusChanged,
+                    ContextFn turnContext = {},
+                    NameResolverFn resolveName = {});
     ~SupervisorAgent();
     SupervisorAgent(const SupervisorAgent &) = delete;
     SupervisorAgent &operator=(const SupervisorAgent &) = delete;
@@ -74,6 +78,8 @@ private:
     std::string resolveExecutable(const std::string &cli) const;
     std::vector<std::string> buildArgv(const Turn *singleShotTurn) const;
     std::string systemPrompt() const;
+    std::string formatUserTurn(const Turn &turn) const;
+    std::string summarizeTool(const std::string &rawName, const Value &input) const;
 
     void onStdoutReadable();
     void onStderrReadable();
@@ -98,6 +104,8 @@ private:
     std::string m_hostName;
     PostFn m_post;
     StatusFn m_onStatus;
+    ContextFn m_turnContext;
+    NameResolverFn m_resolveName;
 
     Config m_config;
     std::string m_conversationId;
