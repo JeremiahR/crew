@@ -85,72 +85,196 @@ Rectangle {
 
     // ── Pieces of the stream ───────────────────────────────────────────────
 
-    // Something said: by you, or by the Supervisor.
-    component Said: Column {
-        property var entry
-        spacing: 3
+    // Small semantic pill badge used in event rows and decision headers.
+    component TagBadge: Rectangle {
+        property string label: ""
+        property color tone: win.faint
+        implicitWidth: tagText.implicitWidth + 12
+        implicitHeight: 18
+        radius: 9
+        color: Qt.alpha(tone, 0.14)
+        border.width: 1
+        border.color: Qt.alpha(tone, 0.35)
         Text {
-            text: entry.kind === "you" ? qsTr("You") : qsTr("Supervisor")
-            color: entry.kind === "you" ? win.faint : theme.accent
-            font.pixelSize: 11
+            id: tagText
+            anchors.centerIn: parent
+            text: parent.label
+            textFormat: Text.PlainText
+            color: parent.tone
+            font.pixelSize: 10
             font.weight: Font.DemiBold
-        }
-        TextEdit {
-            width: parent.width
-            readOnly: true
-            selectByMouse: true
-            textFormat: TextEdit.PlainText
-            text: entry.text
-            color: win.ink
-            selectionColor: theme.accent
-            selectedTextColor: theme.accentForeground
-            font.pixelSize: 13
-            wrapMode: TextEdit.Wrap
         }
     }
 
-    // A small line: something the Supervisor did, or a note from it.
-    component Done: Row {
+    // Something said: by you, or by the Supervisor.
+    component Said: Item {
+        id: saidRoot
         property var entry
-        spacing: 6
-        Text {
-            text: entry.kind === "action" ? "→" : "·"
-            color: win.faint
-            font.pixelSize: 12
+        readonly property bool isYou: entry.kind === "you"
+        readonly property bool isError: !isYou && entry.status === "error"
+        implicitHeight: saidCard.visible ? saidCard.height : saidCol.implicitHeight
+
+        Rectangle {
+            id: saidCard
+            visible: saidRoot.isYou || saidRoot.isError
+            width: parent.width
+            height: cardCol.implicitHeight + 18
+            radius: win.smallRadius + 2
+            color: saidRoot.isError ? Qt.alpha(win.danger, 0.08) : win.raised
+            border.width: 1
+            border.color: saidRoot.isError ? Qt.alpha(win.danger, 0.45) : win.line
+
+            Column {
+                id: cardCol
+                x: 12
+                y: 9
+                width: parent.width - 24
+                spacing: 4
+
+                RowLayout {
+                    width: parent.width
+                    spacing: 6
+                    Text {
+                        text: saidRoot.isYou ? qsTr("You") : qsTr("Supervisor")
+                        color: saidRoot.isError ? win.danger : win.dim
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                    TagBadge {
+                        visible: saidRoot.isError
+                        label: qsTr("Error")
+                        tone: win.danger
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                        visible: text.length > 0
+                        text: panel.time(saidRoot.entry.at)
+                        color: win.faint
+                        font.pixelSize: 11
+                    }
+                }
+                MarkdownView {
+                    width: parent.width
+                    text: saidRoot.entry.text || ""
+                    textColor: saidRoot.isError ? win.danger : win.ink
+                    fontSize: 13
+                }
+            }
         }
-        Text {
-            width: parent.width - 18
-            text: entry.text
-            textFormat: Text.PlainText
-            color: win.dim
-            font.pixelSize: 12
-            wrapMode: Text.Wrap
+
+        Column {
+            id: saidCol
+            visible: !saidCard.visible
+            width: parent.width
+            spacing: 5
+            RowLayout {
+                width: parent.width
+                spacing: 6
+                Text {
+                    text: qsTr("Supervisor")
+                    color: theme.accent
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    visible: text.length > 0
+                    text: panel.time(saidRoot.entry.at)
+                    color: win.faint
+                    font.pixelSize: 11
+                }
+            }
+            MarkdownView {
+                width: parent.width
+                text: saidRoot.entry.text || ""
+                textColor: win.ink
+                fontSize: 13
+            }
+        }
+    }
+
+    // A compact chip for something the Supervisor did (tool action) or a note.
+    component Done: Rectangle {
+        id: doneChip
+        property var entry
+        readonly property bool isAction: entry.kind === "action"
+        objectName: isAction ? "actionRow" : "noteRow"
+        implicitHeight: doneRow.implicitHeight + 10
+        radius: win.smallRadius + 2
+        color: isAction ? Qt.alpha(win.ink, 0.04) : "transparent"
+        border.width: isAction ? 1 : 0
+        border.color: Qt.alpha(win.line, 0.7)
+
+        RowLayout {
+            id: doneRow
+            x: doneChip.isAction ? 10 : 2
+            y: 5
+            width: parent.width - (doneChip.isAction ? 20 : 4)
+            spacing: 7
+            Text {
+                Layout.alignment: Qt.AlignTop
+                text: doneChip.isAction ? "→" : "·"
+                color: doneChip.isAction ? theme.accent : win.faint
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+            Text {
+                Layout.fillWidth: true
+                text: doneChip.entry.text || ""
+                textFormat: Text.PlainText
+                color: win.dim
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Text {
+                Layout.alignment: Qt.AlignTop
+                visible: text.length > 0
+                text: panel.time(doneChip.entry.at)
+                color: win.faint
+                font.pixelSize: 10
+            }
         }
     }
 
     // An agent finished, needs you, or failed.
-    component Happened: Item {
+    component Happened: Rectangle {
         id: happened
         property var entry
         readonly property bool needsYou: entry.event === "needsYou"
-        implicitHeight: happenedColumn.implicitHeight
+        readonly property bool isFailed: entry.event === "failed"
+        readonly property color accentTone: isFailed ? win.danger : needsYou ? win.amber : theme.colors.green
+        objectName: "eventRow:" + (entry.event || "")
+        implicitHeight: happenedCol.implicitHeight + 18
+        radius: win.smallRadius + 2
+        color: win.raised
+        border.width: 1
+        border.color: needsYou || isFailed ? Qt.alpha(accentTone, 0.45) : win.line
+        clip: true
+
         Rectangle {
-            x: 1
-            y: 5
-            width: 8
-            height: 8
-            radius: 4
-            color: happened.entry.event === "failed" ? win.danger
-                 : happened.needsYou ? win.amber : theme.colors.green
+            x: 0
+            y: 0
+            width: 3
+            height: parent.height
+            color: happened.accentTone
         }
+
         Column {
-            id: happenedColumn
-            x: 18
-            width: parent.width - 18
-            spacing: 2
+            id: happenedCol
+            x: 13
+            y: 9
+            width: parent.width - 23
+            spacing: 5
+
             RowLayout {
                 width: parent.width
                 spacing: 6
+                Rectangle {
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: happened.accentTone
+                }
                 Text {
                     Layout.fillWidth: true
                     textFormat: Text.PlainText
@@ -158,69 +282,106 @@ Rectangle {
                     color: win.ink
                     font.pixelSize: 12
                     font.weight: Font.DemiBold
-                    text: happened.entry.event === "failed" ? qsTr("%1 stopped with a problem").arg(panel.where(happened.entry.agent, happened.entry.computer))
-                        : happened.needsYou ? qsTr("%1 needs you").arg(panel.where(happened.entry.agent, happened.entry.computer))
-                        : qsTr("%1 finished").arg(panel.where(happened.entry.agent, happened.entry.computer))
+                    text: panel.where(happened.entry.agent || "", happened.entry.computer || "")
+                }
+                TagBadge {
+                    label: happened.isFailed ? qsTr("Failed")
+                         : happened.needsYou ? qsTr("Needs you")
+                         : qsTr("Finished")
+                    tone: happened.accentTone
                 }
                 Text {
+                    visible: text.length > 0
                     text: panel.time(happened.entry.at)
                     color: win.faint
                     font.pixelSize: 11
                 }
+                FlatButton {
+                    objectName: "eventShow"
+                    visible: happened.needsYou || happened.isFailed
+                    implicitHeight: 24
+                    label: qsTr("Show")
+                    description: qsTr("Show %1's terminal").arg(happened.entry.agent || "")
+                    onClicked: backend.showAgent(happened.entry.host, happened.entry.session)
+                }
             }
-            Text {
+
+            MarkdownView {
                 width: parent.width
-                visible: text.length > 0
+                visible: (happened.entry.detail || "").length > 0
+                inlineOnly: true
+                maxLines: 3
+                fontSize: 12
+                textColor: win.dim
                 text: happened.entry.detail || ""
-                textFormat: Text.PlainText
-                color: win.dim
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-                maximumLineCount: 3
-                elide: Text.ElideRight
-            }
-            FlatButton {
-                objectName: "eventShow"
-                visible: happened.needsYou || happened.entry.event === "failed"
-                label: qsTr("Show")
-                description: qsTr("Show %1's terminal").arg(happened.entry.agent)
-                onClicked: backend.showAgent(happened.entry.host, happened.entry.session)
             }
         }
     }
 
-    // A decision: a card with buttons while it's open, then a line saying
-    // how it ended.
+    // A decision: a structured card with buttons while it's open, then a crisp
+    // one-line record saying how it ended.
     component Decision: Item {
         id: decision
         property var entry
         readonly property var item: entry.item
         readonly property bool isMessage: item.kind === "message"
         readonly property bool isAction: item.kind === "action"
+        readonly property bool isQuestion: !isMessage && !isAction
         readonly property bool open: entry.state === "open"
         readonly property bool live: open || entry.state === "queued"
+        readonly property bool destructive: item.reason === "destructive"
+        readonly property color cardTone: !open ? win.faint : destructive ? win.danger : win.amber
+        readonly property string warningText: !open ? ""
+            : isMessage ? (
+                item.reason === "many" ? qsTr("%1 has sent a lot of messages lately.").arg(item.from)
+                : item.reason === "destructive" ? qsTr("This message looks destructive.")
+                : item.reason === "unprompted" ? qsTr("%1 runs without permission prompts.").arg(item.to)
+                : "")
+            : isAction ? (
+                item.reason === "running" ? qsTr("This agent is currently running.")
+                : item.reason === "busy" ? qsTr("This agent is currently busy.")
+                : item.reason === "unprompted" ? qsTr("This agent will run without permission prompts.")
+                : "")
+            : ""
         objectName: "decision:" + entry.state
-        implicitHeight: live ? card.height : record.implicitHeight
+        implicitHeight: live ? card.height : recordBox.implicitHeight
 
         Rectangle {
             id: card
             visible: decision.live
             width: parent.width
             height: cardBody.implicitHeight + 22
-            radius: win.smallRadius
+            radius: win.smallRadius + 2
             color: win.raised
-            border.color: decision.open ? Qt.alpha(win.amber, 0.7) : win.line
+            border.width: 1
+            border.color: decision.open ? Qt.alpha(decision.cardTone, 0.55) : win.line
+            clip: true
+
+            Rectangle {
+                x: 0
+                y: 0
+                width: 3
+                height: parent.height
+                color: decision.cardTone
+            }
 
             ColumnLayout {
                 id: cardBody
-                x: 12
+                x: 13
                 y: 11
                 width: parent.width - 24
-                spacing: 6
+                spacing: 8
 
+                // Header: semantic badge + title + time (+ Show for question cards).
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 6
+                    TagBadge {
+                        label: decision.isMessage ? qsTr("Message")
+                             : decision.isAction ? qsTr("Confirm")
+                             : qsTr("Prompt")
+                        tone: decision.cardTone
+                    }
                     Text {
                         Layout.fillWidth: true
                         textFormat: Text.PlainText
@@ -230,46 +391,80 @@ Rectangle {
                         font.weight: Font.DemiBold
                         text: decision.isMessage ? panel.route(decision.item)
                             : decision.isAction ? qsTr("Supervisor asks to confirm")
-                            : qsTr("%1 asks").arg(panel.where(decision.item.agent, decision.item.computer))
+                            : qsTr("%1 asks").arg(panel.where(decision.item.agent || "", decision.item.computer || ""))
                     }
                     Text {
+                        visible: text.length > 0
                         text: panel.time(decision.entry.at)
                         color: win.faint
                         font.pixelSize: 11
                     }
+                    FlatButton {
+                        objectName: "approvalShow"
+                        visible: decision.isQuestion
+                        implicitHeight: 24
+                        label: qsTr("Show")
+                        description: qsTr("Show %1's terminal").arg(decision.item.agent || "")
+                        onClicked: backend.showAgent(decision.item.host, decision.item.session)
+                    }
                 }
-                Text {
+
+                // Tinted warning banner when a safety reason applies.
+                Rectangle {
                     Layout.fillWidth: true
-                    visible: text.length > 0
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    color: win.amber
-                    font.pixelSize: 11
-                    text: !decision.open ? ""
-                        : decision.isMessage ? (
-                            decision.item.reason === "many" ? qsTr("%1 has sent a lot of messages lately.").arg(decision.item.from)
-                            : decision.item.reason === "destructive" ? qsTr("This message looks destructive.")
-                            : decision.item.reason === "unprompted" ? qsTr("%1 runs without permission prompts.").arg(decision.item.to)
-                            : "")
-                        : decision.isAction ? (
-                            decision.item.reason === "running" ? qsTr("This agent is currently running.")
-                            : decision.item.reason === "busy" ? qsTr("This agent is currently busy.")
-                            : decision.item.reason === "unprompted" ? qsTr("This agent will run without permission prompts.")
-                            : "")
-                        : ""
+                    visible: decision.warningText.length > 0
+                    implicitHeight: warnRow.implicitHeight + 10
+                    radius: win.smallRadius
+                    color: Qt.alpha(decision.cardTone, 0.12)
+                    border.width: 1
+                    border.color: Qt.alpha(decision.cardTone, 0.30)
+
+                    RowLayout {
+                        id: warnRow
+                        x: 8
+                        y: 5
+                        width: parent.width - 16
+                        spacing: 6
+                        Text {
+                            Layout.alignment: Qt.AlignTop
+                            text: "⚠"
+                            color: decision.cardTone
+                            font.pixelSize: 11
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: decision.warningText
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            color: decision.cardTone
+                            font.pixelSize: 11
+                            font.weight: Font.Medium
+                        }
+                    }
                 }
-                Text {
+
+                // Framed inset preview of the message, action summary, or question.
+                Rectangle {
                     Layout.fillWidth: true
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 10
-                    elide: Text.ElideRight
-                    color: win.ink
-                    font.pixelSize: 13
-                    text: decision.isMessage ? decision.item.text
-                        : decision.isAction ? decision.item.summary
-                        : decision.item.question
+                    implicitHeight: previewText.implicitHeight + 16
+                    radius: win.smallRadius
+                    color: win.bg
+                    border.width: 1
+                    border.color: win.line
+
+                    MarkdownView {
+                        id: previewText
+                        x: 10
+                        y: 8
+                        width: parent.width - 20
+                        fontSize: 13
+                        textColor: win.ink
+                        text: (decision.isMessage ? decision.item.text
+                             : decision.isAction ? decision.item.summary
+                             : decision.item.question) || ""
+                    }
                 }
+
                 Text {
                     Layout.fillWidth: true
                     visible: decision.entry.state === "queued"
@@ -279,9 +474,12 @@ Rectangle {
                     font.pixelSize: 11
                     text: qsTr("Approved. Waiting until %1 is idle.").arg(decision.item.to || "")
                 }
-                Flow {
+
+                // Message & action confirmation buttons.
+                RowLayout {
                     Layout.fillWidth: true
-                    spacing: 6
+                    visible: decision.isMessage || decision.isAction
+                    spacing: 8
                     FlatButton {
                         objectName: "approvalSend"
                         visible: decision.isMessage && decision.open
@@ -309,66 +507,145 @@ Rectangle {
                         label: qsTr("Decline")
                         onClicked: { panel.problem = ""; backend.approveAction(decision.item.host, decision.item.id, false) }
                     }
-                    // A question: the agent's own choices.
+                    Item { Layout.fillWidth: true }
+                }
+
+                // Agent prompt choices: full-width wrapped vertical list so long
+                // permission descriptions never clip or overflow the card.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: decision.isQuestion
+                    spacing: 5
                     Repeater {
-                        model: decision.isMessage || decision.isAction ? [] : decision.item.choices
-                        delegate: FlatButton {
+                        model: decision.isQuestion ? decision.item.choices : []
+                        delegate: Rectangle {
+                            id: choiceRow
                             required property var modelData
+                            required property int index
                             objectName: "approvalChoice:" + modelData.label
-                            label: modelData.label
+                            Layout.fillWidth: true
+                            implicitHeight: choiceLayout.implicitHeight + 14
+                            radius: win.smallRadius
+                            color: choiceArea.pressed ? win.line
+                                 : choiceArea.containsMouse ? Qt.alpha(theme.accent, 0.14)
+                                 : index === 0 ? Qt.alpha(theme.accent, 0.09)
+                                 : Qt.alpha(win.ink, 0.03)
+                            border.width: 1
+                            border.color: choiceArea.containsMouse || index === 0
+                                        ? Qt.alpha(theme.accent, 0.45) : win.line
+
+                            signal clicked()
                             onClicked: {
                                 panel.problem = ""
                                 backend.answerQuestion(decision.item.host, decision.item.session,
                                                        decision.item.request, modelData.choice)
                             }
+
+                            RowLayout {
+                                id: choiceLayout
+                                x: 8
+                                y: 7
+                                width: parent.width - 16
+                                spacing: 8
+                                Rectangle {
+                                    Layout.alignment: Qt.AlignTop
+                                    Layout.preferredWidth: Math.max(20, choiceKey.implicitWidth + 8)
+                                    Layout.preferredHeight: 20
+                                    radius: 4
+                                    color: choiceRow.index === 0 ? theme.accent : Qt.alpha(win.ink, 0.10)
+                                    Text {
+                                        id: choiceKey
+                                        anchors.centerIn: parent
+                                        text: choiceRow.modelData.choice || String(choiceRow.index + 1)
+                                        textFormat: Text.PlainText
+                                        color: choiceRow.index === 0 ? theme.accentForeground : win.dim
+                                        font.pixelSize: 11
+                                        font.family: theme.fixedFamily
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: choiceRow.modelData.label || ""
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: win.ink
+                                    font.pixelSize: 12
+                                    font.weight: choiceRow.index === 0 ? Font.Medium : Font.Normal
+                                }
+                            }
+
+                            MouseArea {
+                                id: choiceArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: choiceRow.clicked()
+                            }
                         }
-                    }
-                    FlatButton {
-                        objectName: "approvalShow"
-                        visible: !decision.isMessage && !decision.isAction
-                        label: qsTr("Show")
-                        description: qsTr("Show %1's terminal").arg(decision.item.agent || "")
-                        onClicked: backend.showAgent(decision.item.host, decision.item.session)
                     }
                 }
             }
         }
 
-        // Decided: one line, like the other things that happened.
-        RowLayout {
-            id: record
+        // Decided: compact one-line record with semantic status glyph.
+        Rectangle {
+            id: recordBox
             visible: !decision.live
             width: parent.width
-            spacing: 6
-            Text {
-                text: decision.entry.state === "declined" || decision.entry.state === "cancelled" || decision.entry.state === "failed" ? "✕" : "✓"
-                color: win.faint
-                font.pixelSize: 12
-            }
-            Text {
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                color: win.dim
-                font.pixelSize: 12
-                readonly property string what: decision.isMessage ? panel.route(decision.item)
-                                             : decision.isAction ? (decision.item.summary || "") : ""
-                text: decision.isAction ? (
-                        decision.entry.state === "approved" ? qsTr("Approved: %1").arg(what)
-                        : decision.entry.state === "declined" ? qsTr("Declined: %1").arg(what)
-                        : decision.entry.state === "failed" ? qsTr("Failed: %1 (%2)").arg(what).arg(decision.entry.detail || "")
-                        : qsTr("%1: no longer waiting").arg(what))
-                    : decision.entry.state === "declined" ? qsTr("Declined %1").arg(what)
-                    : decision.entry.state === "cancelled" ? qsTr("Cancelled %1").arg(what)
-                    : decision.entry.state === "delivered" ? qsTr("Delivered %1").arg(what)
-                    : decision.entry.state === "answered" ? qsTr("Answered “%1” to %2").arg(decision.entry.detail).arg(decision.item.agent)
-                    : decision.isMessage ? qsTr("%1: no longer waiting").arg(what)
-                    : qsTr("%1's question was answered elsewhere").arg(decision.item.agent)
-            }
-            Text {
-                text: panel.time(decision.entry.ended)
-                color: win.faint
-                font.pixelSize: 11
+            implicitHeight: record.implicitHeight + 10
+            radius: win.smallRadius + 2
+            color: Qt.alpha(win.ink, 0.03)
+            border.width: 1
+            border.color: Qt.alpha(win.line, 0.55)
+
+            readonly property bool negative: decision.entry.state === "declined"
+                || decision.entry.state === "cancelled" || decision.entry.state === "failed"
+            readonly property bool positive: decision.entry.state === "approved"
+                || decision.entry.state === "delivered" || decision.entry.state === "answered"
+
+            RowLayout {
+                id: record
+                x: 10
+                y: 5
+                width: parent.width - 20
+                spacing: 7
+                Text {
+                    Layout.alignment: Qt.AlignTop
+                    text: recordBox.negative ? "✕" : "✓"
+                    color: decision.entry.state === "failed" ? win.danger
+                         : recordBox.positive ? theme.colors.green
+                         : win.faint
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                }
+                Text {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: win.dim
+                    font.pixelSize: 12
+                    readonly property string what: decision.isMessage ? panel.route(decision.item)
+                                                 : decision.isAction ? (decision.item.summary || "") : ""
+                    text: decision.isAction ? (
+                            decision.entry.state === "approved" ? qsTr("Approved: %1").arg(what)
+                            : decision.entry.state === "declined" ? qsTr("Declined: %1").arg(what)
+                            : decision.entry.state === "failed" ? qsTr("Failed: %1 (%2)").arg(what).arg(decision.entry.detail || "")
+                            : qsTr("%1: no longer waiting").arg(what))
+                        : decision.entry.state === "declined" ? qsTr("Declined %1").arg(what)
+                        : decision.entry.state === "cancelled" ? qsTr("Cancelled %1").arg(what)
+                        : decision.entry.state === "delivered" ? qsTr("Delivered %1").arg(what)
+                        : decision.entry.state === "answered" ? qsTr("Answered “%1” to %2").arg(decision.entry.detail).arg(decision.item.agent)
+                        : decision.isMessage ? qsTr("%1: no longer waiting").arg(what)
+                        : qsTr("%1's question was answered elsewhere").arg(decision.item.agent)
+                }
+                Text {
+                    Layout.alignment: Qt.AlignTop
+                    visible: text.length > 0
+                    text: panel.time(decision.entry.ended)
+                    color: win.faint
+                    font.pixelSize: 10
+                }
             }
         }
     }

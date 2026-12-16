@@ -3,6 +3,7 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QGuiApplication>
 #include <QDir>
 #include <QFile>
@@ -14,8 +15,10 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QUrl>
 #include <QUuid>
 
+#include "markdown.h"
 #include "tailscale.h"
 #include "wire.h"
 
@@ -1290,4 +1293,27 @@ void Backend::save() {
         file.write(QJsonDocument(state).toJson());
         file.commit();
     }
+}
+
+QVariantList Backend::markdownBlocks(const QString &text, const QString &accentColor,
+                                     const QString &codeBg, const QString &codeFg,
+                                     const QString &monoFamily) const {
+    return Markdown::parseBlocks(text, Markdown::Style{accentColor, codeBg, codeFg, monoFamily});
+}
+
+QString Backend::markdownInline(const QString &text, const QString &accentColor,
+                                const QString &codeBg, const QString &codeFg,
+                                const QString &monoFamily) const {
+    return Markdown::inlineToHtml(text, Markdown::Style{accentColor, codeBg, codeFg, monoFamily});
+}
+
+void Backend::copyToClipboard(const QString &text) const {
+    if (QClipboard *cb = QGuiApplication::clipboard())
+        cb->setText(text);
+}
+
+bool Backend::openLink(const QString &url) const {
+    if (!Markdown::isSafeUrl(url))
+        return false;
+    return QDesktopServices::openUrl(QUrl(url.trimmed()));
 }

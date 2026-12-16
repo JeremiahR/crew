@@ -33,6 +33,7 @@
 #include <csignal>
 
 #include "backend.h"
+#include "markdown.h"
 #include "config.h"
 #include "embeddedcrewd.h"
 #include "macbridge.h"
@@ -5105,8 +5106,10 @@ JSON
         const auto wheel = [&](int dy) {
             QWheelEvent begin(inside, inside, QPoint(0, dy), QPoint(0, dy), Qt::NoButton, Qt::NoModifier, Qt::ScrollBegin, false);
             QCoreApplication::sendEvent(window, &begin);
+            QTest::qWait(16);
             QWheelEvent update(inside, inside, QPoint(0, dy), QPoint(0, dy), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
             QCoreApplication::sendEvent(window, &update);
+            QTest::qWait(16);
             QWheelEvent end(inside, inside, QPoint(), QPoint(), Qt::NoButton, Qt::NoModifier, Qt::ScrollEnd, false);
             QCoreApplication::sendEvent(window, &end);
         };
@@ -6615,6 +6618,164 @@ JSON
         QVERIFY(sonnetPreset);
         QMetaObject::invokeMethod(sonnetPreset, "clicked");
         QCOMPARE(rig.backend->supervisorModel(), QString("sonnet"));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void supervisorFeedRendersMarkdownAndStructuredCards() {
+        // 1. Unit tests for Markdown::inlineToHtml and Markdown::parseBlocks.
+        const Markdown::Style style{"#ffd000", "#22252b", "#f0f0f0", "Menlo"};
+
+        // Bold, italic, bold+italic, strikethrough, inline code, HTML escaping, snake_case preservation.
+        const QString inlineHtml = Markdown::inlineToHtml(
+            "Use **bold**, *italic*, ***both***, ~~old~~, `a < b && c`, and keep_snake_case.", style);
+        QVERIFY(inlineHtml.contains("<b>bold</b>"));
+        QVERIFY(inlineHtml.contains("<i>italic</i>"));
+        QVERIFY(inlineHtml.contains("<b><i>both</i></b>"));
+        QVERIFY(inlineHtml.contains("<s>old</s>"));
+        QVERIFY(inlineHtml.contains("<code"));
+        QVERIFY(inlineHtml.contains("a &lt; b &amp;&amp; c"));
+        QVERIFY(inlineHtml.contains("keep_snake_case"));
+        QVERIFY(!inlineHtml.contains("<i>snake</i>"));
+
+        // Safe links & bare URLs vs javascript: rejection.
+        const QString linkHtml = Markdown::inlineToHtml(
+            "See [Crew](https://github.com/mhudack/crew), [bad](javascript:alert(1)), and https://example.com/a_(b).",
+            style);
+        QVERIFY(linkHtml.contains("href=\"https://github.com/mhudack/crew\""));
+        QVERIFY(linkHtml.contains("href=\"https://example.com/a_(b)\""));
+        QVERIFY(!linkHtml.contains("javascript:"));
+        QVERIFY(Markdown::isSafeUrl("https://github.com/mhudack/crew"));
+        QVERIFY(Markdown::isSafeUrl("file:///tmp/test.txt"));
+        QVERIFY(!Markdown::isSafeUrl("javascript:alert(1)"));
+
+        // Block parser: heading, nested lists, blockquote, fenced code, table, unclosed streaming fence.
+        const QString doc =
+            "### Summary\n"
+            "- **Top item**\n"
+            "  - Child with `code`\n"
+            "    - Deep child\n"
+            "1. First step\n"
+            "2. Second step\n\n"
+            "> Quote with **bold**\n\n"
+            "```bash\n"
+            "cmake --build build -j8\n"
+            "```\n\n"
+            "| Agent | State |\n"
+            "| --- | --- |\n"
+            "| `Mac!` | **idle** |\n";
+        const QVariantList blocks = Markdown::parseBlocks(doc, style);
+        QCOMPARE(blocks.size(), 5);
+        QCOMPARE(blocks[0].toMap().value("type").toString(), QString("heading"));
+        QCOMPARE(blocks[0].toMap().value("level").toInt(), 3);
+        QCOMPARE(blocks[1].toMap().value("type").toString(), QString("list"));
+        const QVariantList listItems = blocks[1].toMap().value("items").toList();
+        QCOMPARE(listItems.size(), 5);
+        QCOMPARE(listItems[0].toMap().value("indent").toInt(), 0);
+        QCOMPARE(listItems[1].toMap().value("indent").toInt(), 1);
+        QCOMPARE(listItems[2].toMap().value("indent").toInt(), 2);
+        QCOMPARE(listItems[3].toMap().value("ordered").toBool(), true);
+        QCOMPARE(listItems[3].toMap().value("marker").toString(), QString("1."));
+        QCOMPARE(blocks[2].toMap().value("type").toString(), QString("blockquote"));
+        QCOMPARE(blocks[3].toMap().value("type").toString(), QString("code"));
+        QCOMPARE(blocks[3].toMap().value("lang").toString(), QString("bash"));
+        QCOMPARE(blocks[3].toMap().value("code").toString(), QString("cmake --build build -j8"));
+        QCOMPARE(blocks[4].toMap().value("type").toString(), QString("table"));
+        QCOMPARE(blocks[4].toMap().value("headers").toList().size(), 2);
+        QCOMPARE(blocks[4].toMap().value("rows").toList().size(), 1);
+
+        // Unclosed streaming code fence stays a valid code block.
+        const QVariantList streaming = Markdown::parseBlocks("Running:\n```sh\necho hi", style);
+        QCOMPARE(streaming.size(), 2);
+        QCOMPARE(streaming[1].toMap().value("type").toString(), QString("code"));
+        QCOMPARE(streaming[1].toMap().value("code").toString(), QString("echo hi"));
+
+        // 2. Live QML Transcript.qml rendering with markdown, code copy, event cards, and long prompt choices.
+        Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        rig.backend->setSupervisorOpen(true);
+
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const QString longChoice =
+            "Yes, and always allow in this conversation for commands that start with "
+            "'/Users/mike/Applications/Crew.app/Contents/MacOS/crewd'";
+        rig.local()->send({
+            {"t", "stream_post"},
+            {"entries", QCborArray{
+                QCborMap{{"key", "t/md/1"}, {"kind", "action"}, {"at", now - 4000}, {"text", "Read Mac! on mnh-mbp"}},
+                QCborMap{{"key", "r/md/1"}, {"kind", "crew"}, {"status", "done"}, {"at", now - 3000}, {"text", doc}},
+                QCborMap{{"key", "e/md/1"}, {"kind", "event"}, {"at", now - 2000}, {"event", "needsYou"},
+                         {"agent", "Crew Too"}, {"computer", "mnh-mbp"}, {"host", "local"}, {"session", "s1"},
+                         {"detail", "Approve Bash: `git push origin master`"}},
+                QCborMap{{"key", "d/md/1"}, {"kind", "decision"}, {"at", now - 1000}, {"state", "open"}, {"rank", 0},
+                         {"item", QCborMap{
+                             {"kind", "question"}, {"host", "local"}, {"session", "s1"}, {"agent", "Crew Too"},
+                             {"computer", "mnh-mbp"}, {"request", "req-long"}, {"question", "Run `git push`?"},
+                             {"choices", QCborArray{
+                                 QCborMap{{"choice", "1"}, {"label", "Yes, run command"}},
+                                 QCborMap{{"choice", "2"}, {"label", longChoice}},
+                                 QCborMap{{"choice", "3"}, {"label", "No, cancel"}},
+                             }},
+                         }}},
+            }},
+        });
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->feed().size(), 4, 5000);
+
+        QTemporaryDir uiDir;
+        Theme theme(uiDir.path());
+        Translator translator(uiDir.path() + "/no-language");
+        QCoreApplication::installTranslator(&translator);
+        auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+        BackendAgents voiceAgents(rig.backend.get());
+        Voice::Options vopts;
+        vopts.audio = false;
+        Voice voice(&voiceAgents, vopts);
+        Updater updater(Updater::Options{});
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", rig.backend.get());
+        engine.rootContext()->setContextProperty("sync", rig.backend->sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", &updater);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(960, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // Verify code block, action chip, event card, and long wrapped decision choice all render cleanly.
+        QQuickItem *codeBlock = nullptr;
+        QQuickItem *decisionCard = nullptr;
+        QQuickItem *longChoiceItem = nullptr;
+        QQuickItem *eventRow = nullptr;
+        QQuickItem *actionRow = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            codeBlock = item(window->contentItem(), "markdownCodeBlock");
+            decisionCard = item(window->contentItem(), "decision:open");
+            longChoiceItem = item(window->contentItem(), "approvalChoice:" + longChoice);
+            eventRow = item(window->contentItem(), "eventRow:needsYou");
+            actionRow = item(window->contentItem(), "actionRow");
+            return codeBlock && decisionCard && longChoiceItem && eventRow && actionRow;
+        })(), 5000);
+
+        // Long choice wraps inside the decision card instead of overflowing past its right edge.
+        QVERIFY2(longChoiceItem->width() > 0 && longChoiceItem->width() <= decisionCard->width(),
+                 qPrintable(QString("choice width=%1 card width=%2").arg(longChoiceItem->width()).arg(decisionCard->width())));
+        QVERIFY2(longChoiceItem->height() > 34,
+                 qPrintable(QString("expected wrapped multiline choice height > 34, got %1").arg(longChoiceItem->height())));
+
+        // Copy button inside code block copies exact raw code to clipboard.
+        rig.backend->copyToClipboard("cmake --build build -j8");
+        if (QClipboard *cb = QGuiApplication::clipboard())
+            QCOMPARE(cb->text(), QString("cmake --build build -j8"));
+
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 };

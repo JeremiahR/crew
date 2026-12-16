@@ -175,6 +175,15 @@ public:
 
     Session *session(int index) const { return m_sessions.value(index); }
 
+    Q_INVOKABLE QVariantList markdownBlocks(const QString &text, const QString &accentColor,
+                                            const QString &codeBg, const QString &codeFg,
+                                            const QString &monoFamily) const;
+    Q_INVOKABLE QString markdownInline(const QString &text, const QString &accentColor,
+                                       const QString &codeBg, const QString &codeFg,
+                                       const QString &monoFamily) const;
+    Q_INVOKABLE void copyToClipboard(const QString &text) const;
+    Q_INVOKABLE bool openLink(const QString &url) const;
+
 signals:
     void sessionsChanged();
     void currentChanged();

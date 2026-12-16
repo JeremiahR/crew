@@ -370,31 +370,91 @@ struct TranscriptView: View {
     }
 }
 
+private struct TagBadge: View {
+    let label: String
+    let color: Color
+
+    var body: some View {
+        Text(label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .overlay(Capsule().strokeBorder(color.opacity(0.32), lineWidth: 0.75))
+    }
+}
+
 private struct TranscriptRow: View {
     let line: VoiceLine
 
     var body: some View {
         switch line.role {
         case .you:
-            HStack {
-                Spacer(minLength: 40)
-                Text(line.text)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.crewAccent.opacity(0.15), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("You")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.crewAccent)
+                    Spacer()
+                    if line.at > 0 {
+                        Text(clock(line.at)).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                MarkdownView(text: line.text, font: .body)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.crewAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.crewAccent.opacity(0.24)))
+
         case .supervisor:
-            HStack {
-                Text(line.text)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                Spacer(minLength: 40)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("Supervisor")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.crewAccent)
+                    Spacer()
+                    if line.at > 0 {
+                        Text(clock(line.at)).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                MarkdownView(text: line.text, font: .body)
             }
+            .padding(.vertical, 2)
+
         case .action:
-            Label(line.text, systemImage: "wrench.and.screwdriver")
-                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "arrow.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.crewAccent)
+                Text(line.text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if line.at > 0 {
+                    Text(clock(line.at)).font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.secondary.opacity(0.16), lineWidth: 0.75))
+
         case .notice:
-            Label(line.text, systemImage: "bell")
-                .font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "bell")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(line.text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if line.at > 0 {
+                    Text(clock(line.at)).font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
         }
     }
 }
@@ -437,34 +497,49 @@ private struct EventRow: View {
     var body: some View {
         let event = entry["event"].string ?? ""
         let agent = entry["agent"].string ?? ""
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Circle()
-                .fill(event == "failed" ? Color.red : event == "needsYou" ? Color.orange : Color.green)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(event == "failed" ? "\(agent) stopped with a problem"
-                         : event == "needsYou" ? "\(agent) needs you" : "\(agent) finished")
-                        .font(.callout.weight(.semibold))
+        let computer = entry["computer"].string ?? ""
+        let tone: Color = event == "failed" ? .red : event == "needsYou" ? .orange : .green
+        let badge = event == "failed" ? "Failed" : event == "needsYou" ? "Needs you" : "Finished"
+
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(tone)
+                .frame(width: 3)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle().fill(tone).frame(width: 7, height: 7)
+                    Text(computer.isEmpty ? agent : "\(agent) · \(computer)")
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Spacer()
-                    Text(clock(entry["at"].number)).font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    TagBadge(label: badge, color: tone)
+                    Text(clock(entry["at"].number)).font(.caption2).foregroundStyle(.secondary)
+                    if event != "finished", voice.stream.canAnswer(entry) {
+                        Button("Show") { voice.stream.show(entry); voice.showingTranscript = false }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
                 }
                 if let detail = entry["detail"].string, !detail.isEmpty {
-                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                }
-                if event != "finished", voice.stream.canAnswer(entry) {
-                    Button("Show") { voice.stream.show(entry); voice.showingTranscript = false }
-                        .font(.caption)
-                        .buttonStyle(.bordered)
+                    MarkdownView(text: detail, font: .caption, inlineOnly: true, lineLimit: 3)
+                        .foregroundStyle(.secondary)
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
         }
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(event == "finished" ? Color.secondary.opacity(0.18) : tone.opacity(0.42))
+        )
     }
 }
 
-/// A decision: a card with buttons while it's open, then a line saying how
-/// it ended.
+/// A decision: a structured card with buttons while it's open, then a line
+/// saying how it ended.
 private struct DecisionRow: View {
     @Environment(VoiceModel.self) private var voice
     let entry: JSON
@@ -474,67 +549,132 @@ private struct DecisionRow: View {
         let state = entry["state"].string ?? ""
         let message = item["kind"] == "message"
         let action = item["kind"] == "action"
+        let question = !message && !action
         let reason = item["reason"].string ?? ""
-        if state == "open" || state == "queued" {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(message ? route(item)
-                         : action ? "Supervisor asks to confirm"
-                         : "\(item["agent"].string ?? "") asks")
-                        .font(.callout.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer()
-                    Text(clock(entry["at"].number)).font(.caption).foregroundStyle(.secondary)
-                }
-                if state == "open", let warning = reasonWarning(message: message, action: action, reason: reason, item: item) {
-                    Text(warning)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                Text((message ? item["text"].string : action ? item["summary"].string : item["question"].string) ?? "")
-                    .lineLimit(10)
-                if state == "queued" {
-                    Text("Approved. Waiting until \(item["to"].string ?? "it") is idle.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if action ? (voice.stream.place == .connected || voice.stream.canAnswer(item)) : voice.stream.canAnswer(item) {
-                    HStack {
-                        if message {
-                            if state == "open" {
-                                Button("Send") { voice.stream.approve(entry, ok: true) }
-                                    .buttonStyle(.borderedProminent)
-                            }
-                            Button(state == "open" ? "Decline" : "Cancel") { voice.stream.approve(entry, ok: false) }
-                                .buttonStyle(.bordered)
-                        } else if action {
-                            Button("Approve") { voice.stream.approveAction(entry, ok: true) }
-                                .buttonStyle(.borderedProminent)
-                            Button("Decline") { voice.stream.approveAction(entry, ok: false) }
-                                .buttonStyle(.bordered)
-                        } else {
-                            ForEach(Array(item["choices"].array.enumerated()), id: \.offset) { _, choice in
-                                Button(choice["label"].string ?? "") { voice.stream.answer(entry, choice: choice) }
-                                    .buttonStyle(.bordered)
-                            }
+        let isOpen = state == "open"
+        let tone: Color = !isOpen ? .secondary : (reason == "destructive" ? .red : .orange)
+
+        if isOpen || state == "queued" {
+            HStack(spacing: 0) {
+                Rectangle()
+                    .fill(tone)
+                    .frame(width: 3)
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        TagBadge(label: message ? "Message" : action ? "Confirm" : "Prompt", color: tone)
+                        Text(message ? route(item)
+                             : action ? "Supervisor asks to confirm"
+                             : "\(item["agent"].string ?? "") asks")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(clock(entry["at"].number)).font(.caption2).foregroundStyle(.secondary)
+                        if question, voice.stream.canAnswer(item) {
                             Button("Show") { voice.stream.show(item); voice.showingTranscript = false }
+                                .font(.caption.weight(.medium))
                                 .buttonStyle(.bordered)
+                                .controlSize(.mini)
                         }
                     }
-                    .font(.callout)
-                } else {
-                    Text("Answer it from a computer, or connect to \(item["computer"].string ?? "its computer").")
-                        .font(.caption).foregroundStyle(.secondary)
+
+                    if isOpen, let warning = reasonWarning(message: message, action: action, reason: reason, item: item) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                            Text(warning)
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(tone)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(tone.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    let bodyText = (message ? item["text"].string : action ? item["summary"].string : item["question"].string) ?? ""
+                    MarkdownView(text: bodyText, font: .callout)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.secondary.opacity(0.18)))
+
+                    if state == "queued" {
+                        Text("Approved. Waiting until \(item["to"].string ?? "it") is idle.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    if action ? (voice.stream.place == .connected || voice.stream.canAnswer(item)) : voice.stream.canAnswer(item) {
+                        if message {
+                            HStack(spacing: 8) {
+                                if isOpen {
+                                    Button("Send") { voice.stream.approve(entry, ok: true) }
+                                        .buttonStyle(.borderedProminent)
+                                }
+                                Button(isOpen ? "Decline" : "Cancel") { voice.stream.approve(entry, ok: false) }
+                                    .buttonStyle(.bordered)
+                            }
+                            .font(.callout)
+                        } else if action {
+                            HStack(spacing: 8) {
+                                Button("Approve") { voice.stream.approveAction(entry, ok: true) }
+                                    .buttonStyle(.borderedProminent)
+                                Button("Decline") { voice.stream.approveAction(entry, ok: false) }
+                                    .buttonStyle(.bordered)
+                            }
+                            .font(.callout)
+                        } else {
+                            // Vertical stacked full-width wrapped options so long prompt labels never truncate.
+                            VStack(spacing: 6) {
+                                ForEach(Array(item["choices"].array.enumerated()), id: \.offset) { idx, choice in
+                                    Button {
+                                        voice.stream.answer(entry, choice: choice)
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Text(choice["choice"].string ?? "\(idx + 1)")
+                                                .font(.caption2.monospaced().weight(.semibold))
+                                                .foregroundStyle(idx == 0 ? .white : .secondary)
+                                                .frame(minWidth: 20, minHeight: 20)
+                                                .background(idx == 0 ? Color.crewAccent : Color.secondary.opacity(0.16),
+                                                            in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            Text(choice["label"].string ?? "")
+                                                .font(.callout.weight(idx == 0 ? .medium : .regular))
+                                                .foregroundStyle(.primary)
+                                                .multilineTextAlignment(.leading)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(idx == 0 ? Color.crewAccent.opacity(0.10) : Color.secondary.opacity(0.06),
+                                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(idx == 0 ? Color.crewAccent.opacity(0.45) : Color.secondary.opacity(0.20))
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    } else {
+                        Text("Answer it from a computer, or connect to \(item["computer"].string ?? "its computer").")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                .padding(12)
             }
-            .padding(12)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(state == "open" ? Color.orange.opacity(0.7) : Color.secondary.opacity(0.2)))
+                .strokeBorder(isOpen ? tone.opacity(0.55) : Color.secondary.opacity(0.2)))
         } else {
             let what = message ? route(item) : action ? (item["summary"].string ?? "") : ""
-            HStack(alignment: .firstTextBaseline) {
-                Image(systemName: state == "declined" || state == "cancelled" || state == "failed" ? "xmark" : "checkmark")
-                    .font(.caption).foregroundStyle(.secondary)
+            let negative = state == "declined" || state == "cancelled" || state == "failed"
+            let positive = state == "approved" || state == "delivered" || state == "answered"
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: negative ? "xmark" : "checkmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(state == "failed" ? Color.red : positive ? Color.green : Color.secondary)
                 Text(action ? (state == "approved" ? "Approved: \(what)"
                                : state == "declined" ? "Declined: \(what)"
                                : state == "failed" ? "Failed: \(what) (\(entry["detail"].string ?? ""))"
@@ -546,9 +686,13 @@ private struct DecisionRow: View {
                      : message ? "\(what): no longer waiting"
                      : "\(item["agent"].string ?? "")'s question was answered elsewhere")
                     .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Text(clock(entry["ended"].number)).font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text(clock(entry["ended"].number)).font(.caption2).foregroundStyle(.tertiary)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.secondary.opacity(0.14), lineWidth: 0.75))
         }
     }
 
