@@ -1186,6 +1186,22 @@ final class VoiceSessionTests: XCTestCase {
         sock.server(#"{"serverContent": {"turnComplete": true}}"#)
         XCTAssertEqual(asked.count, 1)
 
+        // 1b. Real Gemini Live silent-transcriber flow: ACTIVITY_START -> inputTranscription -> ACTIVITY_END
+        //     with NO modelTurn and NO turnComplete flushes verbatim after settle delay, and ACTIVITY_START
+        //     cancels a premature pause so multi-part speech stays together.
+        sock.server(#"{"voiceActivity": {"type": "ACTIVITY_START"}}"#)
+        sock.server(#"{"serverContent": {"inputTranscription": {"text": "check "}}}"#)
+        sock.server(#"{"voiceActivity": {"type": "ACTIVITY_END"}}"#)
+        let cancelledTimer = scheduled.removeFirst().1
+        sock.server(#"{"voiceActivity": {"type": "ACTIVITY_START"}}"#)
+        cancelledTimer() // Stale timer from mid-sentence pause must NOT flush early.
+        XCTAssertEqual(asked.count, 1)
+        sock.server(#"{"serverContent": {"inputTranscription": {"text": "auneme"}}}"#)
+        sock.server(#"{"voiceActivity": {"type": "ACTIVITY_END"}}"#)
+        scheduled.removeFirst().1()
+        XCTAssertEqual(asked.last, "check auneme")
+        pendingReplies.removeLast()("")
+
         // 2. CLI reply starts stateless TTS; barge-in (new inputTranscription) cancels TTS and flushes playback.
         pendingReplies.removeFirst()("auneme is on feed-cards.")
         XCTAssertEqual(tts.bodies.count, 1)

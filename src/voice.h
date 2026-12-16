@@ -293,6 +293,7 @@ private:
     bool m_sessionBridged = false;
     int m_sessionGen = 0;
     int m_bridgedWaiting = 0;
+    bool m_bridgedActivityEnded = false;
     QString m_bridgedHeard;
     QTimer m_bridgedFlushTimer;
     QPointer<QNetworkReply> m_ttsReply;

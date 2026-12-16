@@ -183,6 +183,7 @@ public final class VoiceSession {
     // only reasoning system; stateless TTS reads its exact reply aloud.
     private var sessionBridged = false
     private var bridgedWaiting = 0
+    private var bridgedActivityEnded = false
     private var bridgedHeard = ""
     private var bridgedFlushScheduled = false
     private var bridgedFlushToken = 0
@@ -269,6 +270,7 @@ public final class VoiceSession {
         pendingCalls.removeAll()
         bridgedWaiting = 0
         cancelBridgedFlush()
+        bridgedActivityEnded = false
         bridgedHeard = ""
         announcements = AnnouncementQueue()
         outbox.removeAll()
@@ -293,6 +295,7 @@ public final class VoiceSession {
         ready = false
         bridgedWaiting = 0
         cancelBridgedFlush()
+        bridgedActivityEnded = false
         bridgedHeard = ""
         socket?.close()
         socket = nil
@@ -463,6 +466,26 @@ public final class VoiceSession {
             awaitingReplySince = nil
             append(.supervisor, text)
             updateState()
+        case .voiceActivityStart:
+            if bridged {
+                bridgedActivityEnded = false
+                cancelBridgedFlush()
+                if ttsBusy || ttsPlaying || playing {
+                    abortTtsRequest()
+                    onInterrupted?()
+                    playing = false
+                    updateState()
+                }
+                lastSpeech = now()
+            }
+        case .voiceActivityEnd:
+            if bridged {
+                // Gemini Live often stays silent without sending modelTurn or
+                // turnComplete; flush verbatim transcription after a brief
+                // settle window for any trailing inputTranscription piece.
+                bridgedActivityEnded = true
+                scheduleBridgedFlush(restart: true)
+            }
         case .inputTranscription(let text):
             lastSpeech = now()
             silentSinceTurn = 0
@@ -476,6 +499,9 @@ public final class VoiceSession {
                     updateState()
                 }
                 bridgedHeard += text
+                if bridgedActivityEnded {
+                    scheduleBridgedFlush(restart: true)
+                }
             } else {
                 append(.you, text)
             }
@@ -555,6 +581,7 @@ public final class VoiceSession {
         } else {
             abortTtsRequest()
             cancelBridgedFlush()
+            bridgedActivityEnded = false
             bridgedHeard = ""
             if playing || state == .speaking { onInterrupted?() }
             playing = false
@@ -1101,9 +1128,8 @@ public final class VoiceSession {
         bridgedFlushToken += 1
     }
 
-    private func scheduleBridgedFlushIfHeard() {
-        guard !bridgedFlushScheduled else { return }
-        guard !bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    private func scheduleBridgedFlush(restart: Bool) {
+        if !restart && bridgedFlushScheduled { return }
         bridgedFlushScheduled = true
         bridgedFlushToken += 1
         let token = bridgedFlushToken
@@ -1113,8 +1139,14 @@ public final class VoiceSession {
         }
     }
 
+    private func scheduleBridgedFlushIfHeard() {
+        guard !bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        scheduleBridgedFlush(restart: false)
+    }
+
     private func flushBridgedHeard() {
         cancelBridgedFlush()
+        bridgedActivityEnded = false
         let heard = bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines)
         bridgedHeard = ""
         guard !heard.isEmpty, supervisorBridgeActive else { return }

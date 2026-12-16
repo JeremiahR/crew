@@ -196,6 +196,8 @@ public enum GeminiLive {
         case audio(Data)
         case outputTranscription(String)
         case inputTranscription(String)
+        case voiceActivityStart
+        case voiceActivityEnd
         case interrupted
         case generationComplete
         case turnComplete
@@ -216,6 +218,10 @@ public enum GeminiLive {
     public static func events(_ message: JSON) -> [Event] {
         var events: [Event] = []
         if message.contains("setupComplete") { events.append(.setupComplete) }
+        if let vaType = message["voiceActivity"]["type"].string {
+            if vaType == "ACTIVITY_START" { events.append(.voiceActivityStart) }
+            else if vaType == "ACTIVITY_END" { events.append(.voiceActivityEnd) }
+        }
         let content = message["serverContent"]
         for part in content["modelTurn"]["parts"].array {
             let inline = part["inlineData"]

@@ -615,6 +615,7 @@ void Voice::setVoiceOn(bool on) {
         stopInput();
         abortTtsRequest();
         m_bridgedFlushTimer.stop();
+        m_bridgedActivityEnded = false;
         m_bridgedHeard.clear();
         if (m_speaker)
             m_speaker->flush();
@@ -897,6 +898,7 @@ void Voice::stop() {
     m_calls.clear();
     m_bridgedWaiting = 0;
     m_bridgedFlushTimer.stop();
+    m_bridgedActivityEnded = false;
     m_bridgedHeard.clear();
     m_modelTalking = m_awaitingReply = m_expectingReply = false;
     m_announcing = m_sendingScreenUpdate = false;
@@ -929,6 +931,7 @@ void Voice::fail(const QString &reason) {
     m_on = false;
     m_bridgedWaiting = 0;
     m_bridgedFlushTimer.stop();
+    m_bridgedActivityEnded = false;
     m_bridgedHeard.clear();
     m_announcing = m_sendingScreenUpdate = false;
     m_dirtyScreens.clear();
@@ -948,6 +951,7 @@ void Voice::dropSocket() {
     m_ready = false;
     m_bridgedWaiting = 0;
     m_bridgedFlushTimer.stop();
+    m_bridgedActivityEnded = false;
     m_bridgedHeard.clear();
     if (!m_socket)
         return;
@@ -1137,6 +1141,26 @@ void Voice::received(const QByteArray &data) {
 
     const QJsonObject content = message.value("serverContent").toObject();
     const bool bridged = m_sessionBridged || usingSupervisorBridge();
+    if (bridged && message.contains("voiceActivity")) {
+        const QString vaType = message.value("voiceActivity").toObject().value("type").toString();
+        if (vaType == QLatin1String("ACTIVITY_START")) {
+            m_bridgedActivityEnded = false;
+            m_bridgedFlushTimer.stop();
+            // Barge-in as soon as VAD detects the user started speaking.
+            if (m_ttsBusy || m_ttsPlaying || (m_speaker && m_speaker->playing())) {
+                abortTtsRequest();
+                if (m_speaker)
+                    m_speaker->flush();
+            }
+            m_lastHeard = now();
+        } else if (vaType == QLatin1String("ACTIVITY_END")) {
+            // Gemini Live often stays silent without sending modelTurn or
+            // turnComplete; flush the verbatim transcription after a brief
+            // settle window for any trailing inputTranscription piece.
+            m_bridgedActivityEnded = true;
+            m_bridgedFlushTimer.start();
+        }
+    }
     if (const QString heard = content.value("inputTranscription").toObject().value("text").toString(); !heard.isEmpty()) {
         if (bridged) {
             // Barge-in: user started speaking while stateless TTS is active.
@@ -1146,6 +1170,8 @@ void Voice::received(const QByteArray &data) {
                     m_speaker->flush();
             }
             m_bridgedHeard += heard;
+            if (m_bridgedActivityEnded)
+                m_bridgedFlushTimer.start();
         } else {
             note("you", heard, true);
             if (!m_modelTalking) {
@@ -1521,6 +1547,7 @@ void Voice::syncBridgeMode() {
 
 void Voice::flushBridgedHeard() {
     m_bridgedFlushTimer.stop();
+    m_bridgedActivityEnded = false;
     const QString heard = std::exchange(m_bridgedHeard, QString()).trimmed();
     if (heard.isEmpty() || !usingSupervisorBridge())
         return;

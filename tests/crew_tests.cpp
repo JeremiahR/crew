@@ -6936,18 +6936,27 @@ JSON
         QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size()), 5000);
         QCOMPARE(received.size(), 1); // Nothing sent back to Gemini Live WS (no clientContent / toolResponse).
 
+        // 1b. Real Gemini Live silent-transcriber flow: ACTIVITY_START -> inputTranscription -> ACTIVITY_END
+        //     with NO modelTurn and NO turnComplete flushes verbatim after the brief settle window.
+        peers.last()->sendTextMessage(R"({"voiceActivity":{"type":"ACTIVITY_START"}})");
+        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"status of DoubleTalk"}}})");
+        peers.last()->sendTextMessage(R"({"voiceActivity":{"type":"ACTIVITY_END"}})");
+        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 2, 2000);
+        QCOMPARE(bridgeAsked.last(), QString("status of DoubleTalk"));
+        pendingBridge.takeFirst()("");
+
         // 2. Discarded Gemini Live modelTurn WITHOUT turnComplete still flushes via settle timer; WAV TTS plays cleanly.
         peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"any errors"}}})");
         peers.last()->sendTextMessage(QStringLiteral(
             R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"%1"}}]}}})")
                                           .arg(bogusLiveB64));
-        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 2, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 3, 2000);
         QCOMPARE(bridgeAsked.last(), QString("any errors"));
         QCOMPARE(voice.audioReceived(), qint64(pcm1.size())); // Bogus Live audio ignored.
         // Late turnComplete from discarded Live turn doesn't double-forward.
         peers.last()->sendTextMessage(R"({"serverContent":{"turnComplete":true}})");
         QTest::qWait(50);
-        QCOMPARE(bridgeAsked.size(), 2);
+        QCOMPARE(bridgeAsked.size(), 3);
 
         pendingBridge.takeFirst()("No errors.");
         QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 2, 5000);
@@ -6959,7 +6968,7 @@ JSON
         // 3. Typed message while voice is ON routes ONLY through Supervisor bridge and speaks via stateless TTS.
         const int recBeforeTyped = received.size();
         voice.send("status of @Crew Too");
-        QCOMPARE(bridgeAsked.size(), 3);
+        QCOMPARE(bridgeAsked.size(), 4);
         QVERIFY(bridgeAsked.last().startsWith("status of @Crew Too"));
         QVERIFY(saidEvents.isEmpty());
         QCOMPARE(received.size(), recBeforeTyped);
