@@ -61,11 +61,13 @@ public enum SSHKeys {
     }
 
     /// The shell command that authorizes `authorizedKey` on a computer,
-    /// restricted to running `crewd --stdio` with a PATH-safe forced command
-    /// and safe `~/.ssh` permissions.
+    /// restricted to running `crewd --stdio` with a cross-platform `PATH`
+    /// (always `~/.local/bin`, plus macOS `Crew.app` / Homebrew / `/usr/local/bin`
+    /// only when `crewd` is installed there) and safe `~/.ssh` permissions.
+    /// Avoids `sh -lc` so a broken login profile can't lock the phone out.
     public static func installCommand(for authorizedKey: String) -> String {
-        let cmd = #"restrict,command="sh -lc '\''PATH=$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH exec crewd --stdio'\''" \#(authorizedKey)"#
-        return "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '\(cmd)' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+        let script = #"p="\$HOME/.local/bin"; [ -x "$HOME/Applications/Crew.app/Contents/MacOS/crewd" ] && p="$p:\$HOME/Applications/Crew.app/Contents/MacOS"; for d in /Applications/Crew.app/Contents/MacOS /opt/homebrew/bin /usr/local/bin; do [ -x "$d/crewd" ] && p="$p:$d"; done; printf "restrict,command=\"sh -c \047PATH=%s:\$PATH exec crewd --stdio\047\" %s\n" "$p" "$1""#
+        return "mkdir -p ~/.ssh && chmod 700 ~/.ssh && sh -c '\(script)' _ '\(authorizedKey)' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
     }
 
     /// The shell command that authorizes `authorizedKey` on a computer
