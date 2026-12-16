@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Derived directly from share/crew.svg (centered in the 108x108 adaptive icon safe zone). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="22"
+        android:translateY="22">
+        <!-- Left sidebar pane -->
+        <path
+            android:fillColor="#0E0E10"
+            android:pathData="M15,14 L21,14 A3,3 0 0,1 24,17 L24,47 A3,3 0 0,1 21,50 L15,50 A3,3 0 0,1 12,47 L12,17 A3,3 0 0,1 15,14 Z" />
+        <!-- Right terminal pane -->
+        <path
+            android:fillColor="#0E0E10"
+            android:pathData="M31,14 L49,14 A3,3 0 0,1 52,17 L52,47 A3,3 0 0,1 49,50 L31,50 A3,3 0 0,1 28,47 L28,17 A3,3 0 0,1 31,14 Z" />
+        <!-- Terminal prompt chevron > -->
+        <path
+            android:pathData="M33,25 L38,30 L33,35"
+            android:strokeColor="#FFD60A"
+            android:strokeWidth="3"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <!-- Terminal cursor _ -->
+        <path
+            android:pathData="M40,37 L47,37"
+            android:strokeColor="#FFD60A"
+            android:strokeWidth="3"
+            android:strokeLineCap="round" />
+        <!-- Sidebar agent status dots -->
+        <path
+            android:fillColor="#FFD60A"
+            android:pathData="M18,18.5 A2.5,2.5 0 1,0 18,23.5 A2.5,2.5 0 1,0 18,18.5 Z" />
+        <path
+            android:fillColor="#80FFD60A"
+            android:pathData="M18,26.5 A2.5,2.5 0 1,0 18,31.5 A2.5,2.5 0 1,0 18,26.5 Z" />
+        <path
+            android:fillColor="#80FFD60A"
+            android:pathData="M18,34.5 A2.5,2.5 0 1,0 18,39.5 A2.5,2.5 0 1,0 18,34.5 Z" />
+    </group>
+</vector>

@@ -207,7 +207,7 @@ Run `crewd --observe` for a snapshot of recent activity without terminal content
 </details>
 
 - [Desktop](src/) uses C++ and Qt Quick. [The daemon](crewd/) uses POSIX and vendored libvterm. They speak a [length-prefixed CBOR protocol](docs/protocol.md).
-- [Crew for iPhone](ios/) uses SwiftUI, CrewKit and SSH. Desktop and iPhone share the [Supervisor specification](share/voice/SPEC.md).
-- Run [`bin/test`](bin/test) for the desktop and daemon suite, [`bin/test-ios`](bin/test-ios) for CrewKit in a Linux container, or see the [hub tests](hub/README.md#tests--typecheck).
+- [Crew for iPhone](ios/) uses SwiftUI, CrewKit and SSH. [Crew for Android](android/) uses Jetpack Compose, `crew-kit` and SSH. Desktop, iPhone and Android share the [Supervisor specification](share/voice/SPEC.md).
+- Run [`bin/test`](bin/test) for the desktop and daemon suite, [`bin/test-ios`](bin/test-ios) for CrewKit in a Linux container, [`bin/test-android`](bin/test-android) for Android's `crew-kit`, or see the [hub tests](hub/README.md#tests--typecheck).
 
 [MIT license](LICENSE)
