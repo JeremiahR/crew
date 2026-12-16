@@ -153,6 +153,8 @@ public:
     ~Speaker() override;
     // 24 kHz mono 16-bit PCM.
     void play(const QByteArray &pcm);
+    // Pre-open the default audio output so the first chunk plays without setup delay.
+    void warmUp();
     // Stop at once, and drop what's waiting.
     void flush();
     bool playing() const { return m_playing; }

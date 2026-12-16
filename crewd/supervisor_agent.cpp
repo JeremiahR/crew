@@ -446,6 +446,7 @@ std::vector<std::string> SupervisorAgent::buildArgv(const Turn *singleShotTurn) 
             exe,
             "--print",
             "--verbose",
+            "--include-partial-messages",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--mcp-config", m_mcpConfigFile,
@@ -494,6 +495,8 @@ std::vector<std::string> SupervisorAgent::buildArgv(const Turn *singleShotTurn) 
         "--json",
         "--sandbox", "read-only",
         "--skip-git-repo-check",
+        "-c", "approval_policy=\"never\"",
+        "-c", "model_reasoning_effort=\"low\"",
         "-c", "mcp_servers.crew.command=\"" + (m_crewdProgram.empty() ? std::string("crewd") : m_crewdProgram) + "\"",
         "-c", "mcp_servers.crew.args=[\"--mcp\",\"--socket\",\"" + m_socketPath + "\"]",
     };
@@ -707,7 +710,10 @@ void SupervisorAgent::handleClaudeAgyEvent(const Value &ev) {
     const std::string type = ev["type"].toString();
     if (type == "stream_event") {
         const Value &inner = ev["event"];
-        if (inner["type"].toString() == "content_block_delta" && inner["delta"]["type"].toString() == "text_delta") {
+        const std::string innerType = inner["type"].toString();
+        if (innerType == "message_start") {
+            m_activeReplyText.clear();
+        } else if (innerType == "content_block_delta" && inner["delta"]["type"].toString() == "text_delta") {
             const std::string chunk = inner["delta"]["text"].toString();
             if (!chunk.empty()) {
                 m_activeReplyText += chunk;
@@ -770,9 +776,22 @@ void SupervisorAgent::handleCodexEvent(const Value &ev) {
                                                  : item["text"].toString());
             if (!text.empty()) {
                 m_activeReplyText = text;
+                if (item["phase"].toString() == "final_answer") {
+                    finishActiveTurn(m_activeReplyText, "done");
+                    return;
+                }
                 emitReplyUpdate(m_activeReplyText, "streaming");
             }
         }
+    } else if (type == "turn.completed") {
+        const std::string reply = trimmed(m_activeReplyText);
+        if (!reply.empty())
+            finishActiveTurn(reply, "done");
+    } else if (type == "turn.failed") {
+        const std::string msg = trimmed(ev["error"]["message"].toString().empty()
+                                            ? ev["message"].toString()
+                                            : ev["error"]["message"].toString());
+        finishActiveTurn(enhanceModelError(msg.empty() ? "Codex turn failed." : msg, m_config.agent), "error");
     } else if (type == "error") {
         const std::string msg = trimmed(ev["message"].toString());
         if (!msg.empty())

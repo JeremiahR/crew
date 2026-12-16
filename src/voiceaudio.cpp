@@ -406,6 +406,11 @@ void Speaker::close() {
     m_ready.clear();
 }
 
+void Speaker::warmUp() {
+    if (!m_sink)
+        open();
+}
+
 void Speaker::play(const QByteArray &pcm) {
     // The default may have changed while nothing was playing.
     if (!m_sink || (!m_device && QMediaDevices::defaultAudioOutput() != m_current))

@@ -16,6 +16,11 @@ public protocol VoiceTextClient: AnyObject {
     func stream(apiKey: String, body: JSON,
                 onEvent: @escaping (JSON) -> Void,
                 onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void
+    func warmUp()
+}
+
+public extension VoiceTextClient {
+    func warmUp() {}
 }
 
 /// What the mic button shows.
@@ -192,8 +197,10 @@ public final class VoiceSession {
     private var ttsPlaying = false
     private var ttsGen = 0
 
-    /// Brief settle window after Gemini starts a discarded turn before flushing raw inputTranscription.
+    /// Brief settle window after end-of-speech before flushing raw inputTranscription.
     public static let bridgedSettleDelay: TimeInterval = 0.25
+    /// Shorter settle window when transcription text has already arrived by ACTIVITY_END.
+    public static let bridgedSettleFastDelay: TimeInterval = 0.06
 
     /// How long without hearing the person before an announcement may go.
     public static let quietBeforeAnnouncing: TimeInterval = 1.5
@@ -323,6 +330,7 @@ public final class VoiceSession {
             // headless CLI Supervisor's exact reply.
             instruction = "You are a silent speech transcriber. Never answer, converse, or explain. End each turn immediately in silence."
             declarations = []
+            ttsClient?.warmUp()
         } else {
             var full = configuration.prompt + "\n\n" + tools.roster()
                 + "\n\nNote: The roster above is only the initial snapshot when this voice session started. Call list_agents for current agent states unless a recent [crew] update just told you."
@@ -575,6 +583,9 @@ public final class VoiceSession {
         voiceOn = on
         if on {
             abortTextRequest()
+            if supervisorBridgeActive {
+                ttsClient?.warmUp()
+            }
             if socket == nil, configuration != nil {
                 connect()
             }
@@ -1133,7 +1144,9 @@ public final class VoiceSession {
         bridgedFlushScheduled = true
         bridgedFlushToken += 1
         let token = bridgedFlushToken
-        after(Self.bridgedSettleDelay) { [weak self] in
+        let delay = bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Self.bridgedSettleDelay : Self.bridgedSettleFastDelay
+        after(delay) { [weak self] in
             guard let self, self.bridgedFlushToken == token else { return }
             self.flushBridgedHeard()
         }
@@ -1156,6 +1169,7 @@ public final class VoiceSession {
     private func forwardToSupervisor(_ message: String) {
         let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, supervisorBridgeActive, let ask = onAskSupervisor else { return }
+        ttsClient?.warmUp()
         let current = generation
         bridgedWaiting += 1
         updateState()

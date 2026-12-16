@@ -1126,7 +1126,9 @@ final class VoiceSessionTests: XCTestCase {
         final class FakeTtsClient: VoiceTextClient {
             var bodies: [JSON] = []
             var cancelled = 0
+            var warmUps = 0
             var pendingCompletes: [(onEvent: (JSON) -> Void, onComplete: (Result<Void, Error>) -> Void)] = []
+            func warmUp() { warmUps += 1 }
             func stream(apiKey: String, body: JSON,
                         onEvent: @escaping (JSON) -> Void,
                         onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
@@ -1168,6 +1170,7 @@ final class VoiceSessionTests: XCTestCase {
         }
 
         bridged.start(configuration, voiceOn: true)
+        XCTAssertEqual(tts.warmUps, 1)
         let sock = localSockets.last!
         sock.server(#"{"setupComplete": {}}"#)
         let bogusLivePcm = Data(repeating: 7, count: 400).base64EncodedString()
@@ -1180,26 +1183,44 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertTrue(postedLines.isEmpty)
         XCTAssertTrue(asked.isEmpty)
         XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].0, VoiceSession.bridgedSettleFastDelay)
         scheduled.removeFirst().1()
         XCTAssertEqual(asked, ["what branch is auneme on"])
+        XCTAssertGreaterThanOrEqual(tts.warmUps, 2)
         // Late turnComplete from discarded Live turn doesn't double-send.
         sock.server(#"{"serverContent": {"turnComplete": true}}"#)
         XCTAssertEqual(asked.count, 1)
 
         // 1b. Real Gemini Live silent-transcriber flow: ACTIVITY_START -> inputTranscription -> ACTIVITY_END
-        //     with NO modelTurn and NO turnComplete flushes verbatim after settle delay, and ACTIVITY_START
+        //     with NO modelTurn and NO turnComplete flushes verbatim after fast settle delay, and ACTIVITY_START
         //     cancels a premature pause so multi-part speech stays together.
         sock.server(#"{"voiceActivity": {"type": "ACTIVITY_START"}}"#)
         sock.server(#"{"serverContent": {"inputTranscription": {"text": "check "}}}"#)
         sock.server(#"{"voiceActivity": {"type": "ACTIVITY_END"}}"#)
-        let cancelledTimer = scheduled.removeFirst().1
+        let firstEnd = scheduled.removeFirst()
+        XCTAssertEqual(firstEnd.0, VoiceSession.bridgedSettleFastDelay)
+        let cancelledTimer = firstEnd.1
         sock.server(#"{"voiceActivity": {"type": "ACTIVITY_START"}}"#)
         cancelledTimer() // Stale timer from mid-sentence pause must NOT flush early.
         XCTAssertEqual(asked.count, 1)
         sock.server(#"{"serverContent": {"inputTranscription": {"text": "auneme"}}}"#)
         sock.server(#"{"voiceActivity": {"type": "ACTIVITY_END"}}"#)
-        scheduled.removeFirst().1()
+        let secondEnd = scheduled.removeFirst()
+        XCTAssertEqual(secondEnd.0, VoiceSession.bridgedSettleFastDelay)
+        secondEnd.1()
         XCTAssertEqual(asked.last, "check auneme")
+        pendingReplies.removeLast()("")
+
+        // 1c. ACTIVITY_END arriving BEFORE inputTranscription uses the full settle delay, then shortens once text arrives.
+        sock.server(#"{"voiceActivity": {"type": "ACTIVITY_START"}}"#)
+        sock.server(#"{"voiceActivity": {"type": "ACTIVITY_END"}}"#)
+        let emptyEnd = scheduled.removeFirst()
+        XCTAssertEqual(emptyEnd.0, VoiceSession.bridgedSettleDelay)
+        sock.server(#"{"serverContent": {"inputTranscription": {"text": "late piece"}}}"#)
+        let lateEnd = scheduled.removeFirst()
+        XCTAssertEqual(lateEnd.0, VoiceSession.bridgedSettleFastDelay)
+        lateEnd.1()
+        XCTAssertEqual(asked.last, "late piece")
         pendingReplies.removeLast()("")
 
         // 2. CLI reply starts stateless TTS; barge-in (new inputTranscription) cancels TTS and flushes playback.

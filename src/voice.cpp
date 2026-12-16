@@ -40,6 +40,7 @@ qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 
 constexpr int transcriptLimit = 200;
 constexpr int bridgedSettleMs = 250;
+constexpr int bridgedSettleFastMs = 60;
 
 QByteArray extractPcmBytes(const QString &mimeType, const QByteArray &raw) {
     if (raw.isEmpty())
@@ -606,9 +607,10 @@ void Voice::setVoiceOn(bool on) {
     emit voiceOnChanged();
     if (on) {
         abortTextRequest();
+        warmUp();
         if (!m_on)
             startSession();
-        if (m_speaker)
+        if (m_speaker && m_speaker->playing())
             m_speaker->flush();
         startInput();
     } else {
@@ -815,6 +817,9 @@ void Voice::startSession() {
         m_speaker = new Speaker(this);
         connect(m_speaker, &Speaker::playingChanged, this, &Voice::updateState);
     }
+    if (m_speaker)
+        m_speaker->warmUp();
+    warmUp();
     m_tick.start();
     connectNow();
     updateState();
@@ -1156,9 +1161,9 @@ void Voice::received(const QByteArray &data) {
         } else if (vaType == QLatin1String("ACTIVITY_END")) {
             // Gemini Live often stays silent without sending modelTurn or
             // turnComplete; flush the verbatim transcription after a brief
-            // settle window for any trailing inputTranscription piece.
+            // settle window (shorter when transcription has already arrived).
             m_bridgedActivityEnded = true;
-            m_bridgedFlushTimer.start();
+            m_bridgedFlushTimer.start(m_bridgedHeard.trimmed().isEmpty() ? bridgedSettleMs : bridgedSettleFastMs);
         }
     }
     if (const QString heard = content.value("inputTranscription").toObject().value("text").toString(); !heard.isEmpty()) {
@@ -1171,7 +1176,7 @@ void Voice::received(const QByteArray &data) {
             }
             m_bridgedHeard += heard;
             if (m_bridgedActivityEnded)
-                m_bridgedFlushTimer.start();
+                m_bridgedFlushTimer.start(bridgedSettleFastMs);
         } else {
             note("you", heard, true);
             if (!m_modelTalking) {
@@ -1215,7 +1220,7 @@ void Voice::received(const QByteArray &data) {
         // VAD detected end-of-speech and Gemini started a discarded model turn:
         // flush the verbatim transcription after a brief settle window rather
         // than waiting for a long discarded turn to finish.
-        m_bridgedFlushTimer.start();
+        m_bridgedFlushTimer.start(bridgedSettleFastMs);
     }
     if (content.value("interrupted").toBool()) {
         qCDebug(voiceLog) << "interrupted";
@@ -1558,6 +1563,7 @@ void Voice::forwardToSupervisor(const QString &message) {
     const QString clean = message.trimmed();
     if (clean.isEmpty() || !usingSupervisorBridge())
         return;
+    warmUp();
     QPointer<Voice> guard(this);
     const int gen = m_sessionGen;
     ++m_bridgedWaiting;
@@ -1592,7 +1598,7 @@ void Voice::abortTtsRequest() {
 void Voice::speakTts(const QString &text) {
     const QString clean = text.trimmed();
     abortTtsRequest();
-    if (m_speaker)
+    if (m_speaker && m_speaker->playing())
         m_speaker->flush();
     if (clean.isEmpty() || !m_voiceOn || m_options.ttsUrl.isEmpty() || key().isEmpty()) {
         updateState();

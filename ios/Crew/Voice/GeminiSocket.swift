@@ -114,6 +114,8 @@ final class GeminiSocket: NSObject, VoiceSocket, URLSessionWebSocketDelegate, @u
 /// Reuses a single URLSession so HTTP/2 + TLS connections stay warm across turns.
 final class GeminiTextClient: VoiceTextClient, @unchecked Sendable {
     private let endpoint: URL
+    private let lock = NSLock()
+    private var lastWarmUp = Date.distantPast
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 25
@@ -123,6 +125,22 @@ final class GeminiTextClient: VoiceTextClient, @unchecked Sendable {
 
     init(url: URL = GeminiLive.textURL) {
         self.endpoint = url
+    }
+
+    func warmUp() {
+        let now = Date()
+        lock.lock()
+        let due = now.timeIntervalSince(lastWarmUp) >= 20
+        if due { lastWarmUp = now }
+        lock.unlock()
+        guard due, var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+        comps.path = "/"
+        comps.query = nil
+        guard let hostURL = comps.url else { return }
+        var req = URLRequest(url: hostURL)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 10
+        session.dataTask(with: req) { _, _, _ in }.resume()
     }
 
     struct ClientError: LocalizedError {

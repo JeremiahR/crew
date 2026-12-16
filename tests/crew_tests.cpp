@@ -5998,7 +5998,13 @@ JSON
         write(fakeCodex,
               "#!/bin/sh\n"
               "printf '{\"type\":\"thread.started\",\"thread_id\":\"codex-thread-9\"}\\n'\n"
-              "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Codex says: %s\"}}\\n' \"$CREW_SUPERVISOR_PROMPT\"\n");
+              "if [ \"$CREW_SUPERVISOR_PROMPT\" = \"ping codex\" ]; then\n"
+              "  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"final_answer\",\"text\":\"Codex says: %s\"}}\\n' \"$CREW_SUPERVISOR_PROMPT\"\n"
+              "else\n"
+              "  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Codex turn: %s\"}}\\n' \"$CREW_SUPERVISOR_PROMPT\"\n"
+              "  printf '{\"type\":\"turn.completed\"}\\n'\n"
+              "fi\n"
+              "sleep 5\n");
         QFile::setPermissions(fakeCodex, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 
         Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
@@ -6052,13 +6058,19 @@ JSON
         const QJsonObject saved = QJsonDocument::fromJson(agentState.readAll()).object();
         QCOMPARE(saved.value("conversation").toString(), QString("sup-conv-42"));
 
-        // 4. Switching to Codex per-turn JSONL mode works and saves its thread_id.
+        // 4. Switching to Codex per-turn JSONL mode finishes immediately on final_answer
+        //    and turn.completed without waiting for the 5s child teardown.
         rig.local()->send({{"t", "supervisor_config"}, {"primary", true}, {"agent", "codex"}, {"model", "gpt-5"}});
         QTest::qWait(50);
         rig.local()->send({{"t", "stream_post"},
                            {"entries", QCborArray{QCborMap{{"key", "u/3"}, {"kind", "you"}, {"text", "ping codex"}}}}});
-        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/3").value("status").toString(), QString("done"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/3").value("status").toString(), QString("done"), 1500);
         QCOMPARE(findEntry("r/u/3").value("text").toString(), QString("Codex says: ping codex"));
+
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/4"}, {"kind", "you"}, {"text", "second codex"}}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/4").value("status").toString(), QString("done"), 1500);
+        QCOMPARE(findEntry("r/u/4").value("text").toString(), QString("Codex turn: second codex"));
 
         // 5. Clearing the stream resets conversation memory cleanly.
         rig.backend->clearSupervisorHistory();
