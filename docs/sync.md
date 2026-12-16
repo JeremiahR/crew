@@ -143,7 +143,7 @@ Offload everything possible to `ssh` and Tailscale:
     key with a `PATH`-safe forced command and proper permissions:
 
     ```sh
-    mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'restrict,command="sh -lc '\''PATH=$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH exec crewd --stdio'\''" ecdsa-sha2-nistp256 AAAA… crew-iphone' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+    mkdir -p ~/.ssh && chmod 700 ~/.ssh && sh -c 'p="\$HOME/.local/bin"; [ -x "$HOME/Applications/Crew.app/Contents/MacOS/crewd" ] && p="$p:\$HOME/Applications/Crew.app/Contents/MacOS"; for d in /Applications/Crew.app/Contents/MacOS /opt/homebrew/bin /usr/local/bin; do [ -x "$d/crewd" ] && p="$p:$d"; done; printf "restrict,command=\"sh -c \047PATH=%s:\$PATH exec crewd --stdio\047\" %s\n" "$p" "$1"' _ 'ecdsa-sha2-nistp256 AAAA… crew-iphone' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
     ```
 
     (With Tailscale SSH, `authorized_keys` isn't needed at all.)

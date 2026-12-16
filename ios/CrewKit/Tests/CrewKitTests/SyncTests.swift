@@ -242,8 +242,10 @@ final class SyncTests: XCTestCase {
         let authorizedKey = SSHKeys.authorizedKey(key)
 
         let restricted = SSHKeys.installCommand(for: authorizedKey)
-        let expectedRestricted = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'restrict,command=\"sh -lc '\\''PATH=$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH exec crewd --stdio'\\''\" \(authorizedKey)' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
-        XCTAssertEqual(restricted, expectedRestricted)
+        XCTAssertTrue(restricted.hasPrefix("mkdir -p ~/.ssh && chmod 700 ~/.ssh && sh -c '"))
+        XCTAssertTrue(restricted.contains("'\(authorizedKey)'"))
+        XCTAssertFalse(restricted.contains("'\\''"))
+        XCTAssertFalse(restricted.contains("sh -lc"))
 
         let unrestricted = SSHKeys.unrestrictedInstallCommand(for: authorizedKey)
         XCTAssertEqual(
@@ -269,10 +271,35 @@ final class SyncTests: XCTestCase {
         let sshDir = tempHome.appendingPathComponent(".ssh")
         let authFile = sshDir.appendingPathComponent("authorized_keys")
         let contents = try String(contentsOf: authFile, encoding: .utf8)
+        var expectedPath = "$HOME/.local/bin"
+        for dir in ["/Applications/Crew.app/Contents/MacOS", "/opt/homebrew/bin", "/usr/local/bin"] {
+            if FileManager.default.isExecutableFile(atPath: dir + "/crewd") {
+                expectedPath += ":" + dir
+            }
+        }
         XCTAssertEqual(
             contents,
-            "restrict,command=\"sh -lc 'PATH=$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH exec crewd --stdio'\" \(authorizedKey)\n"
+            "restrict,command=\"sh -c 'PATH=\(expectedPath):$PATH exec crewd --stdio'\" \(authorizedKey)\n"
         )
+
+        // When ~/Applications/Crew.app/Contents/MacOS/crewd exists, it is included automatically.
+        let userAppDir = tempHome.appendingPathComponent("Applications/Crew.app/Contents/MacOS")
+        try FileManager.default.createDirectory(at: userAppDir, withIntermediateDirectories: true)
+        let fakeCrewd = userAppDir.appendingPathComponent("crewd")
+        try "#!/bin/sh\n".write(to: fakeCrewd, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCrewd.path)
+        try FileManager.default.removeItem(at: authFile)
+
+        let macProcess = Process()
+        macProcess.executableURL = URL(fileURLWithPath: "/bin/sh")
+        macProcess.arguments = ["-c", restricted]
+        macProcess.environment = ["HOME": tempHome.path, "PATH": "/usr/bin:/bin"]
+        try macProcess.run()
+        macProcess.waitUntilExit()
+        XCTAssertEqual(macProcess.terminationStatus, 0)
+
+        let macContents = try String(contentsOf: authFile, encoding: .utf8)
+        XCTAssertTrue(macContents.contains("$HOME/.local/bin:$HOME/Applications/Crew.app/Contents/MacOS"))
 
         let dirPerms = try FileManager.default.attributesOfItem(atPath: sshDir.path)[.posixPermissions] as? Int
         let filePerms = try FileManager.default.attributesOfItem(atPath: authFile.path)[.posixPermissions] as? Int
