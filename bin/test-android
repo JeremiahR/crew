@@ -1,0 +1,57 @@
+#!/bin/sh
+# Runs Android crew-kit's tests on the JVM: unit tests, share/voice/cases.json,
+# integration tests against a real local crewd, and (when sshd is installed)
+# SSH tests against a temporary unprivileged sshd.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+if [ -z "${JAVA_HOME:-}" ] && [ -x "$HOME/Android/jdk/bin/java" ]; then
+    export JAVA_HOME="$HOME/Android/jdk"
+fi
+
+crewd="${CREWD:-$root/build/crewd}"
+if [ ! -x "$crewd" ]; then
+    cmake -S "$root" -B "$root/build" -DCREW_DAEMON_ONLY=ON
+    cmake --build "$root/build" --target crewd -j
+    crewd="$root/build/crewd"
+fi
+export CREWD="$crewd"
+
+sshd_bin=$(command -v sshd || true)
+if [ -z "$sshd_bin" ] && [ -x /usr/sbin/sshd ]; then
+    sshd_bin=/usr/sbin/sshd
+fi
+
+tmp=""
+sshd_pid=""
+cleanup() {
+    [ -n "$sshd_pid" ] && kill "$sshd_pid" 2>/dev/null || true
+    [ -n "$tmp" ] && rm -rf "$tmp" || true
+}
+trap cleanup EXIT
+
+if [ -n "$sshd_bin" ] && command -v ssh-keygen >/dev/null 2>&1 && [ -z "${CREW_SSH_TEST:-}" ]; then
+    tmp=$(mktemp -d)
+    ssh-keygen -q -t ed25519 -N "" -f "$tmp/host_key"
+    touch "$tmp/authorized_keys"
+    chmod 600 "$tmp/authorized_keys"
+    port=22222
+    "$sshd_bin" -D -p "$port" \
+        -h "$tmp/host_key" \
+        -o AuthorizedKeysFile="$tmp/authorized_keys" \
+        -o PidFile="$tmp/sshd.pid" \
+        -o UsePAM=no \
+        -o StrictModes=no \
+        -o PasswordAuthentication=no \
+        -o KbdInteractiveAuthentication=no \
+        -o ListenAddress=127.0.0.1 \
+        -o LogLevel=ERROR &
+    sshd_pid=$!
+    sleep 0.4
+    export CREW_SSH_TEST="$(id -un)@127.0.0.1:$port"
+    export CREW_SSH_AUTHORIZED_KEYS="$tmp/authorized_keys"
+    export CREW_SSH_COMMAND="CREW_SOCKET=$tmp/crewd.sock CREW_STATE=$tmp/state CREW_SCOPE=0 exec $crewd --stdio"
+fi
+
+cd "$root/android"
+./gradlew :crew-kit:test "$@"
