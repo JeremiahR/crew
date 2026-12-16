@@ -57,10 +57,13 @@ final class VoiceModel {
         session.useSupervisorBridge = { [weak self] in
             MainActor.assumeIsolated { self?.stream.primarySupportsSupervisor ?? false }
         }
-        session.onAskSupervisor = { [weak self] message, reply in
+        session.onAskSupervisorStreaming = { [weak self] message, update in
             MainActor.assumeIsolated {
-                guard let self else { reply("Supervisor isn't available."); return }
-                self.stream.askSupervisor(message, reply: reply)
+                guard let self else { update("Supervisor isn't available.", true); return }
+                self.stream.askSupervisor(
+                    message,
+                    progress: { update($0, false) },
+                    reply: { update($0, true) })
             }
         }
         stream.onChange = { [weak self] in

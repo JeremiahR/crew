@@ -137,10 +137,13 @@ public:
     void adoptTranscript(const QVariantList &said);
 
     // Thin voice bridge: forwards spoken/typed requests to the primary crewd's
-    // headless Supervisor via the shared stream and returns its final reply.
+    // headless Supervisor via the shared stream and streams/returns its reply.
     using SupervisorBridge = std::function<void(const QString &message, std::function<void(const QString &reply)> done)>;
+    using SupervisorStreamBridge =
+        std::function<void(const QString &message, std::function<void(const QString &text, bool isFinal)> update)>;
     using SupervisorAvailable = std::function<bool()>;
     void setSupervisorBridge(SupervisorBridge bridge, SupervisorAvailable available = {});
+    void setSupervisorStreamBridge(SupervisorStreamBridge bridge, SupervisorAvailable available = {});
     bool usingSupervisorBridge() const;
 
     // Starts the conversation with voice on.
@@ -218,7 +221,9 @@ private:
     void syncBridgeMode();
     void flushBridgedHeard();
     void forwardToSupervisor(const QString &message);
+    void handleSupervisorUpdate(int turnId, const QString &text, bool isFinal);
     void speakTts(const QString &text);
+    void pumpTtsQueue();
     void consumeTtsSse(int gen, bool finalChunk);
     void abortTtsRequest();
     void sendTextHttp(const QString &text, const QString &context = {});
@@ -285,7 +290,7 @@ private:
 
     QVariantList m_transcript;
     QString m_openWho;
-    SupervisorBridge m_supervisorBridge;
+    SupervisorStreamBridge m_supervisorBridge;
     SupervisorAvailable m_supervisorAvailable;
     // Bridged pure-I/O voice state: Gemini Live is strictly STT (VAD +
     // inputAudioTranscription with customVocabulary); the CLI Supervisor is the
@@ -298,6 +303,12 @@ private:
     QTimer m_bridgedFlushTimer;
     QPointer<QNetworkReply> m_ttsReply;
     QByteArray m_ttsBuf;
+    QStringList m_ttsQueue;
+    QString m_ttsSpokenPrefix;
+    qsizetype m_ttsSpokenLen = 0;
+    int m_ttsTurnId = 0;
+    int m_activeTtsTurn = 0;
+    int m_abortedTtsTurn = 0;
     bool m_ttsBusy = false;
     bool m_ttsPlaying = false;
     int m_ttsGen = 0;

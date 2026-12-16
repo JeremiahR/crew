@@ -32,7 +32,11 @@ final class StreamModel {
     @ObservationIgnored private var workingSince: [String: Double] = [:]
     @ObservationIgnored private var connectedAt: [String: Double] = [:]
     @ObservationIgnored private var blockedTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var pendingReplies: [String: (String) -> Void] = [:]
+    private struct PendingReply {
+        let progress: ((String) -> Void)?
+        let reply: ((String) -> Void)?
+    }
+    @ObservationIgnored private var pendingReplies: [String: PendingReply] = [:]
 
     init(app: AppModel, config: ConfigModel) {
         self.app = app
@@ -129,21 +133,22 @@ final class StreamModel {
         post(["kind": .string(line.kind), "text": .string(line.text), "at": .number(line.at)])
     }
 
-    /// Posts a user message to the primary stream and invokes `reply` once
-    /// the headless Supervisor posts its final reply (`status == "done" | "error"`).
-    func askSupervisor(_ text: String, reply: ((String) -> Void)? = nil) {
+    /// Posts a user message to the primary stream, invoking `progress` on
+    /// streaming updates (`status == "streaming"`) and `reply` once the headless
+    /// Supervisor posts its final reply (`status == "done" | "error"`).
+    func askSupervisor(_ text: String, progress: ((String) -> Void)? = nil, reply: ((String) -> Void)? = nil) {
         checkPrimary()
         let entry: [String: JSON] = ["kind": "you", "text": .string(text)]
         guard let posted = stream.post(entry, device: device) else {
             reply?("Couldn't send message to the Supervisor.")
             return
         }
-        if let reply, let key = posted["key"].string, !key.isEmpty {
-            pendingReplies[key] = reply
+        if (progress != nil || reply != nil), let key = posted["key"].string, !key.isEmpty {
+            pendingReplies[key] = PendingReply(progress: progress, reply: reply)
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(180))
                 guard let self, let cb = self.pendingReplies.removeValue(forKey: key) else { return }
-                cb("The Supervisor didn't reply in time.")
+                cb.reply?("The Supervisor didn't reply in time.")
             }
         }
         changed()
@@ -157,9 +162,14 @@ final class StreamModel {
         for entry in entries {
             let replyTo = entry["replyTo"].string ?? ""
             let status = entry["status"].string ?? ""
-            if !replyTo.isEmpty && (status == "done" || status == "error"),
-               let cb = pendingReplies.removeValue(forKey: replyTo) {
-                cb(entry["text"].string ?? "")
+            if !replyTo.isEmpty {
+                if status == "done" || status == "error",
+                   let cb = pendingReplies.removeValue(forKey: replyTo) {
+                    cb.reply?(entry["text"].string ?? "")
+                } else if status == "streaming",
+                          let cb = pendingReplies[replyTo] {
+                    cb.progress?(entry["text"].string ?? "")
+                }
             }
         }
         // Back: what was said meanwhile goes now.

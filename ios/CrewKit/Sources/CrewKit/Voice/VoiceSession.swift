@@ -118,13 +118,17 @@ public final class VoiceSession {
     /// Crew's own notices stay here.
     public var onLine: ((VoiceLine) -> Void)?
     /// Thin voice bridge: when set (and `useSupervisorBridge` returns true),
-    /// Gemini Live gets only a single `ask_supervisor` tool that forwards
-    /// spoken requests into the shared stream and speaks the Supervisor's reply.
+    /// Gemini Live acts as pure STT and forwards spoken requests into the shared
+    /// stream; stateless TTS speaks the Supervisor's reply.
     public var onAskSupervisor: ((_ message: String, _ reply: @escaping (String) -> Void) -> Void)?
+    /// Streaming variant: invoked with progressive `status == "streaming"` text
+    /// (`isFinal == false`) and once with the final reply (`isFinal == true`) so
+    /// stateless TTS can pipeline sentence-by-sentence while text is still streaming.
+    public var onAskSupervisorStreaming: ((_ message: String, _ update: @escaping (_ text: String, _ isFinal: Bool) -> Void) -> Void)?
     public var useSupervisorBridge: (() -> Bool)?
 
     private var supervisorBridgeActive: Bool {
-        onAskSupervisor != nil && (useSupervisorBridge?() ?? true)
+        (onAskSupervisorStreaming != nil || onAskSupervisor != nil) && (useSupervisorBridge?() ?? true)
     }
     /// 24 kHz mono s16le PCM to play, in order.
     public var onAudio: ((Data) -> Void)?
@@ -193,6 +197,12 @@ public final class VoiceSession {
     private var bridgedFlushScheduled = false
     private var bridgedFlushToken = 0
     private var cancelTts: (() -> Void)?
+    private var ttsQueue: [String] = []
+    private var ttsSpokenPrefix = ""
+    private var ttsSpokenLen = 0
+    private var ttsTurnId = 0
+    private var activeTtsTurn = 0
+    private var abortedTtsTurn = 0
     private var ttsBusy = false
     private var ttsPlaying = false
     private var ttsGen = 0
@@ -478,9 +488,9 @@ public final class VoiceSession {
             if bridged {
                 bridgedActivityEnded = false
                 cancelBridgedFlush()
-                if ttsBusy || ttsPlaying || playing {
+                if ttsBusy || ttsPlaying || !ttsQueue.isEmpty || activeTtsTurn > 0 || playing {
                     abortTtsRequest()
-                    onInterrupted?()
+                    if playing || state == .speaking { onInterrupted?() }
                     playing = false
                     updateState()
                 }
@@ -499,10 +509,10 @@ public final class VoiceSession {
             silentSinceTurn = 0
             heardPieces += 1
             if bridged {
-                // Barge-in: user started speaking while stateless TTS is active.
-                if ttsBusy || ttsPlaying || playing {
+                // Barge-in: user started speaking while stateless TTS or a streaming turn is active.
+                if ttsBusy || ttsPlaying || !ttsQueue.isEmpty || activeTtsTurn > 0 || playing {
                     abortTtsRequest()
-                    onInterrupted?()
+                    if playing || state == .speaking { onInterrupted?() }
                     playing = false
                     updateState()
                 }
@@ -616,9 +626,13 @@ public final class VoiceSession {
         // With the primary headless Supervisor, the CLI is the sole reasoning
         // system. Post directly to the shared stream and, when voice is on, read
         // the Supervisor's exact final reply aloud via stateless TTS.
-        if supervisorBridgeActive, let ask = onAskSupervisor {
+        if supervisorBridgeActive {
             if !voiceOn {
-                ask(baseMessage) { _ in }
+                if let askStream = onAskSupervisorStreaming {
+                    askStream(baseMessage) { _, _ in }
+                } else {
+                    onAskSupervisor?(baseMessage) { _ in }
+                }
                 return
             }
             forwardToSupervisor(baseMessage)
@@ -1166,30 +1180,124 @@ public final class VoiceSession {
         forwardToSupervisor(heard)
     }
 
+    private static func isAbbreviationBoundary(_ segment: String) -> Bool {
+        let low = segment.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.count < 12 { return true }
+        let abbrevs = ["mr.", "mrs.", "ms.", "dr.", "st.", "vs.", "e.g.", "i.e.", "etc."]
+        for abbr in abbrevs where low.hasSuffix(abbr) {
+            if low.count == abbr.count { return true }
+            let prev = low[low.index(low.endIndex, offsetBy: -abbr.count - 1)]
+            if !prev.isLetter && !prev.isNumber { return true }
+        }
+        return false
+    }
+
+    /// Extracts complete sentences from a streaming reply (or the remainder on final)
+    /// so stateless TTS can start speaking sentence 1 while later sentences still stream.
+    private static func takeSpeakableSentences(_ fullText: String, consumed: inout Int, isFinal: Bool) -> [String] {
+        let chars = Array(fullText)
+        if consumed > chars.count { consumed = chars.count }
+        if isFinal {
+            let rest = String(chars[consumed...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            consumed = chars.count
+            return rest.isEmpty ? [] : [rest]
+        }
+        var out: [String] = []
+        var pos = consumed
+        var i = consumed
+        while i < chars.count {
+            let ch = chars[i]
+            var split = false
+            if ch == "\n" {
+                let candidate = String(chars[pos..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                split = candidate.count >= 12
+            } else if (ch == "." || ch == "!" || ch == "?"), i + 1 < chars.count, chars[i + 1].isWhitespace {
+                let candidate = String(chars[pos...i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                split = !candidate.isEmpty && (ch != "." || !isAbbreviationBoundary(candidate))
+            }
+            if split {
+                var end = i + 1
+                while end < chars.count && chars[end].isWhitespace { end += 1 }
+                let sentence = String(chars[pos..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !sentence.isEmpty { out.append(sentence) }
+                pos = end
+                i = end
+                continue
+            }
+            i += 1
+        }
+        consumed = pos
+        return out
+    }
+
     private func forwardToSupervisor(_ message: String) {
         let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, supervisorBridgeActive, let ask = onAskSupervisor else { return }
+        guard !clean.isEmpty, supervisorBridgeActive else { return }
         ttsClient?.warmUp()
         let current = generation
+        ttsTurnId += 1
+        let turnId = ttsTurnId
         bridgedWaiting += 1
         updateState()
-        ask(clean) { [weak self] reply in
+        let onUpdate: (String, Bool) -> Void = { [weak self] text, isFinal in
             self?.onQueue { session in
                 guard session.generation == current else { return }
-                if session.bridgedWaiting > 0 { session.bridgedWaiting -= 1 }
+                if isFinal && session.bridgedWaiting > 0 { session.bridgedWaiting -= 1 }
                 guard session.isOn, session.voiceOn, session.supervisorBridgeActive else {
                     session.updateState()
                     return
                 }
-                session.speakTts(reply)
+                session.handleSupervisorUpdate(turnId: turnId, text: text, isFinal: isFinal)
             }
+        }
+        if let askStream = onAskSupervisorStreaming {
+            askStream(clean, onUpdate)
+        } else if let ask = onAskSupervisor {
+            ask(clean) { reply in onUpdate(reply, true) }
+        }
+    }
+
+    private func handleSupervisorUpdate(turnId: Int, text: String, isFinal: Bool) {
+        if turnId == abortedTtsTurn { return }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updateState()
+            return
+        }
+        if turnId != activeTtsTurn {
+            abortTtsRequest()
+            if playing || state == .speaking { onInterrupted?() }
+            playing = false
+            activeTtsTurn = turnId
+            ttsSpokenLen = 0
+            ttsSpokenPrefix = ""
+        } else if !ttsSpokenPrefix.isEmpty && !text.hasPrefix(ttsSpokenPrefix) {
+            // Streaming reply was replaced (e.g. after a tool call reset partial text).
+            abortTtsRequest()
+            if playing || state == .speaking { onInterrupted?() }
+            playing = false
+            activeTtsTurn = turnId
+            ttsSpokenLen = 0
+            ttsSpokenPrefix = ""
+        }
+        let chunks = Self.takeSpeakableSentences(text, consumed: &ttsSpokenLen, isFinal: isFinal)
+        ttsSpokenPrefix = String(text.prefix(ttsSpokenLen))
+        ttsQueue.append(contentsOf: chunks)
+        if !ttsBusy && !ttsQueue.isEmpty {
+            pumpTtsQueue()
+        } else {
+            updateState()
         }
     }
 
     private func abortTtsRequest() {
         ttsGen += 1
+        if activeTtsTurn > 0 { abortedTtsTurn = activeTtsTurn }
+        activeTtsTurn = 0
         ttsBusy = false
         ttsPlaying = false
+        ttsQueue.removeAll()
+        ttsSpokenLen = 0
+        ttsSpokenPrefix = ""
         let cancel = cancelTts
         cancelTts = nil
         cancel?()
@@ -1200,13 +1308,32 @@ public final class VoiceSession {
         abortTtsRequest()
         if playing || state == .speaking { onInterrupted?() }
         playing = false
-        guard !clean.isEmpty, isOn, voiceOn, !paused, let configuration, let ttsClient else {
+        guard !clean.isEmpty else {
             updateState()
             return
         }
+        ttsQueue.append(clean)
+        pumpTtsQueue()
+    }
+
+    private func pumpTtsQueue() {
+        guard !ttsBusy, !ttsQueue.isEmpty else {
+            updateState()
+            return
+        }
+        guard isOn, voiceOn, !paused, let configuration, let ttsClient else {
+            ttsQueue.removeAll()
+            updateState()
+            return
+        }
+        let clean = ttsQueue.removeFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty {
+            pumpTtsQueue()
+            return
+        }
+        ttsGen += 1
         let gen = ttsGen
         ttsBusy = true
-        ttsPlaying = false
         updateState()
         let body = GeminiLive.ttsBody(text: clean, voice: configuration.voice)
         cancelTts = ttsClient.stream(
@@ -1223,8 +1350,9 @@ public final class VoiceSession {
                     guard session.ttsGen == gen else { return }
                     session.cancelTts = nil
                     session.ttsBusy = false
-                    session.ttsPlaying = false
                     if case .failure(let error) = result {
+                        session.ttsQueue.removeAll()
+                        session.ttsPlaying = false
                         let msg = error.localizedDescription
                         if msg.lowercased().contains("api key") {
                             session.configuration = nil
@@ -1232,7 +1360,15 @@ public final class VoiceSession {
                             return
                         }
                         session.append(.notice, "Couldn't speak reply: \(msg)", open: false)
+                        session.updateState()
+                        return
                     }
+                    if !session.ttsQueue.isEmpty {
+                        // Pipeline the next sentence while VoiceAudio is still playing the current buffer.
+                        session.pumpTtsQueue()
+                        return
+                    }
+                    session.ttsPlaying = false
                     session.updateState()
                 }
             }
@@ -1380,7 +1516,7 @@ public final class VoiceSession {
             setState(.connecting)
         } else if playing || ttsPlaying {
             setState(.speaking)
-        } else if !pendingCalls.isEmpty || bridgedWaiting > 0 || ttsBusy || awaitingReplySince != nil || modelTurn {
+        } else if !pendingCalls.isEmpty || bridgedWaiting > 0 || ttsBusy || !ttsQueue.isEmpty || awaitingReplySince != nil || modelTurn {
             setState(.thinking)
         } else {
             setState(.listening)

@@ -1280,4 +1280,80 @@ final class VoiceSessionTests: XCTestCase {
         let standaloneDecls = localSockets.last!.sent[0]["setup"]["tools"][0]["functionDeclarations"].array
         XCTAssertGreaterThan(standaloneDecls.count, 1)
     }
+
+    func testBridgedVoicePipelinesStreamingSentencesWithoutDuplication() {
+        final class FakeTtsClient: VoiceTextClient {
+            var bodies: [JSON] = []
+            var cancelled = 0
+            var pending: [(onEvent: (JSON) -> Void, onComplete: (Result<Void, Error>) -> Void)] = []
+            func stream(apiKey: String, body: JSON,
+                        onEvent: @escaping (JSON) -> Void,
+                        onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
+                bodies.append(body)
+                pending.append((onEvent, onComplete))
+                return { self.cancelled += 1 }
+            }
+        }
+
+        let tts = FakeTtsClient()
+        var localSockets: [FakeSocket] = []
+        let bridged = VoiceSession(
+            tools: VoiceTools(source: agents),
+            queue: nil,
+            now: { [unowned self] in self.clock.time },
+            after: { _, _ in },
+            ttsClient: tts,
+            makeSocket: { _ in
+                let s = FakeSocket()
+                localSockets.append(s)
+                return s
+            })
+
+        var streamUpdates: [(String, Bool) -> Void] = []
+        var interruptions = 0
+        bridged.onInterrupted = { interruptions += 1 }
+        bridged.useSupervisorBridge = { true }
+        bridged.onAskSupervisorStreaming = { _, update in
+            streamUpdates.append(update)
+        }
+
+        bridged.start(configuration, voiceOn: true)
+        let sock = localSockets.last!
+        sock.server(#"{"setupComplete": {}}"#)
+
+        bridged.sendText("status of everything")
+        XCTAssertEqual(streamUpdates.count, 1)
+        let update = streamUpdates.removeFirst()
+
+        // Incomplete sentence does not fire TTS yet.
+        update("Weight is still running", false)
+        XCTAssertEqual(tts.bodies.count, 0)
+
+        // Sentence 1 completes while sentence 2 starts streaming -> TTS #1 fires immediately!
+        update("Weight is still running tests. Peloton is", false)
+        XCTAssertEqual(tts.bodies.count, 1)
+        XCTAssertEqual(tts.bodies[0]["contents"][0]["parts"][0]["text"].string, "Weight is still running tests.")
+
+        // Final update arrives while TTS #1 HTTP is still open -> queues sentence 2.
+        update("Weight is still running tests. Peloton is also done.", true)
+        XCTAssertEqual(tts.bodies.count, 1) // Waiting for TTS #1 HTTP stream to complete.
+
+        // TTS #1 HTTP finishes -> immediately pipelines sentence 2 WITHOUT interrupting playback!
+        let interruptionsBeforeSecond = interruptions
+        tts.pending[0].onComplete(.success(()))
+        XCTAssertEqual(tts.bodies.count, 2)
+        XCTAssertEqual(tts.bodies[1]["contents"][0]["parts"][0]["text"].string, "Peloton is also done.")
+        XCTAssertEqual(interruptions, interruptionsBeforeSecond)
+        tts.pending[1].onComplete(.success(()))
+
+        // Barge-in mid-stream cancels active TTS and silences late chunks from the interrupted turn.
+        bridged.sendText("another check")
+        let aborted = streamUpdates.removeFirst()
+        aborted("First sentence finished. More", false)
+        XCTAssertEqual(tts.bodies.count, 3)
+        sock.server(#"{"voiceActivity": {"type": "ACTIVITY_START"}}"#)
+        XCTAssertEqual(tts.cancelled, 1)
+        aborted("First sentence finished. More text that must not speak.", true)
+        XCTAssertEqual(tts.bodies.count, 3)
+    }
 }

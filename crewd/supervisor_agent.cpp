@@ -412,6 +412,7 @@ std::string SupervisorAgent::systemPrompt() const {
         "computers and talks to you by text or voice from desktop or iPhone.\n\n"
         "Style:\n"
         "- Be terse, direct, and grounded — lead with the answer. Zero preamble or filler (no \"Sure,\", \"Got it,\", \"Right now,\").\n"
+        "- Never write preamble or narration before calling a tool (no \"Let me check…\"). Invoke tools silently and write text only for your final answer.\n"
         "- Write plain, crisp sentences that read cleanly in a narrow stream and sound natural spoken aloud. Avoid Markdown tables, headings, and multi-bullet walls unless the user asks for a detailed breakdown.\n"
         "- Aim for 1-3 short sentences on routine replies. Never leak internal UUIDs, raw JSON, or MCP tool names.\n"
         "- Never say \"coding agents\"; say \"agents\" or call each one by name.\n"
@@ -447,6 +448,7 @@ std::vector<std::string> SupervisorAgent::buildArgv(const Turn *singleShotTurn) 
             "--print",
             "--verbose",
             "--include-partial-messages",
+            "--effort", "low",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--mcp-config", m_mcpConfigFile,
@@ -771,12 +773,15 @@ void SupervisorAgent::handleCodexEvent(const Value &ev) {
         if (itemType == "mcp_tool_call" && type == "item.started") {
             emitAction(summarizeTool(item["tool"].toString(), item["arguments"]));
         } else if ((itemType == "agent_message" || itemType == "message") && type == "item.completed") {
+            const std::string phase = item["phase"].toString();
             const std::string text = trimmed(item["text"].toString().empty()
                                                  ? extractTextBlocks(item["content"])
                                                  : item["text"].toString());
             if (!text.empty()) {
+                if (phase == "commentary")
+                    return;
                 m_activeReplyText = text;
-                if (item["phase"].toString() == "final_answer") {
+                if (phase == "final_answer") {
                     finishActiveTurn(m_activeReplyText, "done");
                     return;
                 }

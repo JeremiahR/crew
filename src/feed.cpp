@@ -227,9 +227,14 @@ void Backend::streamArrived(Host *host, const QCborArray &entries, bool reset, c
         changed = apply(entry) || changed;
         const QString replyTo = entry.value("replyTo").toString();
         const QString status = entry.value("status").toString();
-        if (!replyTo.isEmpty() && (status == QLatin1String("done") || status == QLatin1String("error"))) {
-            if (auto cb = m_pendingReplies.take(replyTo))
-                cb(entry.value("text").toString());
+        if (!replyTo.isEmpty()) {
+            if (status == QLatin1String("done") || status == QLatin1String("error")) {
+                if (auto cb = m_pendingReplies.take(replyTo); cb.onReply)
+                    cb.onReply(entry.value("text").toString());
+            } else if (status == QLatin1String("streaming")) {
+                if (const auto it = m_pendingReplies.constFind(replyTo); it != m_pendingReplies.constEnd() && it->onProgress)
+                    it->onProgress(entry.value("text").toString());
+            }
         }
     }
     m_outbox.removeIf([&](const QVariant &v) { return arrived.contains(v.toMap().value("key").toString()); });
@@ -305,13 +310,14 @@ void Backend::rebuildStream() {
     m_stream.setEntries(entries);
 }
 
-QString Backend::postSupervisorPrompt(const QString &text, std::function<void(const QString &)> onReply) {
+QString Backend::postSupervisorPrompt(const QString &text, std::function<void(const QString &)> onReply,
+                                      std::function<void(const QString &)> onProgress) {
     const QString key = QStringLiteral("p/%1/%2/%3").arg(m_deviceId).arg(QDateTime::currentMSecsSinceEpoch()).arg(++m_nextPost);
-    if (onReply) {
-        m_pendingReplies.insert(key, std::move(onReply));
+    if (onReply || onProgress) {
+        m_pendingReplies.insert(key, PendingReply{std::move(onReply), std::move(onProgress)});
         QTimer::singleShot(180000, this, [this, key] {
-            if (auto cb = m_pendingReplies.take(key))
-                cb(tr("The Supervisor didn't reply in time."));
+            if (auto cb = m_pendingReplies.take(key); cb.onReply)
+                cb.onReply(tr("The Supervisor didn't reply in time."));
         });
     }
     post(QVariantMap{{"key", key}, {"kind", "you"}, {"text", text}, {"at", QDateTime::currentMSecsSinceEpoch()}});
@@ -324,9 +330,12 @@ void Backend::attachVoice(Voice *voice) {
     connect(voice, &Voice::said, this, [this](const QString &who, const QString &text, qint64 at) {
         post(QVariantMap{{"kind", who}, {"text", text}, {"at", at}});
     });
-    voice->setSupervisorBridge(
-        [this](const QString &message, std::function<void(const QString &)> done) {
-            postSupervisorPrompt(message, std::move(done));
+    voice->setSupervisorStreamBridge(
+        [this](const QString &message, std::function<void(const QString &, bool)> update) {
+            postSupervisorPrompt(
+                message,
+                [update](const QString &reply) { update(reply, true); },
+                [update](const QString &partial) { update(partial, false); });
         },
         [this]() {
             Host *host = primaryHost();

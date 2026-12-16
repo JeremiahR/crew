@@ -5999,6 +5999,7 @@ JSON
               "#!/bin/sh\n"
               "printf '{\"type\":\"thread.started\",\"thread_id\":\"codex-thread-9\"}\\n'\n"
               "if [ \"$CREW_SUPERVISOR_PROMPT\" = \"ping codex\" ]; then\n"
+              "  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"Let me think...\"}}\\n'\n"
               "  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"final_answer\",\"text\":\"Codex says: %s\"}}\\n' \"$CREW_SUPERVISOR_PROMPT\"\n"
               "else\n"
               "  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Codex turn: %s\"}}\\n' \"$CREW_SUPERVISOR_PROMPT\"\n"
@@ -6058,14 +6059,15 @@ JSON
         const QJsonObject saved = QJsonDocument::fromJson(agentState.readAll()).object();
         QCOMPARE(saved.value("conversation").toString(), QString("sup-conv-42"));
 
-        // 4. Switching to Codex per-turn JSONL mode finishes immediately on final_answer
-        //    and turn.completed without waiting for the 5s child teardown.
+        // 4. Switching to Codex per-turn JSONL mode suppresses commentary and finishes
+        //    immediately on final_answer and turn.completed without waiting for 5s teardown.
         rig.local()->send({{"t", "supervisor_config"}, {"primary", true}, {"agent", "codex"}, {"model", "gpt-5"}});
         QTest::qWait(50);
         rig.local()->send({{"t", "stream_post"},
                            {"entries", QCborArray{QCborMap{{"key", "u/3"}, {"kind", "you"}, {"text", "ping codex"}}}}});
         QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/3").value("status").toString(), QString("done"), 1500);
         QCOMPARE(findEntry("r/u/3").value("text").toString(), QString("Codex says: ping codex"));
+        QCOMPARE(findEntry("r/u/3").value("rank").toInt(), 1); // Commentary never posted as a streaming reply.
 
         rig.local()->send({{"t", "stream_post"},
                            {"entries", QCborArray{QCborMap{{"key", "u/4"}, {"kind", "you"}, {"text", "second codex"}}}}});
@@ -6999,6 +7001,49 @@ JSON
         QVERIFY(agents.log.isEmpty());
         const QJsonObject badResp = received.last().value("toolResponse").toObject().value("functionResponses").toArray().first().toObject();
         QVERIFY(badResp.value("response").toObject().contains("error"));
+
+        // 4b. Streaming sentence-pipelined TTS starts speaking sentence 1 before isFinal,
+        //     speaks only sentence 2 on final (no duplicate), and barge-in silences late chunks.
+        QList<std::function<void(const QString &, bool)>> streamPending;
+        voice.setSupervisorStreamBridge(
+            [&](const QString &msg, std::function<void(const QString &, bool)> update) {
+                bridgeAsked << msg;
+                streamPending << std::move(update);
+            },
+            [&]() { return bridgeEnabled; });
+        const int ttsBeforeStream = tts.bodies.size();
+        voice.send("status of everything");
+        QCOMPARE(streamPending.size(), 1);
+        auto updater = streamPending.takeFirst();
+        // Partial first sentence without boundary does not fire TTS yet.
+        updater("Weight is still running", false);
+        QTest::qWait(30);
+        QCOMPARE(tts.bodies.size(), ttsBeforeStream);
+        // Once sentence 1 ends with ". " and sentence 2 begins, TTS #1 fires immediately!
+        updater("Weight is still running tests. Peloton is", false);
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), ttsBeforeStream + 1, 5000);
+        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
+                     .value("parts").toArray().first().toObject().value("text").toString(),
+                 QString("Weight is still running tests."));
+        // Final update speaks ONLY sentence 2 (no duplication of sentence 1).
+        updater("Weight is still running tests. Peloton is also running tests.", true);
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), ttsBeforeStream + 2, 5000);
+        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
+                     .value("parts").toArray().first().toObject().value("text").toString(),
+                 QString("Peloton is also running tests."));
+
+        // Barge-in (ACTIVITY_START) silences late streaming/final updates from an interrupted turn.
+        voice.send("another check");
+        QCOMPARE(streamPending.size(), 1);
+        auto abortedUpdater = streamPending.takeFirst();
+        const int ttsBeforeAbort = tts.bodies.size();
+        abortedUpdater("First sentence finished. More", false);
+        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), ttsBeforeAbort + 1, 5000);
+        peers.last()->sendTextMessage(R"({"voiceActivity":{"type":"ACTIVITY_START"}})");
+        QTest::qWait(30);
+        abortedUpdater("First sentence finished. More text that must not speak.", true);
+        QTest::qWait(60);
+        QCOMPARE(tts.bodies.size(), ttsBeforeAbort + 1);
 
         // 5. Bridge availability flipping while connected reconnects with standalone declarations.
         const int recBeforeFlip = received.size();

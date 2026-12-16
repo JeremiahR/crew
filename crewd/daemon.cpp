@@ -1199,10 +1199,14 @@ std::string Daemon::buildSupervisorContext() const {
             continue;
         }
         if (kind == "event") {
+            const std::string evName = !(*it)["event"].toString().empty()
+                ? (*it)["event"].toString() : (*it)["phase"].toString();
+            const std::string detail = !(*it)["detail"].toString().empty()
+                ? (*it)["detail"].toString() : (*it)["text"].toString();
             const std::string label = (*it)["agent"].toString()
                 + ((*it)["computer"].toString().empty() ? std::string() : " (" + (*it)["computer"].toString() + ")")
-                + ": " + (*it)["phase"].toString()
-                + ((*it)["text"].toString().empty() ? std::string() : " — " + (*it)["text"].toString());
+                + (evName.empty() ? std::string() : ": " + evName)
+                + (detail.empty() ? std::string() : " — " + detail);
             recentEvents.push_back(label);
         }
     }

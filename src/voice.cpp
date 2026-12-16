@@ -42,6 +42,58 @@ constexpr int transcriptLimit = 200;
 constexpr int bridgedSettleMs = 250;
 constexpr int bridgedSettleFastMs = 60;
 
+bool isAbbreviationBoundary(const QString &segment) {
+    const QString low = segment.trimmed().toLower();
+    if (low.size() < 12)
+        return true;
+    static const char *const abbrevs[] = {"mr.", "mrs.", "ms.", "dr.", "st.", "vs.", "e.g.", "i.e.", "etc."};
+    for (const char *abbr : abbrevs) {
+        const QLatin1String a(abbr);
+        if (low.endsWith(a) && (low.size() == a.size() || !low[low.size() - a.size() - 1].isLetterOrNumber()))
+            return true;
+    }
+    return false;
+}
+
+// Extracts complete sentences from a streaming reply (or the remainder on final)
+// so stateless TTS can start speaking sentence 1 while later sentences still stream.
+QStringList takeSpeakableSentences(const QString &fullText, qsizetype &consumed, bool isFinal) {
+    QStringList out;
+    if (consumed > fullText.size())
+        consumed = fullText.size();
+    if (isFinal) {
+        const QString rest = fullText.mid(consumed).trimmed();
+        consumed = fullText.size();
+        if (!rest.isEmpty())
+            out << rest;
+        return out;
+    }
+    qsizetype pos = consumed;
+    for (qsizetype i = consumed; i < fullText.size(); ++i) {
+        const QChar ch = fullText[i];
+        bool split = false;
+        if (ch == '\n') {
+            split = (i > pos) && !fullText.mid(pos, i - pos).trimmed().isEmpty()
+                    && fullText.mid(pos, i - pos).trimmed().size() >= 12;
+        } else if ((ch == '.' || ch == '!' || ch == '?') && i + 1 < fullText.size() && fullText[i + 1].isSpace()) {
+            const QString candidate = fullText.mid(pos, i + 1 - pos).trimmed();
+            split = !candidate.isEmpty() && (ch != '.' || !isAbbreviationBoundary(candidate));
+        }
+        if (split) {
+            qsizetype end = i + 1;
+            while (end < fullText.size() && fullText[end].isSpace())
+                ++end;
+            const QString sentence = fullText.mid(pos, end - pos).trimmed();
+            if (!sentence.isEmpty())
+                out << sentence;
+            pos = end;
+            i = end - 1;
+        }
+    }
+    consumed = pos;
+    return out;
+}
+
 QByteArray extractPcmBytes(const QString &mimeType, const QByteArray &raw) {
     if (raw.isEmpty())
         return {};
@@ -651,6 +703,18 @@ QString Voice::trimScreen(const QStringList &rows, int maxLines) {
 }
 
 void Voice::setSupervisorBridge(SupervisorBridge bridge, SupervisorAvailable available) {
+    if (bridge) {
+        m_supervisorBridge = [b = std::move(bridge)](const QString &message,
+                                                     std::function<void(const QString &, bool)> update) {
+            b(message, [update = std::move(update)](const QString &reply) { update(reply, true); });
+        };
+    } else {
+        m_supervisorBridge = {};
+    }
+    m_supervisorAvailable = std::move(available);
+}
+
+void Voice::setSupervisorStreamBridge(SupervisorStreamBridge bridge, SupervisorAvailable available) {
     m_supervisorBridge = std::move(bridge);
     m_supervisorAvailable = std::move(available);
 }
@@ -673,7 +737,7 @@ void Voice::send(const QString &typed) {
     // the Supervisor's exact final reply aloud via stateless TTS.
     if (usingSupervisorBridge()) {
         if (!m_voiceOn) {
-            m_supervisorBridge(baseMessage, [](const QString &) {});
+            m_supervisorBridge(baseMessage, [](const QString &, bool) {});
             return;
         }
         forwardToSupervisor(baseMessage);
@@ -1152,9 +1216,9 @@ void Voice::received(const QByteArray &data) {
             m_bridgedActivityEnded = false;
             m_bridgedFlushTimer.stop();
             // Barge-in as soon as VAD detects the user started speaking.
-            if (m_ttsBusy || m_ttsPlaying || (m_speaker && m_speaker->playing())) {
+            if (m_ttsBusy || m_ttsPlaying || !m_ttsQueue.isEmpty() || m_activeTtsTurn > 0 || (m_speaker && m_speaker->playing())) {
                 abortTtsRequest();
-                if (m_speaker)
+                if (m_speaker && m_speaker->playing())
                     m_speaker->flush();
             }
             m_lastHeard = now();
@@ -1168,10 +1232,10 @@ void Voice::received(const QByteArray &data) {
     }
     if (const QString heard = content.value("inputTranscription").toObject().value("text").toString(); !heard.isEmpty()) {
         if (bridged) {
-            // Barge-in: user started speaking while stateless TTS is active.
-            if (m_ttsBusy || m_ttsPlaying || (m_speaker && m_speaker->playing())) {
+            // Barge-in: user started speaking while stateless TTS or a streaming turn is active.
+            if (m_ttsBusy || m_ttsPlaying || !m_ttsQueue.isEmpty() || m_activeTtsTurn > 0 || (m_speaker && m_speaker->playing())) {
                 abortTtsRequest();
-                if (m_speaker)
+                if (m_speaker && m_speaker->playing())
                     m_speaker->flush();
             }
             m_bridgedHeard += heard;
@@ -1566,26 +1630,66 @@ void Voice::forwardToSupervisor(const QString &message) {
     warmUp();
     QPointer<Voice> guard(this);
     const int gen = m_sessionGen;
+    const int turnId = ++m_ttsTurnId;
     ++m_bridgedWaiting;
     updateState();
-    m_supervisorBridge(clean, [this, guard, gen](const QString &reply) {
+    m_supervisorBridge(clean, [this, guard, gen, turnId](const QString &text, bool isFinal) {
         if (!guard || gen != m_sessionGen)
             return;
-        if (m_bridgedWaiting > 0)
+        if (isFinal && m_bridgedWaiting > 0)
             --m_bridgedWaiting;
         if (!m_voiceOn || !usingSupervisorBridge()) {
             updateState();
             return;
         }
-        speakTts(reply);
+        handleSupervisorUpdate(turnId, text, isFinal);
     });
+}
+
+void Voice::handleSupervisorUpdate(int turnId, const QString &text, bool isFinal) {
+    if (turnId == m_abortedTtsTurn)
+        return;
+    if (text.trimmed().isEmpty()) {
+        updateState();
+        return;
+    }
+    if (turnId != m_activeTtsTurn) {
+        abortTtsRequest();
+        if (m_speaker && m_speaker->playing())
+            m_speaker->flush();
+        m_activeTtsTurn = turnId;
+        m_ttsSpokenLen = 0;
+        m_ttsSpokenPrefix.clear();
+    } else if (!m_ttsSpokenPrefix.isEmpty() && !text.startsWith(m_ttsSpokenPrefix)) {
+        // Streaming reply was replaced (e.g. after a tool call reset partial text).
+        abortTtsRequest();
+        if (m_speaker && m_speaker->playing())
+            m_speaker->flush();
+        m_activeTtsTurn = turnId;
+        m_ttsSpokenLen = 0;
+        m_ttsSpokenPrefix.clear();
+    }
+    const QStringList chunks = takeSpeakableSentences(text, m_ttsSpokenLen, isFinal);
+    m_ttsSpokenPrefix = text.left(m_ttsSpokenLen);
+    for (const QString &chunk : chunks)
+        m_ttsQueue.append(chunk);
+    if (!m_ttsBusy && !m_ttsQueue.isEmpty())
+        pumpTtsQueue();
+    else
+        updateState();
 }
 
 void Voice::abortTtsRequest() {
     ++m_ttsGen;
+    if (m_activeTtsTurn > 0)
+        m_abortedTtsTurn = m_activeTtsTurn;
+    m_activeTtsTurn = 0;
     m_ttsBusy = false;
     m_ttsPlaying = false;
     m_ttsBuf.clear();
+    m_ttsQueue.clear();
+    m_ttsSpokenLen = 0;
+    m_ttsSpokenPrefix.clear();
     if (m_ttsReply) {
         QNetworkReply *reply = m_ttsReply;
         m_ttsReply = nullptr;
@@ -1600,8 +1704,27 @@ void Voice::speakTts(const QString &text) {
     abortTtsRequest();
     if (m_speaker && m_speaker->playing())
         m_speaker->flush();
-    if (clean.isEmpty() || !m_voiceOn || m_options.ttsUrl.isEmpty() || key().isEmpty()) {
+    if (clean.isEmpty()) {
         updateState();
+        return;
+    }
+    m_ttsQueue.append(clean);
+    pumpTtsQueue();
+}
+
+void Voice::pumpTtsQueue() {
+    if (m_ttsBusy || m_ttsQueue.isEmpty()) {
+        updateState();
+        return;
+    }
+    if (!m_voiceOn || m_options.ttsUrl.isEmpty() || key().isEmpty()) {
+        m_ttsQueue.clear();
+        updateState();
+        return;
+    }
+    const QString clean = m_ttsQueue.takeFirst().trimmed();
+    if (clean.isEmpty()) {
+        pumpTtsQueue();
         return;
     }
     if (!m_nam)
@@ -1624,7 +1747,6 @@ void Voice::speakTts(const QString &text) {
     const int gen = ++m_ttsGen;
     m_ttsBuf.clear();
     m_ttsBusy = true;
-    m_ttsPlaying = false;
     updateState();
     QNetworkReply *reply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     m_ttsReply = reply;
@@ -1651,6 +1773,7 @@ void Voice::speakTts(const QString &text) {
                 !msg.isEmpty())
                 detail = msg;
             m_ttsBuf.clear();
+            m_ttsQueue.clear();
             m_ttsBusy = false;
             m_ttsPlaying = false;
             if (status == 401 || status == 403) {
@@ -1665,6 +1788,11 @@ void Voice::speakTts(const QString &text) {
         consumeTtsSse(gen, true);
         m_ttsBuf.clear();
         m_ttsBusy = false;
+        if (!m_ttsQueue.isEmpty()) {
+            // Pipeline the next sentence while Speaker is still playing the current buffer.
+            pumpTtsQueue();
+            return;
+        }
         m_ttsPlaying = false;
         updateState();
     });
@@ -2054,7 +2182,7 @@ void Voice::updateState() {
         : !m_on                                                                        ? QStringLiteral("off")
         : !m_ready                                                                     ? QStringLiteral("connecting")
         : speakerPlaying || m_modelTalking || m_ttsPlaying                                          ? QStringLiteral("speaking")
-        : !m_calls.isEmpty() || m_bridgedWaiting > 0 || m_ttsBusy || m_awaitingReply || m_expectingReply ? QStringLiteral("thinking")
+        : !m_calls.isEmpty() || m_bridgedWaiting > 0 || m_ttsBusy || !m_ttsQueue.isEmpty() || m_awaitingReply || m_expectingReply ? QStringLiteral("thinking")
                                                                                        : QStringLiteral("listening");
     if (state == m_state && !(state == "error" || state == "connecting"))
         return;
